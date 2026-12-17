@@ -52,6 +52,9 @@ import {
   redactLogText,
   filterLogEntries,
   buildDiagnosticReport,
+  effectiveHysteriaServerName,
+  parseSsUdpListening,
+  parseUfwUdpRule,
   DEFAULT_SNI,
   effectiveSni,
   effectiveSniList,
@@ -415,6 +418,15 @@ function normalizeData(data: AppData): boolean {
       cfg.insecure = true;
       changed = true;
     }
+    // 1.1.4 migration: existing Hysteria2 configs get Salamander obfs once
+    // (plain QUIC is fingerprinted/blocked on some Iran paths). The client
+    // must refresh the same subscription profile to receive obfs-password.
+    if (cfg.protocol === 'hysteria2' && !cfg.obfsPassword && !(d.migrations || []).includes('1.1.4-salamander')) {
+      cfg.obfsPassword = crypto.randomBytes(18).toString('base64url');
+      changed = true;
+      console.warn(`[Panel] Migration 1.1.4: Salamander obfs enabled for Hysteria2 config "${cfg.remark}"; refresh the subscription in Hiddify.`);
+      addAudit(data, 'config.hy2-salamander-migrated', `${cfg.remark} port ${cfg.port} obfs=salamander`);
+    }
     if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
       cfg.trafficUsedBytes = 0;
       changed = true;
@@ -454,6 +466,7 @@ function normalizeData(data: AppData): boolean {
   // default) can never connect to the self-signed anytls certificate.
   // Flip them once and record it, so a deliberate later change is respected.
   if (!Array.isArray(d.migrations)) d.migrations = [];
+  if (!d.migrations.includes('1.1.4-salamander')) d.migrations.push('1.1.4-salamander');
   if (!d.migrations.includes('1.0.2-sni-insecure')) {
     for (const cfg of d.configs as StoredConfig[]) {
       if (cfg.insecure !== true) {
@@ -547,6 +560,7 @@ function knownSecrets(): string[] {
   for (const cfg of appData.configs) {
     if (cfg.password) secrets.push(cfg.password);
     if (cfg.subToken) secrets.push(cfg.subToken);
+    if (cfg.obfsPassword) secrets.push(cfg.obfsPassword);
   }
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   try {
@@ -832,16 +846,17 @@ function commandExists(cmd: string): boolean {
   return false;
 }
 
-async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
+async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   if (os.platform() !== 'linux' || !commandExists('ufw')) return;
   if (!appData.settings.firewallAuto && protocol !== 'hysteria2') return;
   const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
+  const spec = portRangeEnd && portRangeEnd > port ? `${port}:${portRangeEnd}/${proto}` : `${port}/${proto}`;
   try {
     const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
     if (!st || !/Status:\s*active/i.test(st.stdout)) return;
-    await execFileAsync('ufw', ['allow', `${port}/${proto}`], 10000);
+    await execFileAsync('ufw', ['allow', spec], 10000);
   } catch (err: any) {
-    console.warn(`[Panel] ufw allow ${port}/${proto} failed: ${err.message}`);
+    console.warn(`[Panel] ufw allow ${spec} failed: ${err.message}`);
   }
 }
 
@@ -1039,7 +1054,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
   }
 
   try {
-    await ufwAllow(config.port, protocol);
+    await ufwAllow(config.port, protocol, config.portRangeEnd);
     let child: ReturnType<typeof spawn>;
     if (protocol === 'hysteria2') {
       // Certificate: active panel domain cert when the server_name matches
@@ -1083,7 +1098,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       fs.mkdirSync(path.dirname(yamlPath), { recursive: true, mode: 0o700 });
       fs.writeFileSync(
         yamlPath,
-        buildHysteria2ServerYaml({ port: config.port, password: config.password, certFile, keyFile }),
+        buildHysteria2ServerYaml({ port: config.port, password: config.password, certFile, keyFile, obfsPassword: config.obfsPassword }),
         { mode: 0o600 },
       );
       try { fs.chmodSync(yamlPath, 0o600); } catch {}
@@ -1125,7 +1140,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     // "Listening" info lines never show up as errors in diagnostics.
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
-        const msg = maskSecret(stripAnsi(rawLine).trim(), config.password);
+        const msg = maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || '');
         if (!msg) continue;
         if (protocol === 'anytls') {
           const seenVersion = parseCoreVersion(msg);
@@ -1186,6 +1201,20 @@ function toAdminConfig(cfg: StoredConfig) {
   const proc = activeProcesses.get(cfg.id);
   return {
     ...cfg,
+    sni:
+      normalizeProtocol(cfg.protocol) === 'hysteria2'
+        ? effectiveHysteriaServerName({
+            host: effectiveHost(),
+            protocol: 'hysteria2',
+            port: cfg.port,
+            password: '',
+            remark: cfg.remark,
+            sni: cfg.sni,
+            certPinSha256: cfg.certPinSha256,
+            certDomain:
+              appData.ssl?.status === 'active' && !cfg.certPinSha256 ? appData.ssl.domain : undefined,
+          })
+        : cfg.sni,
     processRunning: proc?.status === 'running',
     processPid: proc?.pid ?? null,
     processStatus: processStatusFor(cfg),
@@ -1287,6 +1316,13 @@ async function ensureNftSetup(): Promise<boolean> {
       'add', 'chain', 'inet', 'anytls_panel', 'output',
       '{ type filter hook output priority 0; policy accept; }',
     ]);
+    // Port-hopping redirect (1.1.4): UDP range -> base Hysteria2 port.
+    // Input counters then see the rewritten base port, so accounting and
+    // the traffic cap keep working on the whole range unchanged.
+    await nftExec([
+      'add', 'chain', 'inet', 'anytls_panel', 'prerouting',
+      '{ type nat hook prerouting priority -100; policy accept; }',
+    ]).catch(() => {});
     trafficState.method = 'nftables';
     trafficState.ready = true;
     trafficState.error = null;
@@ -1309,9 +1345,33 @@ async function nftExistingCounterKeys(): Promise<Set<string>> {
 }
 const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : 'anytls');
 
-async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
+async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
+  const hopping = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port;
+  if (!appData.settings.trafficAccounting && !hopping) return;
+  if (hopping && !appData.settings.trafficAccounting) {
+    // Redirect must exist even when accounting is off.
+    const prev = appData.settings.trafficAccounting;
+    appData.settings.trafficAccounting = true;
+    const okSetup = await ensureNftSetup();
+    appData.settings.trafficAccounting = prev;
+    if (!okSetup) return;
+  } else if (!(await ensureNftSetup())) return;
+  if (hopping) {
+    try {
+      const chain = await nftExec(['list', 'chain', 'inet', 'anytls_panel', 'prerouting']).catch(() => '');
+      if (!chain.includes(`hy2hop_${port}`)) {
+        await nftExec([
+          'add', 'rule', 'inet', 'anytls_panel', 'prerouting',
+          'udp', 'dport', `${port}-${portRangeEnd}`, 'redirect', 'to', `:${port}`,
+          'comment', `"hy2hop_${port}"`,
+        ]);
+      }
+    } catch (err: any) {
+      const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
+      console.warn(`[Panel] nft port-hopping redirect ${port}-${portRangeEnd}/udp failed: ${detail}`);
+    }
+  }
   if (!appData.settings.trafficAccounting) return;
-  if (!(await ensureNftSetup())) return;
   const existing = await nftExistingCounterKeys();
   const prefix = nftCounterPrefix(protocol);
   const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
@@ -1338,6 +1398,16 @@ async function nftRemoveConfigRules(port: number, protocol: ConfigProtocol = 'an
   const prefix = nftCounterPrefix(protocol);
   if (os.platform() !== 'linux' || !nftBinary()) return;
   try {
+    // Remove any port-hopping redirect for this base port first.
+    try {
+      const pre = await nftExec(['-a', 'list', 'chain', 'inet', 'anytls_panel', 'prerouting']);
+      for (const line of pre.split('\n')) {
+        if (line.includes(`hy2hop_${port}`)) {
+          const m = /# handle (\d+)/.exec(line);
+          if (m) await nftExec(['delete', 'rule', 'inet', 'anytls_panel', 'prerouting', 'handle', m[1]]);
+        }
+      }
+    } catch {}
     for (const chain of ['input', 'output'] as const) {
       const out = await nftExec(['-a', 'list', 'chain', 'inet', 'anytls_panel', chain]);
       for (const line of out.split('\n')) {
@@ -1371,7 +1441,7 @@ async function syncTrafficCounters(): Promise<void> {
 
   // Make sure rules exist for every active config.
   for (const cfg of appData.configs) {
-    if (cfg.status === 'active') await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+    if (cfg.status === 'active') await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
   }
 
   let counters: Record<string, number>;
@@ -1553,7 +1623,9 @@ function portConflict(
   port: number,
   excludeId?: string,
   protocol: ConfigProtocol = 'anytls',
+  portRangeEnd?: number,
 ): string | null {
+  const end = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port ? portRangeEnd : port;
   const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
   if (protocol === 'anytls' && port === appData.panelPort) {
     return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
@@ -1563,15 +1635,19 @@ function portConflict(
   const sslActive = appData.ssl?.status === 'active' || appData.ssl?.status === 'pending';
   if (sslActive) {
     const reserved = protocol === 'hysteria2' ? [443] : sslReservedPorts(appData.ssl?.httpsPort);
-    if (reserved.includes(port)) {
+    if (reserved.some((r) => r >= port && r <= end)) {
       return `Port ${port}/${l4} is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page. Choose a free port such as 8443.`;
     }
   }
-  const other = appData.configs.find(
-    (c) => c.id !== excludeId && c.port === port && normalizeProtocol(c.protocol) === protocol,
-  );
+  const other = appData.configs.find((c) => {
+    if (c.id === excludeId || normalizeProtocol(c.protocol) !== protocol) return false;
+    const cEnd = normalizeProtocol(c.protocol) === 'hysteria2' && c.portRangeEnd ? c.portRangeEnd : c.port;
+    return port <= cEnd && c.port <= end;
+  });
   if (other) {
-    return `Port ${port}/${l4} is already used by config "${other.remark}".`;
+    return end > port
+      ? `UDP port range ${port}-${end} overlaps config "${other.remark}" (${other.port}${other.portRangeEnd ? `-${other.portRangeEnd}` : ''}). Choose a free range.`
+      : `Port ${port}/${l4} is already used by config "${other.remark}".`;
   }
   return null;
 }
@@ -1601,6 +1677,12 @@ function createStoredConfig(
     tags: v.tags,
     subToken: crypto.randomBytes(24).toString('base64url'),
     groupId,
+    obfsPassword:
+      v.protocol === 'hysteria2' && v.obfsEnabled
+        ? v.obfsPassword || crypto.randomBytes(18).toString('base64url')
+        : undefined,
+    portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
+    hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
     lastCounterBytes: null,
     trafficHistory: [],
   };
@@ -1655,7 +1737,7 @@ async function activateConfig(cfg: StoredConfig): Promise<void> {
   cfg.status = 'active';
   const proc = activeProcesses.get(cfg.id);
   if (proc) proc.keepAlive = true;
-  await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+  await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
   await startAnyTlsServer(cfg);
 }
 
@@ -3055,7 +3137,7 @@ async function startServer() {
       res.status(400).json({ error: validated.error, field: validated.field });
       return;
     }
-    const conflict = portConflict(validated.value.port, undefined, validated.value.protocol);
+    const conflict = portConflict(validated.value.port, undefined, validated.value.protocol, validated.value.portRangeEnd);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
@@ -3079,7 +3161,7 @@ async function startServer() {
       `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}`,
     );
     saveData(appData);
-    await nftAddConfigRules(config.port, normalizeProtocol(config.protocol));
+    await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
     await startAnyTlsServer(config);
     res.json({ success: true, config: toAdminConfig(config) });
   });
@@ -3099,7 +3181,10 @@ async function startServer() {
     let port = typeof body.port === 'number' ? body.port : 0;
     if (!port) {
       port = 20000;
-      while (portConflict(port, undefined, protocol) && port < 65535) port++;
+      while (
+        portConflict(port, undefined, protocol, protocol === 'hysteria2' ? port + 99 : undefined) &&
+        port < 65436
+      ) port += 100;
     }
     const validated = validateConfigInput({
       remark: base.remark,
@@ -3113,12 +3198,16 @@ async function startServer() {
       notes: base.notes,
       tags: base.tags,
       insecure: true,
+      obfsEnabled: protocol === 'hysteria2',
+      portHopping: protocol === 'hysteria2',
+      portRangeEnd: protocol === 'hysteria2' ? port + 99 : undefined,
+      hopIntervalSec: 30,
     });
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
       return;
     }
-    const conflict = portConflict(validated.value.port, undefined, protocol);
+    const conflict = portConflict(validated.value.port, undefined, protocol, validated.value.portRangeEnd);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
@@ -3132,7 +3221,7 @@ async function startServer() {
     appData.configs.unshift(config);
     addAudit(appData, 'config.add-protocol', `${config.remark} +${protocol} port ${config.port} (group)`);
     saveData(appData);
-    await nftAddConfigRules(config.port, protocol);
+    await nftAddConfigRules(config.port, protocol, config.portRangeEnd);
     await startAnyTlsServer(config, 'second protocol added');
     res.json({ success: true, config: toAdminConfig(config), group: groupMembers(appData.configs, config).map(toAdminConfig) });
   });
@@ -3170,6 +3259,9 @@ async function startServer() {
       notes: body.notes,
       tags: body.tags,
       insecure: body.insecure,
+      obfsEnabled: body.obfsEnabled,
+      portHopping: body.portHopping,
+      hopIntervalSec: body.hopIntervalSec,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -3180,7 +3272,7 @@ async function startServer() {
     const skipped: { port: number; reason: string }[] = [];
     let port = firstPort;
     while (created.length < count && port <= 65535) {
-      const conflict = portConflict(port, undefined, shared.value.protocol);
+      const conflict = portConflict(port, undefined, shared.value.protocol, shared.value.portHopping ? port + 99 : undefined);
       if (conflict) {
         skipped.push({ port, reason: conflict });
         port++;
@@ -3188,7 +3280,7 @@ async function startServer() {
       }
       const index = created.length + 1;
       const remark = `${remarkPrefix.trim()}-${String(index).padStart(2, '0')}`.slice(0, 64);
-      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined });
+      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined, obfsPassword: undefined, portRangeEnd: shared.value.portHopping ? port + 99 : undefined });
       if (!validated.ok) {
         skipped.push({ port, reason: validated.error });
         port++;
@@ -3197,7 +3289,7 @@ async function startServer() {
       const config = createStoredConfig(validated);
       appData.configs.unshift(config);
       created.push(config);
-      port++;
+      port += shared.value.portHopping ? 100 : 1;
     }
     if (created.length < count) {
       skipped.push({ port: 65535, reason: 'No more free ports available' });
@@ -3206,7 +3298,7 @@ async function startServer() {
     addAudit(appData, 'config.bulk-create', `${created.length} configs from prefix "${remarkPrefix.trim()}"`);
     saveData(appData);
     for (const config of created) {
-      await nftAddConfigRules(config.port, normalizeProtocol(config.protocol));
+      await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
       await startAnyTlsServer(config);
     }
     res.json({ success: true, created: created.map(toAdminConfig), skipped });
@@ -3286,6 +3378,13 @@ async function startServer() {
       notes: body.notes !== undefined ? body.notes : cfg.notes,
       tags: body.tags !== undefined ? body.tags : cfg.tags,
       insecure: body.insecure !== undefined ? body.insecure : cfg.insecure,
+      obfsEnabled:
+        body.obfsEnabled !== undefined ? body.obfsEnabled : Boolean(cfg.obfsPassword),
+      obfsPassword: body.obfsPassword !== undefined ? body.obfsPassword : cfg.obfsPassword,
+      portHopping:
+        body.portHopping !== undefined ? body.portHopping : Boolean(cfg.portRangeEnd),
+      portRangeEnd: body.portRangeEnd !== undefined ? body.portRangeEnd : cfg.portRangeEnd,
+      hopIntervalSec: body.hopIntervalSec !== undefined ? body.hopIntervalSec : cfg.hopIntervalSec,
     };
     const validated = validateConfigInput(merged, { passwordRequired: true });
     if (!validated.ok) {
@@ -3293,7 +3392,7 @@ async function startServer() {
       return;
     }
     const v = validated.value;
-    const conflict = portConflict(v.port, cfg.id, v.protocol);
+    const conflict = portConflict(v.port, cfg.id, v.protocol, v.portRangeEnd);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
@@ -3316,6 +3415,9 @@ async function startServer() {
       return;
     }
     const portChanged = v.port !== cfg.port || protocolChanged;
+    const hy2OptionsChanged =
+      (v.obfsEnabled ? v.obfsPassword || cfg.obfsPassword : undefined) !== cfg.obfsPassword ||
+      (v.portHopping ? v.portRangeEnd : undefined) !== cfg.portRangeEnd;
     const passwordChanged = v.password !== cfg.password;
     const expireDaysProvided = body.expireDays !== undefined && body.expireDays !== null;
 
@@ -3338,6 +3440,12 @@ async function startServer() {
     cfg.notes = v.notes;
     cfg.tags = v.tags;
     cfg.insecure = v.insecure;
+    cfg.obfsPassword =
+      v.protocol === 'hysteria2' && v.obfsEnabled
+        ? v.obfsPassword || cfg.obfsPassword || crypto.randomBytes(18).toString('base64url')
+        : undefined;
+    cfg.portRangeEnd = v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined;
+    cfg.hopIntervalSec = v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined;
     if (expireDaysProvided) {
       cfg.expireDays = v.expireDays;
       cfg.expireAt =
@@ -3365,8 +3473,9 @@ async function startServer() {
       await ufwDelete(oldPort, oldProtocol);
     }
     if (cfg.status === 'active') {
-      await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
-      if (portChanged || passwordChanged || processStatusFor(cfg) !== 'running') {
+      if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+      await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
+      if (portChanged || passwordChanged || hy2OptionsChanged || processStatusFor(cfg) !== 'running') {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
@@ -3622,13 +3731,32 @@ async function startServer() {
       port: m.port,
       password: m.password,
       sni:
-        normalizeProtocol(m.protocol) === 'hysteria2' && appData.ssl?.status === 'active' && appData.ssl.domain
-          ? appData.ssl.domain
+        normalizeProtocol(m.protocol) === 'hysteria2'
+          ? effectiveHysteriaServerName({
+              host,
+              protocol: 'hysteria2',
+              port: m.port,
+              password: '',
+              remark: m.remark,
+              sni: m.sni,
+              certPinSha256: m.certPinSha256,
+              certDomain:
+                appData.ssl?.status === 'active' && !m.certPinSha256 ? appData.ssl.domain : undefined,
+            })
           : m.sni,
       sniList: m.sniList,
       insecure: normalizeProtocol(m.protocol) === 'hysteria2' ? Boolean(m.certPinSha256) : m.insecure,
       remark: m.remark,
       certPinSha256: m.certPinSha256,
+      obfsPassword: m.obfsPassword,
+      portRangeEnd: m.portRangeEnd,
+      hopIntervalSec: m.hopIntervalSec,
+      certDomain:
+        normalizeProtocol(m.protocol) === 'hysteria2' &&
+        appData.ssl?.status === 'active' &&
+        !m.certPinSha256
+          ? appData.ssl.domain
+          : undefined,
     });
     const paramsList = emitMembers.map(toParams);
     const params = paramsList[0] || toParams(cfg);
@@ -3723,7 +3851,19 @@ async function startServer() {
           expireAt: m.expireAt,
           sni:
             normalizeProtocol(m.protocol) === 'hysteria2'
-              ? m.sni || appData.ssl?.domain || ''
+              ? effectiveHysteriaServerName({
+                  host,
+                  protocol: 'hysteria2',
+                  port: m.port,
+                  password: '',
+                  remark: m.remark,
+                  sni: m.sni,
+                  certPinSha256: m.certPinSha256,
+                  certDomain:
+                    appData.ssl?.status === 'active' && !m.certPinSha256
+                      ? appData.ssl.domain
+                      : undefined,
+                })
               : effectiveSni(m.sni),
           certMode:
             normalizeProtocol(m.protocol) === 'hysteria2'
@@ -3962,6 +4102,30 @@ async function startServer() {
       Promise.all(appData.configs.map((c) => checkPortListening(c.port, normalizeProtocol(c.protocol)))),
     ]);
     const addresses = serverAddresses();
+    // Local UDP/ufw facts for Hysteria2 diagnostics. These are deliberately
+    // labelled local-only: neither ss nor ufw can prove that the VPS
+    // provider firewall lets UDP in from the phone.
+    const [ssResult, ufwResult] = await Promise.all([
+      commandExists('ss')
+        ? execFileAsync('ss', ['-lunp'], 5000).catch(() => null)
+        : Promise.resolve(null),
+      commandExists('ufw')
+        ? execFileAsync('ufw', ['status', 'verbose'], 5000).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const udpFirewallFor = (port: number, listening: boolean) => {
+      const parsed = ufwResult
+        ? parseUfwUdpRule(ufwResult.stdout, port)
+        : {
+            ufwStatus: commandExists('ufw') ? ('unknown' as const) : ('not-installed' as const),
+            ufwRule: 'unknown' as const,
+          };
+      return {
+        localListening: ssResult ? parseSsUdpListening(ssResult.stdout, port) : listening,
+        ...parsed,
+        providerCheckRequired: true as const,
+      };
+    };
     const recentErrors = liveLogs
       .filter((e) => e.level === 'warn' || e.level === 'error')
       .slice(-20)
@@ -4017,7 +4181,19 @@ async function startServer() {
         listening: processChecks[i].isListening,
         sni:
           normalizeProtocol(c.protocol) === 'hysteria2'
-            ? c.sni || appData.ssl?.domain || ''
+            ? effectiveHysteriaServerName({
+                host: effectiveHost(),
+                protocol: 'hysteria2',
+                port: c.port,
+                password: '',
+                remark: c.remark,
+                sni: c.sni,
+                certPinSha256: c.certPinSha256,
+                certDomain:
+                  appData.ssl?.status === 'active' && !c.certPinSha256
+                    ? appData.ssl.domain
+                    : undefined,
+              })
             : effectiveSni(c.sni),
         insecure:
           normalizeProtocol(c.protocol) === 'hysteria2' ? Boolean(c.certPinSha256) : true,
@@ -4039,6 +4215,12 @@ async function startServer() {
           if (hist.length < 2) return null;
           return Math.max(0, hist[hist.length - 1].usedBytes - hist[0].usedBytes);
         })(),
+        obfs: c.obfsPassword ? 'salamander' : undefined,
+        portRangeEnd: c.portRangeEnd,
+        udpFirewall:
+          normalizeProtocol(c.protocol) === 'hysteria2'
+            ? udpFirewallFor(c.port, processChecks[i].isListening)
+            : undefined,
         error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
       })),
       recentErrors,
