@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022';
 
 export interface TrafficPoint {
   t: string;
@@ -100,6 +100,7 @@ export interface ConfigsResponse {
   hysteriaInstalled?: boolean;
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
+  singboxInstalled?: boolean;
 }
 
 export interface ConfigPayload {
@@ -206,8 +207,10 @@ export interface ServerStatus {
   hysteriaInstalled?: boolean;
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
+  singboxInstalled?: boolean;
   hysteriaVersion?: string;
   xrayVersion?: string;
+  singboxVersion?: string;
   coreStatus: string;
   activeConfigsCount: number;
   totalConfigsCount: number;

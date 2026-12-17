@@ -179,6 +179,15 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     const payload = { v: '2', ps: config.remark, add: cleanHost, port: String(config.port), id: config.password, aid: '0', scy: 'auto', net: 'tcp', type: 'none', host: '', path: '', tls: '', sni: '', alpn: '', fp: '' };
     return `vmess://${btoa(JSON.stringify(payload))}`;
   }
+  if (config.protocol === 'trojan') {
+    const q = new URLSearchParams({ type: 'tcp', allowInsecure: config.certPinSha256 ? '1' : '0' });
+    if (config.sni) q.set('sni', config.sni);
+    return `trojan://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'ss2022') {
+    const userinfo = btoa(`2022-blake3-aes-128-gcm:${config.password}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `ss://${userinfo}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
+  }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
     if (config.sni) query.set('sni', config.sni);

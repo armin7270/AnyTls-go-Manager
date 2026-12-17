@@ -1,4 +1,4 @@
-// TipsTopNetwork AnyTLS Panel — backend server.
+// TipsTopNetwork TipUI — backend server.
 //
 // Security notes:
 // - Admin passwords are hashed with scrypt; legacy hashes (pbkdf2/sha256/
@@ -40,6 +40,11 @@ import {
   buildSshdConfig,
   buildXrayServerConfig,
   isXrayProtocol,
+  isSingBoxProtocol,
+  buildSingBoxServerConfig,
+  generateSs2022Key,
+  isValidSs2022Key,
+  SINGBOX_VERSION,
   isUuidProtocol,
   REALITY_SCAN_CANDIDATES,
   generateRealityKeyPair,
@@ -767,6 +772,19 @@ function getXrayBinaryPath(): string | null {
   }
   return null;
 }
+function getSingBoxBinaryPath(): string | null {
+  const candidates = [
+    process.env.SINGBOX_BINARY || '', '/usr/local/bin/sing-box', '/usr/bin/sing-box',
+    path.join(process.cwd(), 'sing-box'), path.join(process.cwd(), 'bin', 'sing-box'),
+  ].filter(Boolean);
+  for (const p of candidates) { try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return p; } catch {} }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'sing-box');
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
+  }
+  return null;
+}
 function ensureRealityKeys(cfg: StoredConfig): void {
   let changed = false;
   if (!isValidUuid(cfg.password)) { cfg.password = crypto.randomUUID(); changed = true; }
@@ -941,13 +959,14 @@ function commandExists(cmd: string): boolean {
 
 async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   if (os.platform() !== 'linux' || !commandExists('ufw')) return;
-  if (!appData.settings.firewallAuto && protocol !== 'hysteria2') return;
+  if (!appData.settings.firewallAuto && protocol !== 'hysteria2' && protocol !== 'ss2022') return;
   const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
   const spec = portRangeEnd && portRangeEnd > port ? `${port}:${portRangeEnd}/${proto}` : `${port}/${proto}`;
   try {
     const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
     if (!st || !/Status:\s*active/i.test(st.stdout)) return;
     await execFileAsync('ufw', ['allow', spec], 10000);
+    if (protocol === 'ss2022') await execFileAsync('ufw', ['allow', `${port}/udp`], 10000);
   } catch (err: any) {
     console.warn(`[Panel] ufw allow ${spec} failed: ${err.message}`);
   }
@@ -1118,7 +1137,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
   }
 
   const protocol = normalizeProtocol(config.protocol);
-  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : getAnyTlsBinaryPath();
+  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
   if (!binaryPath) {
     info.status = 'failed';
     info.error =
@@ -1128,6 +1147,8 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
           ? 'sshd not found. Run the panel update (install.sh) on the server to install OpenSSH server.'
           : isXrayProtocol(protocol)
             ? 'xray binary not found. Run the panel update (install.sh) on the server to install Xray core.'
+            : isSingBoxProtocol(protocol)
+              ? 'sing-box binary not found. Run the panel update (install.sh) on the server to install sing-box core.'
           : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
@@ -1230,6 +1251,34 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       addProcessLog(config.id, `Starting Xray ${protocol} on TCP ${config.port}${protocol === 'vless' ? ` dest=${config.sni}:443` : ''}`);
       const assetDir = fs.existsSync('/usr/local/share/xray/geoip.dat') ? '/usr/local/share/xray' : path.dirname(binaryPath);
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false, env: { ...process.env, XRAY_LOCATION_ASSET: assetDir } });
+    } else if (isSingBoxProtocol(protocol)) {
+      let certFile = ''; let keyFile = ''; let serverName = '';
+      if (protocol === 'trojan') {
+        const domainCert = findDomainCert();
+        if (domainCert) {
+          certFile = domainCert.cert; keyFile = domainCert.key; serverName = domainCert.domain;
+          if (config.sni !== domainCert.domain || config.certPinSha256) {
+            config.sni = domainCert.domain; config.certPinSha256 = undefined; saveData(appData);
+          }
+        } else {
+          if (!config.sni) config.sni = 'trojan.local';
+          const selfSigned = await ensureHysteria2SelfSigned(config);
+          certFile = selfSigned.cert; keyFile = selfSigned.key; serverName = config.sni;
+          if (config.certPinSha256 !== selfSigned.pin) { config.certPinSha256 = selfSigned.pin; saveData(appData); }
+        }
+      }
+      if (protocol === 'ss2022' && !isValidSs2022Key(config.password)) {
+        config.password = generateSs2022Key(); saveData(appData);
+      }
+      const dir = path.join(DATA_DIR, 'sing-box');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const cfgPath = path.join(dir, `${config.id}.json`);
+      fs.writeFileSync(cfgPath, JSON.stringify(buildSingBoxServerConfig({
+        protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
+      }), null, 2), { mode: 0o600 });
+      try { fs.chmodSync(cfgPath, 0o600); } catch {}
+      addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : ' tcp+udp'}`);
+      child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
     } else {
       addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
       console.log(`[AnyTLS] Spawning ${binaryPath} -l 0.0.0.0:${config.port} for "${config.remark}"`);
@@ -1325,7 +1374,7 @@ function toAdminConfig(cfg: StoredConfig) {
   return {
     ...safeCfg,
     sni:
-      normalizeProtocol(cfg.protocol) === 'hysteria2'
+      normalizeProtocol(cfg.protocol) === 'hysteria2' || normalizeProtocol(cfg.protocol) === 'trojan'
         ? effectiveHysteriaServerName({
             host: effectiveHost(),
             protocol: 'hysteria2',
@@ -1510,6 +1559,10 @@ async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytl
         'add', 'rule', 'inet', 'anytls_panel', 'output',
         l4, 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`,
       ]);
+      if (protocol === 'ss2022') {
+        await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'input', 'udp', 'dport', String(port), 'counter', 'name', `${prefix}_in_${port}`]);
+        await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'output', 'udp', 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`]);
+      }
     }
   } catch (err: any) {
     const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
@@ -1790,7 +1843,7 @@ function createStoredConfig(
     remark: v.remark,
     protocol: v.protocol,
     port: v.port,
-    password: v.password || (isUuidProtocol(v.protocol) ? crypto.randomUUID() : crypto.randomBytes(16).toString('base64url')),
+    password: v.password || (isUuidProtocol(v.protocol) ? crypto.randomUUID() : v.protocol === 'ss2022' ? generateSs2022Key() : crypto.randomBytes(16).toString('base64url')),
     sni: v.sni,
     sniList: v.sniList,
     trafficLimitGB: v.trafficLimitGB,
@@ -2015,6 +2068,19 @@ async function getHysteriaVersion(): Promise<string> {
       return m[0];
     }
   }
+  return 'unknown';
+}
+
+let cachedSingboxVersion: string | null = null;
+async function getSingboxVersion(): Promise<string> {
+  if (cachedSingboxVersion) return cachedSingboxVersion;
+  const binaryPath = getSingBoxBinaryPath();
+  if (!binaryPath) return 'unknown';
+  try {
+    const { stdout, stderr } = await execFileAsync(binaryPath, ['version'], 3000);
+    const m = /sing-box version\s+(\d+\.\d+\.\d+)/.exec(`${stdout}\n${stderr}`) || /v(\d+\.\d+\.\d+)/.exec(`${stdout}\n${stderr}`);
+    if (m) { cachedSingboxVersion = 'v' + m[1]; return cachedSingboxVersion; }
+  } catch {}
   return 'unknown';
 }
 
@@ -3275,6 +3341,7 @@ async function startServer() {
       hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
       sshInstalled: Boolean(getSshdBinaryPath()),
       xrayInstalled: Boolean(getXrayBinaryPath()),
+      singboxInstalled: Boolean(getSingBoxBinaryPath()),
     });
   });
 
@@ -3369,9 +3436,9 @@ async function startServer() {
     }
     const body = req.body || {};
     const existingProtocols = new Set(groupMembers(appData.configs, base).map((m) => normalizeProtocol(m.protocol)));
-    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'ssh', 'hysteria2'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
+    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(body.protocol) ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(body.protocol) ? body.protocol : other;
     // Reality rotation: top the profile up to at least 3 dests.
     if (protocol === 'vless' && body.rotation === true) {
       const members = groupMembers(appData.configs, base);
@@ -3401,7 +3468,7 @@ async function startServer() {
       remark: base.remark,
       protocol,
       port,
-      password: isUuidProtocol(protocol) ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
+      password: isUuidProtocol(protocol) || protocol === 'ss2022' ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
       sni: protocol === 'anytls' ? DEFAULT_SNI : protocol === 'vless' ? DEFAULT_REALITY_SNI : '',
       sniList: protocol === 'anytls' ? [DEFAULT_SNI] : protocol === 'vless' ? [DEFAULT_REALITY_SNI] : [],
       trafficLimitGB: base.trafficLimitGB,
@@ -3598,6 +3665,7 @@ async function startServer() {
       hopIntervalSec: body.hopIntervalSec !== undefined ? body.hopIntervalSec : cfg.hopIntervalSec,
     };
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
+    if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
     const validated = validateConfigInput(merged, { passwordRequired: true });
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
@@ -3784,7 +3852,7 @@ async function startServer() {
       return;
     }
     const protocol = normalizeProtocol(cfg.protocol);
-    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : getAnyTlsBinaryPath();
+    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
     const info = activeProcesses.get(cfg.id);
     const portCheck = await checkPortListening(cfg.port, protocol);
     res.json({
@@ -3952,7 +4020,7 @@ async function startServer() {
       port: m.port,
       password: m.password,
       sni:
-        normalizeProtocol(m.protocol) === 'hysteria2'
+        normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
           ? effectiveHysteriaServerName({
               host,
               protocol: 'hysteria2',
@@ -3966,7 +4034,7 @@ async function startServer() {
             })
           : m.sni,
       sniList: m.sniList,
-      insecure: normalizeProtocol(m.protocol) === 'hysteria2' ? Boolean(m.certPinSha256) : m.insecure,
+      insecure: normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan' ? Boolean(m.certPinSha256) : m.insecure,
       remark: m.remark,
       certPinSha256: m.certPinSha256,
       obfsPassword: m.obfsPassword,
@@ -3979,7 +4047,7 @@ async function startServer() {
       wsPath: m.wsPath,
       grpcServiceName: m.grpcServiceName,
       certDomain:
-        normalizeProtocol(m.protocol) === 'hysteria2' &&
+        (normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan') &&
         appData.ssl?.status === 'active' &&
         !m.certPinSha256
           ? appData.ssl.domain
@@ -4077,7 +4145,7 @@ async function startServer() {
           trafficLimitBytes: ms.trafficLimitBytes,
           expireAt: m.expireAt,
           sni:
-            normalizeProtocol(m.protocol) === 'hysteria2'
+            normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
               ? effectiveHysteriaServerName({
                   host,
                   protocol: 'hysteria2',
@@ -4093,7 +4161,7 @@ async function startServer() {
                 })
               : effectiveSni(m.sni),
           certMode:
-            normalizeProtocol(m.protocol) === 'hysteria2'
+            normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
               ? m.certPinSha256
                 ? 'pinSHA256'
                 : 'domain'
@@ -4136,11 +4204,17 @@ async function startServer() {
 
     const binaryPath = getAnyTlsBinaryPath();
     const anytlsInstalled = Boolean(binaryPath);
-    const anytlsVersion = anytlsInstalled ? await getAnytlsVersion() : 'unknown';
     const hysteriaInstalled = Boolean(getHysteriaBinaryPath());
-    const hysteriaVersion = hysteriaInstalled ? await getHysteriaVersion() : 'unknown';
     const xrayInstalled = Boolean(getXrayBinaryPath());
-    const xrayVersion = xrayInstalled ? await getXrayVersion() : 'unknown';
+    const singboxInstalled = Boolean(getSingBoxBinaryPath());
+    // Probe core versions in parallel: a slow/hung binary must not stack
+    // its timeout on top of the others and stall the dashboard.
+    const [anytlsVersion, hysteriaVersion, xrayVersion, singboxVersion] = await Promise.all([
+      anytlsInstalled ? getAnytlsVersion() : Promise.resolve('unknown'),
+      hysteriaInstalled ? getHysteriaVersion() : Promise.resolve('unknown'),
+      xrayInstalled ? getXrayVersion() : Promise.resolve('unknown'),
+      singboxInstalled ? getSingboxVersion() : Promise.resolve('unknown'),
+    ]);
 
     const activeConfigs = appData.configs.filter((c) => c.status === 'active');
     const runningCount = activeConfigs.filter(
@@ -4183,6 +4257,8 @@ async function startServer() {
       hysteriaVersion,
       xrayInstalled,
       xrayVersion,
+      singboxInstalled,
+      singboxVersion,
       coreStatus,
       activeConfigsCount: activeConfigs.length,
       totalConfigsCount: appData.configs.length,
@@ -4372,6 +4448,8 @@ async function startServer() {
       hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
       xrayVersion: getXrayBinaryPath() ? await getXrayVersion() : 'unknown',
       xrayInstalled: Boolean(getXrayBinaryPath()),
+      singboxInstalled: Boolean(getSingBoxBinaryPath()),
+      singboxVersion: getSingBoxBinaryPath() ? await getSingboxVersion() : 'unknown',
       standalone: isStandalone(),
       osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
       uptimeSeconds: Math.round(os.uptime()),
@@ -4415,7 +4493,7 @@ async function startServer() {
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
         sni:
-          normalizeProtocol(c.protocol) === 'hysteria2'
+          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan'
             ? effectiveHysteriaServerName({
                 host: effectiveHost(),
                 protocol: 'hysteria2',
@@ -4431,9 +4509,9 @@ async function startServer() {
               })
             : effectiveSni(c.sni),
         insecure:
-          normalizeProtocol(c.protocol) === 'hysteria2' ? Boolean(c.certPinSha256) : true,
+          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan' ? Boolean(c.certPinSha256) : true,
         certMode:
-          normalizeProtocol(c.protocol) === 'hysteria2'
+          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan'
             ? c.certPinSha256
               ? 'pinSHA256'
               : 'domain'
@@ -4940,7 +5018,7 @@ async function startServer() {
       : '0.0.0.0';
   const server = app.listen(PORT, BIND_HOST, async () => {
     console.log(
-      `TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${basePath()}`,
+      `TipsTopNetwork TipUI v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${basePath()}`,
     );
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
     try {

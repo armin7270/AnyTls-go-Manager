@@ -1,10 +1,12 @@
-# TipsTopNetwork AnyTLS Panel
+# TipsTopNetwork TipUI
 
-پنل مدیریت وب برای پروتکل AnyTLS، بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go).
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
-A web management panel for the AnyTLS protocol, based on
-[anytls/anytls-go](https://github.com/anytls/anytls-go).
+The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
+Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, SSH and
+Hysteria2 under one user profile and one subscription. The AnyTLS core
+is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 نقشه راه «تنه و شاخه‌ها»: [ROADMAP.md](ROADMAP.md) — Trunk & Branches roadmap: [ROADMAP.md](ROADMAP.md)
@@ -314,6 +316,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.1.9
+
+اسم پنل **TipUI** شد (هدر، لاگین، صفحه اشتراک، گزارش تشخیصی، `tip-ui`، عنوان مرورگر و مستندات)؛ نام پروتکل AnyTLS سر جایش ماند و هویت TipsTopNetwork و لوگوی رسمی دست نخورد. هسته sing-box رسمی (SagerNet نسخه v1.14.9 با SHA-256 در نصب‌کننده) به‌عنوان موتور سرور اضافه شد: **Trojan** روی TCP/TLS (گواهی دامنه پنل اگر فعال باشد، وگرنه خودامضا با pin) و **Shadowsocks 2022** با روش 2022-blake3-aes-128-gcm روی TCP+UDP (کلید خودکار، شمارش nftables هر دو روی یک شمارنده). هر دو زیر همان کارت پروفایل و همان اشتراک واحد Hiddify با لینک مستقیم و خروجی sing-box و Mihomo، شمارش و سقف و انقضا مثل بقیه. پورت SS2022 باید در فایروال ارائه‌دهنده برای TCP و UDP باز باشد.
 
 ## نسخه 1.1.8
 

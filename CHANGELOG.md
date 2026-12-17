@@ -1,5 +1,23 @@
 # Changelog — تغییرات
 
+## 1.1.9 — 2026-12-18
+
+- The panel is now named **TipUI** everywhere it shows: header, login,
+  subscription page, diagnostic report, `tip-ui` menu, browser title,
+  installer and docs. The AnyTLS protocol name stays as-is, and the
+  TipsTopNetwork identity/official logo are unchanged. Internal
+  service/path names (`anytls-panel`) stay for safe in-place updates;
+  the old Caddy/nginx managed-marker is still recognized.
+- sing-box server core (official SagerNet v1.14.9, SHA-256 pinned in
+  the installer) with **Trojan** (TCP/TLS; panel domain certificate when
+  SSL is active, otherwise self-signed with pin) and **Shadowsocks
+  2022** (`2022-blake3-aes-128-gcm`, TCP+UDP, auto key, nftables
+  counting for both transports on one counter). Both live under the
+  same profile card and the one Hiddify subscription with direct
+  links, sing-box outbounds and Mihomo proxies; traffic cap and expiry
+  like the other engines. The SS2022 port must be open for TCP and UDP
+  in the provider firewall.
+
 ## 1.1.8 — 2026-12-18
 
 - Xray family completed on the same pinned core: VLESS WebSocket,

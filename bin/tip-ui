@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# TipsTopNetwork AnyTLS Panel - tip-ui terminal management menu
+# TipsTopNetwork TipUI - tip-ui terminal management menu
 # Type:  tip-ui
 # Panel fork: https://github.com/armin7270/AnyTls-go-Manager
 # Menu equivalents follow the 3x-ui (MHSanaei) x-ui menu, adapted honestly
@@ -60,7 +60,7 @@ FA=(
  [confirm_yn]="ادامه می‌دهید؟ [y/N]" [cancelled]="لغو شد"
 )
 EN=(
- [title]="TipsTopNetwork AnyTLS Panel Management Menu"
+ [title]="TipsTopNetwork TipUI Management Menu"
  [exit]="Exit" [install]="Install / repair panel" [update]="Update panel (fresh clone + installer, data preserved)"
  [update_core]="Update AnyTLS core (anytls-go)" [update_menu]="Update tip-ui menu"
  [rollback]="Rollback to a previous backup" [uninstall]="Uninstall panel completely"
@@ -118,7 +118,7 @@ if (op === "getNested") {
   out(cur === null || cur === undefined ? "" : typeof cur === "object" ? JSON.stringify(cur) : cur); process.exit(0);
 }
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
-if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && ["ssh","vless","vless-ws","vless-grpc","vmess"].includes(c.protocol) && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
+if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && ["ssh","vless","vless-ws","vless-grpc","vmess","trojan","ss2022"].includes(c.protocol) && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
 if (op === "sshusers") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "ssh").map(c => (c.sshUsername || "-") + " :" + c.port + " " + c.status).join("\n")); process.exit(0); }
 if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
@@ -172,7 +172,7 @@ https_port() { local p; p="$(cfg_nested ssl.httpsPort)"; echo "${p:-$(panel_port
 backend_port() { cfg_get panelBackendPort; }
 detected_ssl_domain() {
   local d=""
-  if [ -f "$CADDY_SITE" ] && grep -q "Managed by TipsTopNetwork AnyTLS Panel" "$CADDY_SITE" 2>/dev/null; then
+  if [ -f "$CADDY_SITE" ] && grep -qE "Managed by TipsTopNetwork (TipUI|AnyTLS Panel)" "$CADDY_SITE" 2>/dev/null; then
     d="$(sed -nE 's/^([a-z0-9.-]+)(:[0-9]+)?[[:space:]]*\{.*/\1/p' "$CADDY_SITE" | head -1)"
   fi
   if [ -z "$d" ] && [ -f "/etc/nginx/sites-available/anytls-panel" ]; then
@@ -568,7 +568,7 @@ restart_tunnels() {
   local main_pid kids=""
   main_pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value 2>/dev/null || echo 0)"
   if [ -n "$main_pid" ] && [ "$main_pid" != "0" ]; then
-    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true) $(pgrep -P "$main_pid" -x hysteria 2>/dev/null || true) $(pgrep -P "$main_pid" -x sshd 2>/dev/null || true) $(pgrep -P "$main_pid" -x xray 2>/dev/null || true)"
+    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true) $(pgrep -P "$main_pid" -x hysteria 2>/dev/null || true) $(pgrep -P "$main_pid" -x sshd 2>/dev/null || true) $(pgrep -P "$main_pid" -x xray 2>/dev/null || true) $(pgrep -P "$main_pid" -x sing-box 2>/dev/null || true)"
   fi
   kids="$(echo "$kids" | tr -s " " | sed "s/^ //;s/ $//")"
   if [ -z "$kids" ]; then
@@ -590,17 +590,18 @@ show_status() {
   echo " - AnyTLS core: $(command -v anytls-server >/dev/null 2>&1 && echo installed || echo missing)"
   echo " - Hysteria2 core: $(hysteria version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo missing)"
   echo " - Xray core: $(xray version 2>/dev/null | head -1 || echo missing)"
+  echo " - sing-box core: $(sing-box version 2>/dev/null | head -1 || echo missing)"
   echo " - SSH engine (sshd): $([ -x /usr/sbin/sshd ] && /usr/sbin/sshd -V 2>&1 | head -1 || echo missing)"
   echo " - SSH tunnel accounts (no shell):"; cfg_node sshusers 2>/dev/null | sed 's/^/   /' || true
   echo ""
   systemctl status "$SERVICE_NAME" --no-pager -l 2>/dev/null | head -20 || true
   echo ""
   echo -e "${BOLD}$(fa_en "پورت‌های در حال گوش‌دادن" "Listening ports"):${NC}"
-  ss -lntp 2>/dev/null | grep -E "anytls|sshd|xray|node|:$(panel_port) " || true
+  ss -lntp 2>/dev/null | grep -E "anytls|sshd|xray|sing-box|node|:$(panel_port) " || true
   ss -lnup 2>/dev/null | grep -E "hysteria" || echo "-"
   echo ""
   echo -e "${BOLD}$(fa_en "پروسس‌ها (رمز ماسک شده)" "Processes (passwords masked)"):${NC}"
-  ps aux 2>/dev/null | grep -E "anytls-server|hysteria|sshd|xray|dist/server.cjs" | grep -v grep \
+  ps aux 2>/dev/null | grep -E "anytls-server|hysteria|sshd|xray|sing-box|dist/server.cjs" | grep -v grep \
     | sed -E 's/(-p )[^ ]+/\1******/g' || echo "-"
   pause
 }
@@ -652,7 +653,7 @@ write_caddy_site() {
   ensure_caddy_import
   local backend hp; backend="$(backend_port)"; backend="${backend:-$(panel_port)}"; hp="$(https_port)"
   {
-    echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
+    echo "# Managed by TipsTopNetwork TipUI (tip-ui). Do not edit by hand."
     if [ "$hp" = "443" ]; then
       echo "$1 {"
       [ -n "${2:-}" ] && printf '\ttls %s %s\n' "$2" "$3"

@@ -1,6 +1,6 @@
 {
-  "description": "TipsTopNetwork AnyTLS management panel: per-user AnyTLS configs with traffic accounting, expiration limits, subscription links, QR sharing and one-click Ubuntu deployment.",
+  "description": "TipsTopNetwork TipUI: multi-protocol panel (AnyTLS, VLESS Reality/WS/gRPC, VMess, Trojan, Shadowsocks 2022, SSH, Hysteria2) with traffic accounting, expiration limits, subscription links, QR sharing and one-click Ubuntu deployment.",
   "majorCapabilities": [],
-  "name": "AnyTLS Manager Panel",
+  "name": "TipUI",
   "requestFramePermissions": []
 }

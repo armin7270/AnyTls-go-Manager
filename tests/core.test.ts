@@ -19,6 +19,13 @@ import {
   generateVlessGrpcLink,
   generateVmessLink,
   buildXrayServerConfig,
+  generateTrojanLink,
+  generateSs2022Link,
+  buildSingBoxServerConfig,
+  generateSs2022Key,
+  isValidSs2022Key,
+  SINGBOX_VERSION,
+  SINGBOX_SHA256,
   buildXrayRealityServerConfig,
   generateRealityKeyPair,
   generateRealityShortId,
@@ -717,7 +724,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.8');
+  assert.equal(PANEL_VERSION, '1.1.9');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1591,4 +1598,40 @@ test('1.1.8 reality rotation: three dests collapse into one urltest group', () =
     sniList: ['www.microsoft.com', 'www.apple.com', 'www.amazon.com'],
   });
   assert.ok(v.ok && v.value.sniList.length === 3);
+});
+
+
+test('1.1.9 sing-box trojan + ss2022: links, server config, group outputs, counters', () => {
+  assert.equal(SINGBOX_VERSION, 'v1.14.9');
+  assert.match(SINGBOX_SHA256.amd64, /^[0-9a-f]{64}$/);
+  const key = generateSs2022Key();
+  assert.ok(isValidSs2022Key(key));
+  assert.ok(!isValidSs2022Key('not-a-key!!'));
+  const trojan = { host: 'api.example.com', protocol: 'trojan' as const, port: 26001, password: 'trojan-secret-1', remark: 'u', sni: 'api.example.com' };
+  const ss = { host: 'api.example.com', protocol: 'ss2022' as const, port: 26002, password: key, remark: 'u' };
+  assert.ok(generateTrojanLink(trojan).startsWith('trojan://'));
+  assert.ok(generateTrojanLink(trojan).includes('sni=api.example.com'));
+  assert.ok(generateTrojanLink(trojan).includes('allowInsecure=0'));
+  assert.ok(generateSs2022Link(ss).startsWith('ss://'));
+  const trojanCfg: any = buildSingBoxServerConfig({ protocol: 'trojan', port: 26001, password: 'x', certFile: '/c.pem', keyFile: '/k.pem', serverName: 'api.example.com' });
+  assert.equal(trojanCfg.inbounds[0].type, 'trojan');
+  assert.equal(trojanCfg.inbounds[0].tls.certificate_path, '/c.pem');
+  const ssCfg: any = buildSingBoxServerConfig({ protocol: 'ss2022', port: 26002, password: key });
+  assert.equal(ssCfg.inbounds[0].type, 'shadowsocks');
+  assert.equal(ssCfg.inbounds[0].method, '2022-blake3-aes-128-gcm');
+  assert.deepEqual(ssCfg.inbounds[0].network, ['tcp', 'udp']);
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'any-secret-123', remark: 'u', sni: 'cloudflare.com' };
+  const group: any = generateHiddifySingBoxMulti([any, trojan, ss]);
+  const selector = group.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  for (const tag of ['u · Trojan', 'u · Shadowsocks 2022']) assert.ok(selector.outbounds.includes(tag), tag);
+  const clash = generateClashMulti([any, trojan, ss]);
+  assert.match(clash, /type: trojan/);
+  assert.match(clash, /cipher: 2022-blake3-aes-128-gcm/);
+  const counters = parseNftCountersByKey('counter trojan_in_26001 { bytes 10 } counter ss2022_out_26002 { bytes 20 }');
+  assert.equal(counters['trojan:26001'], 10);
+  assert.equal(counters['ss2022:26002'], 20);
+  assert.ok(validateConfigInput({ remark: 'x', protocol: 'trojan', port: 26001 }).ok);
+  assert.ok(validateConfigInput({ remark: 'x', protocol: 'ss2022', port: 26002 }).ok);
+  assert.equal(validateConfigInput({ remark: 'x', protocol: 'ss2022', port: 26002, password: 'not-a-key!!' }).ok, false);
 });

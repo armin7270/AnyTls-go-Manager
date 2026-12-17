@@ -1,9 +1,9 @@
-// Pure, testable core logic for the TipsTopNetwork AnyTLS Panel.
+// Pure, testable core logic for TipsTopNetwork TipUI.
 // No filesystem, network or process access lives in this file.
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.8';
+export const PANEL_VERSION = '1.1.9';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -18,6 +18,22 @@ export const XRAY_SHA256: Record<string, string> = {
   amd64: 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82',
   arm64: '64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be',
 };
+/** Official sing-box core pinned by install.sh (SagerNet/sing-box). */
+export const SINGBOX_VERSION = 'v1.14.9';
+export const SINGBOX_SHA256: Record<string, string> = {
+  amd64: '24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33',
+  arm64: '4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505',
+};
+export const SS2022_METHOD = '2022-blake3-aes-128-gcm';
+/** SS2022 key check: base64 of 16 bytes (aes-128) or 32 bytes (aes-256). */
+export function isValidSs2022Key(v: unknown): v is string {
+  if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
+  try { const n = Buffer.from(v, 'base64').length; return n === 16 || n === 32; } catch { return false; }
+}
+export function generateSs2022Key(): string {
+  return crypto.randomBytes(16).toString('base64');
+}
+
 /** Reality destination presets: real TLS sites that support HTTP/2. */
 export const REALITY_SNI_PRESETS = ['www.microsoft.com', 'www.apple.com', 'www.amazon.com', 'dl.google.com'] as const;
 /** Reality dest scan candidates (1.1.8): real sites expected to offer
@@ -160,10 +176,11 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022';
 export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
-    value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess'
+    value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess' ||
+    value === 'trojan' || value === 'ss2022'
     ? value
     : 'anytls';
 }
@@ -172,6 +189,11 @@ export function isXrayProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
   return v === 'vless' || v === 'vless-ws' || v === 'vless-grpc' || v === 'vmess';
 }
+/** sing-box server protocols (1.1.9 Trojan + Shadowsocks 2022). */
+export function isSingBoxProtocol(p: unknown): boolean {
+  const v = normalizeProtocol(p);
+  return v === 'trojan' || v === 'ss2022';
+}
 /** UUID-credential protocols (client UUID stored in password). */
 export function isUuidProtocol(p: unknown): boolean {
   return isXrayProtocol(p);
@@ -179,11 +201,11 @@ export function isUuidProtocol(p: unknown): boolean {
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'ssh' ? 5 : 6;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'ssh' ? 7 : 8;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -367,7 +389,7 @@ export function validateSslDomain(value: unknown): ValidationResult<string> {
 /** Extracts the domain from a panel-managed Caddy/nginx site (state recovery). */
 export function parseManagedProxyDomain(content: string): string {
   const text = String(content || '');
-  if (!text.includes('Managed by TipsTopNetwork AnyTLS Panel')) return '';
+  if (!text.includes('Managed by TipsTopNetwork TipUI') && !text.includes('Managed by TipsTopNetwork AnyTLS Panel')) return '';
   const nginx = text.match(/^\s*server_name\s+([a-z0-9.-]+)\s*;/im);
   const caddy = text.match(/^([a-z0-9.-]+)(?::\d+)?\s*\{/im);
   const candidate = (nginx?.[1] || caddy?.[1] || '').toLowerCase();
@@ -551,7 +573,7 @@ export function buildCaddyfile(domain: string, backendPort: number, options: Pro
     '\t}',
   ];
   const header = [
-    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand;',
+    '# Managed by TipsTopNetwork TipUI (tip-ui). Do not edit by hand;',
     '# use the panel Settings > Domain & HTTPS or the tip-ui menu instead.',
   ];
   const httpsPort = options.httpsPort || null;
@@ -593,7 +615,7 @@ export function buildNginxSite(domain: string, backendPort: number, options: Pro
     '\t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
     '\t\tproxy_set_header X-Forwarded-Proto $scheme;',
   ];
-  const header = ['# Managed by TipsTopNetwork AnyTLS Panel (tip-ui).'];
+  const header = ['# Managed by TipsTopNetwork TipUI (tip-ui).'];
   if (!options.cert || !options.key) {
     return [
       ...header,
@@ -1179,8 +1201,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(input.protocol as string)) {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc' or 'vmess'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(input.protocol as string)) {
+      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan' or 'ss2022'", 'protocol');
     }
     protocol = input.protocol as ConfigProtocol;
   }
@@ -1206,6 +1228,9 @@ export function validateConfigInput(
     return fail('password is required', 'password');
   }
 
+  if (protocol === 'ss2022' && password !== undefined && !isValidSs2022Key(password)) {
+    return fail('Shadowsocks 2022 password must be a base64 key (leave empty to generate one)', 'password');
+  }
   if (isUuidProtocol(protocol) && password !== undefined && !isValidUuid(password)) {
     return fail('VLESS/VMess password must be a UUID (leave empty to generate one)', 'password');
   }
@@ -1215,8 +1240,8 @@ export function validateConfigInput(
   // (Hiddify never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
-  if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') {
-    // Hysteria2/SSH/WS/gRPC/VMess have no user-chosen SNI. Any supplied value is
+  if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022') {
+    // Hysteria2/SSH/WS/gRPC/VMess/Trojan/SS2022 have no user-chosen SNI. Any supplied value is
     // ignored; the server always uses the panel certificate domain or
     // the self-signed pin in outputs.
     sni = '';
@@ -1225,7 +1250,7 @@ export function validateConfigInput(
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless') {
@@ -1836,6 +1861,51 @@ export function buildXrayServerConfig(opts: {
   };
 }
 
+/** Trojan link (1.1.9): TLS with panel domain cert, or self-signed pin. */
+export function generateTrojanLink(params: LinkParams): string {
+  const query = new URLSearchParams();
+  const serverName = effectiveHysteriaServerName(params);
+  if (serverName) query.set('sni', serverName);
+  query.set('allowInsecure', params.certPinSha256 ? '1' : '0');
+  query.set('type', 'tcp');
+  return `trojan://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
+}
+
+/** Shadowsocks 2022 link (1.1.9): ss://base64(method:key)@host:port#remark */
+export function generateSs2022Link(params: LinkParams): string {
+  const userinfo = Buffer.from(`${SS2022_METHOD}:${params.password}`, 'utf8').toString('base64url');
+  return `ss://${userinfo}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
+}
+
+/** sing-box server JSON for one Trojan/SS2022 user (written mode 600). */
+export function buildSingBoxServerConfig(opts: {
+  protocol: ConfigProtocol; port: number; password: string;
+  certFile?: string; keyFile?: string; serverName?: string;
+}): Record<string, unknown> {
+  const inbound: Record<string, unknown> =
+    opts.protocol === 'ss2022'
+      ? {
+          type: 'shadowsocks', tag: 'ss2022-in', listen: '::', listen_port: opts.port,
+          network: ['tcp', 'udp'], method: SS2022_METHOD, password: opts.password,
+        }
+      : {
+          type: 'trojan', tag: 'trojan-in', listen: '::', listen_port: opts.port,
+          users: [{ name: 'user', password: opts.password }],
+          tls: {
+            enabled: true,
+            ...(opts.serverName ? { server_name: opts.serverName } : {}),
+            certificate_path: opts.certFile || '',
+            key_path: opts.keyFile || '',
+          },
+        };
+  return {
+    log: { level: 'warn', timestamp: true },
+    inbounds: [inbound],
+    outbounds: [{ type: 'direct', tag: 'direct' }],
+    route: { final: 'direct', auto_detect_interface: true },
+  };
+}
+
 export function generateDirectLink(params: LinkParams): string {
   const p = normalizeProtocol(params.protocol);
   return p === 'hysteria2' ? generateHysteria2Link(params)
@@ -1844,6 +1914,8 @@ export function generateDirectLink(params: LinkParams): string {
     : p === 'vless-ws' ? generateVlessWsLink(params)
     : p === 'vless-grpc' ? generateVlessGrpcLink(params)
     : p === 'vmess' ? generateVmessLink(params)
+    : p === 'trojan' ? generateTrojanLink(params)
+    : p === 'ss2022' ? generateSs2022Link(params)
     : generateAnyTlsLink(params);
 }
 
@@ -2009,6 +2081,32 @@ export function singBoxOutbounds(
         uuid: params.password,
         security: 'auto',
         alter_id: 0,
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (normalizeProtocol(params.protocol) === 'trojan') {
+    const serverName = effectiveHysteriaServerName(params);
+    return [
+      {
+        type: 'trojan', tag: tagBase, server: params.host, server_port: params.port,
+        password: params.password,
+        tls: {
+          enabled: true,
+          ...(serverName ? { server_name: serverName } : {}),
+          insecure: Boolean(params.certPinSha256),
+        },
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (normalizeProtocol(params.protocol) === 'ss2022') {
+    return [
+      {
+        type: 'shadowsocks', tag: tagBase, server: params.host, server_port: params.port,
+        method: SS2022_METHOD, password: params.password, network: 'tcp',
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -2356,6 +2454,28 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         '    tls: false',
         '    udp: true',
       );
+    } else if (proto === 'trojan') {
+      const serverName = effectiveHysteriaServerName(item);
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: trojan',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    password: ${yamlString(item.password)}`,
+        ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
+        `    skip-cert-verify: ${item.certPinSha256 ? 'true' : 'false'}`,
+        '    udp: true',
+      );
+    } else if (proto === 'ss2022') {
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: ss',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    cipher: ${SS2022_METHOD}`,
+        `    password: ${yamlString(item.password)}`,
+        '    udp: true',
+      );
     } else if (isSsh) {
       lines.push(
         `  - name: ${yamlString(names[0])}`,
@@ -2450,7 +2570,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
   const totals: Record<string, number> = {};
   const add = (name: unknown, bytes: unknown) => {
     if (typeof name !== 'string') return;
-    const m = /^(anytls|hy2|ssh|vless|vws|vgrpc|vmess)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
+    const m = /^(anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
     if (!m) return;
     const proto = m[1] === 'hy2' ? 'hysteria2' : m[1] === 'vws' ? 'vless-ws' : m[1] === 'vgrpc' ? 'vless-grpc' : m[1];
     const key = `${proto}:${Number(m[2])}`;
@@ -2474,7 +2594,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
     return totals;
   }
   if (typeof input === 'string') {
-    const re = /counter\s+((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
+    const re = /counter\s+((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(input)) !== null) add(m[1], Number(m[2]));
   }
@@ -2755,7 +2875,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     if (encoded !== secret) out = out.split(encoded).join('******');
   }
 
-  out = out.replace(/(anytls|hysteria2|hy2|vless|vmess):\/\/[^@\s/]+@/gi, '$1://******@');
+  out = out.replace(/(anytls|hysteria2|hy2|vless|vmess|trojan|ss):\/\/[^@\s/]+@/gi, '$1://******@');
   out = out.replace(/(ssh:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1******@');
   out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
@@ -2956,6 +3076,8 @@ export interface DiagnosticInput {
   hysteriaVersion?: string;
   hysteriaInstalled?: boolean;
   xrayVersion?: string;
+  singboxVersion?: string;
+  singboxInstalled?: boolean;
   xrayInstalled?: boolean;
   standalone: boolean;
   osInfo: string;
@@ -3029,7 +3151,7 @@ export const ANTI_LEAK_CHECKLIST_EN: string[] = [
 export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' = 'fa'): string {
   const fa = lang === 'fa';
   const L = {
-    title: fa ? 'گزارش تشخیصی پنل AnyTLS (بدون رمز و توکن)' : 'AnyTLS Panel diagnostic report (no passwords/tokens)',
+    title: fa ? 'گزارش تشخیصی TipUI (بدون رمز و توکن)' : 'TipUI diagnostic report (no passwords/tokens)',
     generated: fa ? 'زمان ساخت' : 'Generated',
     panel: fa ? 'نسخه پنل' : 'Panel version',
     core: fa ? 'نسخه هسته anytls-go' : 'anytls-go core version',
@@ -3088,6 +3210,11 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push(
     `${fa ? 'نسخه هسته Xray' : 'Xray core version'}: ${
       input.xrayInstalled ? input.xrayVersion || 'unknown' : L.coreMissing
+    }`,
+  );
+  lines.push(
+    `${fa ? 'نسخه هسته sing-box' : 'sing-box core version'}: ${
+      input.singboxInstalled ? input.singboxVersion || 'unknown' : L.coreMissing
     }`,
   );
   lines.push(`${L.standalone}: ${input.standalone ? L.yes : L.no}`);
@@ -3155,6 +3282,10 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
                     ? `transport=grpc security=none`
                     : p.protocol === 'vmess'
                       ? `transport=tcp alterId=0`
+                      : p.protocol === 'trojan'
+                        ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none}`
+                        : p.protocol === 'ss2022'
+                          ? `method=${SS2022_METHOD} network=tcp+udp`
                       : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +

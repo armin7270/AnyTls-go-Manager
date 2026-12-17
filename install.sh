@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# TipsTopNetwork AnyTLS Panel - One-Click Installer for Ubuntu 22.04+
+# TipsTopNetwork TipUI - One-Click Installer for Ubuntu 22.04+
 # Management menu after install:  tip-ui
 # Panel fork:  https://github.com/armin7270/AnyTls-go-Manager
 # Update (one line, data preserved):
@@ -28,7 +28,7 @@ NC='\033[0m' # No Color
 clear || true
 echo -e "${CYAN}${BOLD}"
 echo "================================================================"
-echo "       TipsTopNetwork AnyTLS Panel - Automated Installer        "
+echo "       TipsTopNetwork TipUI - Automated Installer              "
 echo "             Supported OS: Ubuntu 22.04 / 24.04 LTS            "
 echo "================================================================"
 echo -e "${NC}"
@@ -110,6 +110,8 @@ case "$UNAME_M" in
         HYSTERIA_SHA256="365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"
         XRAY_ASSET="Xray-linux-64.zip"
         XRAY_SHA256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+        # SHA-256 of sing-box-1.14.9-linux-amd64.tar.gz (official SagerNet/sing-box release digest, verified 2026-12-18).
+        SINGBOX_SHA256="24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
         ;;
     aarch64|arm64)
         ARCH="arm64"
@@ -120,6 +122,8 @@ case "$UNAME_M" in
         HYSTERIA_SHA256="01dc94b66fbe0b59e8ccfcc9884bf86436f705aa85d5ad91b41e4392edc2ac18"
         XRAY_ASSET="Xray-linux-arm64-v8a.zip"
         XRAY_SHA256="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
+        # SHA-256 of sing-box-1.14.9-linux-arm64.tar.gz (official release digest).
+        SINGBOX_SHA256="4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"
         ;;
     *)
         echo -e "${RED}[Error] Unsupported CPU architecture: ${UNAME_M}${NC}"
@@ -385,9 +389,41 @@ else
     fi
 fi
 
+# sing-box core (1.1.9, Trojan + Shadowsocks 2022): official
+# SagerNet/sing-box release tarball, pinned + checksum-verified.
+SINGBOX_TAG="v1.14.9"
+SINGBOX_ASSET="sing-box-1.14.9-linux-${ARCH}.tar.gz"
+SINGBOX_URL="https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_TAG}/${SINGBOX_ASSET}"
+echo "Downloading sing-box core ${SINGBOX_TAG} for linux/${ARCH}..."
+echo "Source: ${SINGBOX_URL}"
+if curl -fsSL "$SINGBOX_URL" -o /tmp/singbox-prebuilt.tar.gz; then
+    echo "Verifying sing-box SHA-256 checksum..."
+    if ! echo "${SINGBOX_SHA256}  /tmp/singbox-prebuilt.tar.gz" | sha256sum -c -; then
+        echo -e "${RED}[Error] SHA-256 checksum mismatch for ${SINGBOX_ASSET} ${SINGBOX_TAG}!${NC}"
+        rm -f /tmp/singbox-prebuilt.tar.gz
+        exit 1
+    fi
+    rm -rf /tmp/singbox-extract && mkdir -p /tmp/singbox-extract
+    tar -xzf /tmp/singbox-prebuilt.tar.gz -C /tmp/singbox-extract --strip-components=1 sing-box-1.14.9-linux-${ARCH}/sing-box
+    if [ -f /usr/local/bin/sing-box ]; then
+        cp -a /usr/local/bin/sing-box "/usr/local/bin/sing-box.bak-$(date +%Y%m%d%H%M%S)"
+    fi
+    mv -f /tmp/singbox-extract/sing-box /usr/local/bin/sing-box
+    chmod +x /usr/local/bin/sing-box
+    rm -rf /tmp/singbox-extract /tmp/singbox-prebuilt.tar.gz
+    echo -e "${GREEN}Official sing-box ${SINGBOX_TAG} (${ARCH}) installed to /usr/local/bin/sing-box${NC}"
+else
+    rm -f /tmp/singbox-prebuilt.tar.gz
+    if [ -x /usr/local/bin/sing-box ]; then
+        echo -e "${YELLOW}[Warning] sing-box download failed; keeping the existing /usr/local/bin/sing-box.${NC}"
+    else
+        echo -e "${YELLOW}[Warning] sing-box download failed; Trojan/SS2022 configs need the binary. Re-run the update to retry.${NC}"
+    fi
+fi
+
 # Setup Panel Directory. Existing data is always preserved: it is backed up
 # before copying new code over the install directory and restored after.
-echo -e "${CYAN}Step 4/5: Setting up AnyTLS Panel in ${INSTALL_DIR}...${NC}"
+echo -e "${CYAN}Step 4/5: Setting up TipUI in ${INSTALL_DIR}...${NC}"
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR/data"
 chmod 700 "$INSTALL_DIR/data"
@@ -662,7 +698,7 @@ if [ "$SSL_ACTIVE" = true ] && command -v caddy &> /dev/null; then
     esac
     if [ "$HTTPS_PORT" = "443" ]; then
         {
-            echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
+            echo "# Managed by TipsTopNetwork TipUI (tip-ui). Do not edit by hand."
             echo "${SSL_DOMAIN} {"
             [ -n "$CERT_LINE" ] && echo "$CERT_LINE"
             printf '\tencode gzip\n'
@@ -673,7 +709,7 @@ if [ "$SSL_ACTIVE" = true ] && command -v caddy &> /dev/null; then
         } > "$CADDY_SITE_FILE"
     else
         {
-            echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
+            echo "# Managed by TipsTopNetwork TipUI (tip-ui). Do not edit by hand."
             echo "${SSL_DOMAIN} {"
             [ -n "$CERT_LINE" ] && echo "$CERT_LINE"
             printf '\tencode gzip\n'
@@ -722,7 +758,7 @@ fi
 # Final report
 echo ""
 echo -e "${GREEN}${BOLD}================================================================${NC}"
-echo -e "${GREEN}${BOLD}   TipsTopNetwork AnyTLS Panel Installed Successfully!          ${NC}"
+echo -e "${GREEN}${BOLD}   TipsTopNetwork TipUI Installed Successfully!          ${NC}"
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 if [ "$SSL_ACTIVE" = true ]; then
     if [ "$HTTPS_PORT" = "443" ]; then PANEL_URL="https://${SSL_DOMAIN}${SECRET_PATH}"; else PANEL_URL="https://${SSL_DOMAIN}:${HTTPS_PORT}${SECRET_PATH}"; fi

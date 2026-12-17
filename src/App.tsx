@@ -1147,6 +1147,24 @@ function ProtocolField({
           >
             {t('protocolVmess')}
           </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'trojan'}
+            className={`tab-btn flex-1 ${protocol === 'trojan' ? 'active' : ''}`}
+            onClick={() => setProtocol('trojan')}
+          >
+            {t('protocolTrojan')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'ss2022'}
+            className={`tab-btn flex-1 ${protocol === 'ss2022' ? 'active' : ''}`}
+            onClick={() => setProtocol('ss2022')}
+          >
+            {t('protocolSs2022')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1160,6 +1178,12 @@ function ProtocolField({
       )}
       {(protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') && (
         <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolXrayPlainNote')}</p>
+      )}
+      {protocol === 'trojan' && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolTrojanNote')}</p>
+      )}
+      {protocol === 'ss2022' && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolSs2022Note')}</p>
       )}
     </div>
   );
@@ -1395,6 +1419,11 @@ function ConfigFormModal({
             if (p === 'vless' || p === 'vless-ws' || p === 'vless-grpc' || p === 'vmess') {
               if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
             }
+            if (p === 'ss2022') {
+              const bytes = new Uint8Array(16);
+              crypto.getRandomValues(bytes);
+              setPassword(btoa(String.fromCharCode(...bytes)));
+            }
           }}
         />
         {converting && (
@@ -1436,13 +1465,19 @@ function ConfigFormModal({
           <Field label={t('fieldPassword')} error={errors.password}>
             <span className="flex gap-2">
               <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
-              <button type="button" className="btn btn-sm" onClick={() => setPassword(['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(protocol) ? crypto.randomUUID() : generateRandomPassword())}>
+              <button type="button" className="btn btn-sm" onClick={() => setPassword(
+                  ['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(protocol)
+                    ? crypto.randomUUID()
+                    : protocol === 'ss2022'
+                      ? btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
+                      : generateRandomPassword(),
+                )}>
                 <Dices size={15} />
                 {t('generatePassword')}
               </button>
             </span>
           </Field>
-          {protocol === 'hysteria2' ? (
+          {protocol === 'hysteria2' || protocol === 'trojan' ? (
             <PanelCertField ssl={ssl} />
           ) : protocol === 'ssh' ? (
             <SshField username={editing?.sshUsername} />
@@ -1594,7 +1629,7 @@ function BulkCreateModal({
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
-          {protocol === 'hysteria2' ? (
+          {protocol === 'hysteria2' || protocol === 'trojan' ? (
             <PanelCertField ssl={ssl} />
           ) : protocol === 'ssh' ? (
             <SshField />
@@ -3356,6 +3391,8 @@ const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   'vless-ws': 'VLESS WebSocket',
   'vless-grpc': 'VLESS gRPC',
   vmess: 'VMess',
+  trojan: 'Trojan',
+  ss2022: 'Shadowsocks 2022',
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
 };
@@ -3368,6 +3405,8 @@ function protocolDetail(config: AnyTlsConfig): string {
   if (config.protocol === 'vless-ws') return `TCP · WS · ${config.wsPath || ''}`;
   if (config.protocol === 'vless-grpc') return `TCP · gRPC · ${config.grpcServiceName || ''}`;
   if (config.protocol === 'vmess') return 'TCP · VMess AEAD';
+  if (config.protocol === 'trojan') return `TCP · TLS · ${config.sni || ''}`;
+  if (config.protocol === 'ss2022') return 'TCP+UDP · 2022-blake3-aes-128-gcm';
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -3382,6 +3421,10 @@ function addProtocolLabelKey(proto: ConfigProtocol) {
           ? 'addVlessGrpcProtocol'
           : proto === 'vmess'
             ? 'addVmessProtocol'
+            : proto === 'trojan'
+              ? 'addTrojanProtocol'
+              : proto === 'ss2022'
+                ? 'addSs2022Protocol'
             : proto === 'hysteria2'
               ? 'addHysteriaProtocol'
               : 'addAnytlsProtocol';
@@ -3912,7 +3955,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.8';
+    : 'v1.1.9';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

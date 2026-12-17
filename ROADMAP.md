@@ -1,10 +1,10 @@
 # نقشه راه «تنه و شاخه‌ها» — Trunk & Branches Roadmap
 
-پنل AnyTLS قدم‌به‌قدم مثل درخت جلو می‌رود: اول تنه محکم، بعد هر شاخه جدا.
+پنل TipUI قدم‌به‌قدم مثل درخت جلو می‌رود: اول تنه محکم، بعد هر شاخه جدا.
 **قانون درخت: شاخه تازه قبل از جاافتادن شاخه قبلی روی سرور و گوشی آرمین شروع نمی‌شود.**
 هر شاخه یک «دروازه عبور» دارد؛ تا تست دروازه روی سرور/گوشی واقعی سبز نشود، شاخه بعدی قاطی نمی‌شود.
 
-The AnyTLS panel grows like a tree: a solid trunk first, then one branch at a
+TipUI grows like a tree: a solid trunk first, then one branch at a
 time. **Tree rule: a new branch never starts before the previous branch is
 settled on Armin's real server and phone.** Every branch has a "gate" — the
 real server/phone test that must pass before the next branch begins.
@@ -134,7 +134,7 @@ Engines one by one: 1) Hysteria2, 2) TUIC, 3) SSH (no shell),
 - گروه‌بندی پروفایل پنل: ✅ 1.1.7 هر کاربر یک کارت پروفایل با همه پروتکل‌ها به‌صورت ردیف زیرمجموعه همان کارت (درخواست آرمین 2026-12-18)؛ پنل دیگر برای هر موتور کارت جدا نمی‌سازد.
 - قدم ۳ خانواده Xray: 🔄 1.1.6 هسته Xray رسمی v26.11.9 با VLESS Reality
   ساخته شد (UUID و کلید Reality هر کاربر، شمارش nftables، اشتراک گروهی
-  یک پروفایل واحد)؛ تست سرور/گوشی مانده. 1.1.8 WebSocket و gRPC و VMess و اسکن/چرخش سه‌مقصدی Reality را آورد؛ تست سرور/گوشی مانده. قدم بعدی هسته sing-box با Trojan و Shadowsocks 2022، بعد TUIC و AmneziaWG.
+  یک پروفایل واحد)؛ تست سرور/گوشی مانده. 1.1.8 WebSocket و gRPC و VMess و اسکن/چرخش سه‌مقصدی Reality را آورد؛ تست سرور/گوشی مانده. 1.1.9 اسم پنل را TipUI کرد و هسته sing-box رسمی v1.14.9 را با Trojan و Shadowsocks 2022 آورد؛ تست سرور/گوشی مانده. قدم بعدی مرکز TLS و گواهی، بعد TUIC و ShadowTLS روی همان هسته sing-box.
 
 ## 🌱 شاخه ۷ — آینده / Branch 7 — future
 

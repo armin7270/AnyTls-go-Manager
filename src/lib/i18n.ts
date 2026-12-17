@@ -3,8 +3,8 @@
 export type Lang = 'fa' | 'en';
 
 const fa = {
-  appTitle: 'پنل AnyTLS',
-  panelName: 'TipsTopNetwork AnyTLS Panel',
+  appTitle: 'TipUI',
+  panelName: 'TipsTopNetwork TipUI',
   loading: 'در حال بارگذاری…',
   retry: 'تلاش دوباره',
   networkError: 'اتصال به سرور برقرار نشد. اینترنت یا وضعیت سرور را بررسی کنید.',
@@ -26,8 +26,8 @@ const fa = {
   optional: 'اختیاری',
 
   // Auth
-  loginTitle: 'ورود به پنل',
-  loginSubtitle: 'برای مدیریت کاربران AnyTLS وارد شوید',
+  loginTitle: 'ورود به TipUI',
+  loginSubtitle: 'برای مدیریت کاربران و پروتکل‌ها وارد شوید',
   username: 'نام کاربری',
   password: 'رمز عبور',
   login: 'ورود',
@@ -48,12 +48,12 @@ const fa = {
   serverIp: 'IP سرور',
   settings: 'تنظیمات',
   installGuide: 'راهنمای نصب',
-  downloadZip: 'دانلود ZIP پنل',
+  downloadZip: 'دانلود ZIP ‏TipUI',
   menu: 'منو',
   navDashboard: 'داشبورد',
   navConfigs: 'کانفیگ‌ها و کاربران',
   navConfigsShort: 'کانفیگ‌ها',
-  configsTitle: 'کانفیگ‌ها و کاربران AnyTLS',
+  configsTitle: 'کانفیگ‌ها و کاربران',
   configsSubtitle: 'مدیریت کاربران، حجم، انقضا و اشتراک‌ها',
   versionLabel: 'نسخه',
 
@@ -104,6 +104,12 @@ const fa = {
   addVlessWsProtocol: 'افزودن VLESS WebSocket به همین کاربر',
   addVlessGrpcProtocol: 'افزودن VLESS gRPC به همین کاربر',
   addVmessProtocol: 'افزودن VMess به همین کاربر',
+  protocolTrojan: 'Trojan (TCP/TLS)',
+  protocolSs2022: 'Shadowsocks 2022 (TCP+UDP)',
+  protocolTrojanNote: 'Trojan روی هسته sing-box و TLS کار می‌کند؛ اگر SSL دامنه پنل فعال باشد همان گواهی واقعی استفاده می‌شود، وگرنه گواهی خودامضا با pin ساخته می‌شود.',
+  protocolSs2022Note: 'Shadowsocks 2022 روی هسته sing-box با روش 2022-blake3-aes-128-gcm و TCP+UDP کار می‌کند؛ کلید خودکار ساخته می‌شود. پورت باید در فایروال ارائه‌دهنده برای TCP و UDP باز باشد.',
+  addTrojanProtocol: 'افزودن Trojan به همین کاربر',
+  addSs2022Protocol: 'افزودن Shadowsocks 2022 به همین کاربر',
   realityRotation: 'چرخش Reality با حداقل سه مقصد',
   realityRotationHint: 'هر مقصد یک زیرکانفیگ Reality جدا زیر همین پروفایل می‌شود (هر inbound فقط یک dest دارد) و در اشتراک با urltest خودکار سریع‌ترین مقصد سالم انتخاب می‌شود. اسکن، مقصدها را از سرور و مرورگر تو تست می‌کند و فقط TLS 1.3 و HTTP/2 دارها قبول می‌شوند.',
   addRealityRotation: 'افزودن چرخش Reality (سه مقصد)',
@@ -307,7 +313,7 @@ const fa = {
   noLogs: 'لاگی ثبت نشده است',
 
   // Settings
-  settingsTitle: 'تنظیمات پنل',
+  settingsTitle: 'تنظیمات TipUI',
   secPassword: 'تغییر رمز پنل',
   secPanel: 'پورت و دامنه پنل',
   panelPort: 'پورت پنل',
@@ -419,7 +425,7 @@ const fa = {
   installDone: 'بعد از نصب، در ترمینال سرور دستور tip-ui منوی مدیریت را باز می‌کند.',
 
   // Public subscription page
-  subTitle: 'اشتراک AnyTLS',
+  subTitle: 'اشتراک TipUI',
   subInvalid: 'این لینک اشتراک معتبر نیست یا حذف شده است.',
   subStatus: 'وضعیت اشتراک',
   subTraffic: 'ترافیک مصرفی',
@@ -449,7 +455,7 @@ const fa = {
 
   // Live logs + diagnostics
   navLogs: 'لاگ زنده',
-  liveLogsTitle: 'لاگ زنده پنل و پروسس‌ها',
+  liveLogsTitle: 'لاگ زنده TipUI و پروسس‌ها',
   liveLogsSubtitle: 'رمزها و توکن‌ها خودکار ماسک می‌شوند؛ با خیال راحت کپی و اشتراک بگذارید',
   logLevelAll: 'همه سطح‌ها',
   logLevelInfo: 'اطلاع',
@@ -489,8 +495,8 @@ const fa = {
 export type I18nKey = keyof typeof fa;
 
 const en: Record<I18nKey, string> = {
-  appTitle: 'AnyTLS Panel',
-  panelName: 'TipsTopNetwork AnyTLS Panel',
+  appTitle: 'TipUI',
+  panelName: 'TipsTopNetwork TipUI',
   loading: 'Loading…',
   retry: 'Retry',
   networkError: 'Could not reach the server. Check your connection or the server status.',
@@ -511,8 +517,8 @@ const en: Record<I18nKey, string> = {
   gb: 'GB',
   optional: 'optional',
 
-  loginTitle: 'Panel sign-in',
-  loginSubtitle: 'Sign in to manage AnyTLS users',
+  loginTitle: 'TipUI sign-in',
+  loginSubtitle: 'Sign in to manage users and protocols',
   username: 'Username',
   password: 'Password',
   login: 'Sign in',
@@ -532,12 +538,12 @@ const en: Record<I18nKey, string> = {
   serverIp: 'Server IP',
   settings: 'Settings',
   installGuide: 'Install guide',
-  downloadZip: 'Download panel ZIP',
+  downloadZip: 'Download TipUI ZIP',
   menu: 'Menu',
   navDashboard: 'Dashboard',
   navConfigs: 'Configs & users',
   navConfigsShort: 'Configs',
-  configsTitle: 'AnyTLS configs & users',
+  configsTitle: 'Configs & users',
   configsSubtitle: 'Manage users, traffic, expiry and subscriptions',
   versionLabel: 'Version',
 
@@ -585,6 +591,12 @@ const en: Record<I18nKey, string> = {
   addVlessWsProtocol: 'Add VLESS WebSocket to this user',
   addVlessGrpcProtocol: 'Add VLESS gRPC to this user',
   addVmessProtocol: 'Add VMess to this user',
+  protocolTrojan: 'Trojan (TCP/TLS)',
+  protocolSs2022: 'Shadowsocks 2022 (TCP+UDP)',
+  protocolTrojanNote: 'Trojan runs on the sing-box core over TLS; with panel domain SSL it uses that real certificate, otherwise a self-signed pinned certificate.',
+  protocolSs2022Note: 'Shadowsocks 2022 runs on the sing-box core with 2022-blake3-aes-128-gcm over TCP+UDP; the key is generated automatically. The port must be open for TCP and UDP in the provider firewall.',
+  addTrojanProtocol: 'Add Trojan to this user',
+  addSs2022Protocol: 'Add Shadowsocks 2022 to this user',
   realityRotation: 'Reality rotation with at least three destinations',
   realityRotationHint: 'Each destination becomes its own Reality sub-config under this profile (one dest per inbound) and the subscription auto-picks the fastest healthy dest via urltest. The scan tests destinations from the server and your browser; only TLS 1.3 + HTTP/2 destinations pass.',
   addRealityRotation: 'Add Reality rotation (three destinations)',
@@ -781,7 +793,7 @@ const en: Record<I18nKey, string> = {
   restarted: 'Process restarted',
   noLogs: 'No logs recorded',
 
-  settingsTitle: 'Panel settings',
+  settingsTitle: 'TipUI settings',
   secPassword: 'Change panel password',
   secPanel: 'Panel port & domain',
   panelPort: 'Panel port',
@@ -891,7 +903,7 @@ const en: Record<I18nKey, string> = {
   installZipSteps: 'Download the ZIP, upload it to the server, then:',
   installDone: 'After installing, running tip-ui in the server terminal opens the management menu.',
 
-  subTitle: 'AnyTLS subscription',
+  subTitle: 'TipUI subscription',
   subInvalid: 'This subscription link is invalid or has been removed.',
   subStatus: 'Subscription status',
   subTraffic: 'Traffic used',
