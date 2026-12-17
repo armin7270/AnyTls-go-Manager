@@ -1,5 +1,23 @@
 # Changelog — تغییرات
 
+## 1.0.6 — 2026-12-17
+
+### فارسی
+
+- **اشتراک Hiddify حالا sing-box JSON کامل است:** بعضی نسخه‌های Hiddify لینک `anytls://` را نمی‌شناسند و افزودن پروفایل با خطای Unsupported scheme شکست می‌خورد. اشتراک Hiddify و دکمه اصلی «افزودن به Hiddify» حالا کانفیگ کامل ضدنشست sing-box را با هدرهای اشتراک می‌دهند؛ لینک مستقیم AnyTLS برای کلاینت‌های پشتیبانی‌کننده با برچسب صادقانه مانده و راهنمای کپی sing-box و افزودن دستی در صفحه اشتراک و مودال آمده است.
+- **هدایت خودکار بعد از تغییر مسیر مخفی اصلاح ریشه‌ای شد:** در 1.0.5 مرورگر با آدرس مطلق ساخته‌شده از هاست/IP ذخیره‌شده هدایت می‌شد و قبلش هم داده‌ها با مسیر قدیمی تازه‌سازی می‌شدند (404)؛ اگر هاست ذخیره‌شده با هاستی که ادمین از آن وارد شده بود یکی نبود، نشست گم و آدرس تازه دستی وارد می‌شد. حالا صفحه «در حال انتقال به آدرس تازه» نشان داده می‌شود و هدایت روی همان origin فعلی انجام می‌شود تا نشست بماند و کاربر از پنل بیرون نیفتد.
+- **دکمه «ری‌استارت پنل» مثل x-ui:** در تنظیمات پنل (فارسی/انگلیسی) و گزینه ۱۴ منوی `tip-ui` با تأیید صریح؛ فقط سرویس پنل ری‌استارت می‌شود و خودکار به همان آدرس برمی‌گردید. هشدار صادقانه در UI: تونل‌های AnyTLS در همان cgroup سرویس‌اند، چند ثانیه قطع و خودکار دوباره وصل می‌شوند. endpoint فقط ادمین، با rate-limit (۳ بار در ۱۰ دقیقه) و audit بدون راز است.
+- **گزارش تشخیصی کامل شد:** وضعیت SSL و دامنه و روش و پورت HTTPS و انقضای گواهی، تنظیم‌بودن مسیر مخفی با شکل ماسک‌شده و آدرس ورود پنل با مسیر ماسک‌شده در گزارش می‌آید؛ رمز/توکن/مسیر کامل هرگز چاپ نمی‌شود. مسیر مخفی به فهرست رازهای ماسک‌شونده لاگ زنده هم اضافه شد.
+- **ورود ناموفق در audit ثبت می‌شود** با IP ماسک‌شده؛ پیام خطای ورود همچنان عمومی است و rate-limit ورود (۵ تلاش در ۱۵ دقیقه) سر جایش است.
+
+### English
+
+- **Hiddify subscription is now a full sing-box JSON:** some Hiddify builds cannot parse `anytls://` links and profile import failed with Unsupported scheme. The Hiddify subscription and the primary Add to Hiddify button now serve the full anti-leak sing-box config with subscription headers; the direct AnyTLS link stays for supporting clients with an honest label, and copy-sing-box manual import guidance is in the subscription page and modal.
+- **Root-cause fix for the redirect after a secret-path change:** in 1.0.5 the browser was sent to an absolute URL built from the stored public host/IP, after refreshing data under the old (now 404) path; when the stored host differed from the one the admin was using, the session was lost and the new address had to be typed by hand. Now a "moving to the new address" screen shows and the redirect stays on the current origin, preserving the session.
+- **x-ui style "Restart panel" button:** in Settings (FA/EN) and `tip-ui` option 14, with explicit confirmation; only the panel service restarts and you return to the same address automatically. Honest UI warning: AnyTLS tunnels share the service cgroup, so they drop for a few seconds and reconnect. The endpoint is admin-only, rate-limited (3 per 10 minutes) and audited without secrets.
+- **Complete diagnostic report:** SSL status/domain/provider/HTTPS port/cert expiry, whether a secret path is set (masked) and the masked panel login address are included; passwords/tokens/the full path are never printed. The secret path also joined the live-log redaction list.
+- **Failed logins are audited** with a masked IP; the login error stays generic and the 5-per-15-minutes rate limit is unchanged.
+
 ## 1.0.5 — 2026-12-17
 
 ### فارسی

@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.0.5"
+TIP_UI_VERSION="1.0.6"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -1127,7 +1127,8 @@ main_menu() {
       11) view_settings ;;
       12) start_panel ;;
       13) stop_panel ;;
-      14) restart_service; pause ;;
+      14) echo "$(fa_en "پنل ری‌استارت شود؟ تونل‌ها چند ثانیه قطع و خودکار وصل می‌شوند و پنل به همین آدرس برمی‌گردد:" "Restart the panel? Tunnels drop for a few seconds, reconnect automatically, and the panel returns to this address:") $(panel_url)"
+          confirm && restart_service; pause ;;
       15) restart_tunnels ;;
       16) show_status ;;
       17) logs_menu ;;

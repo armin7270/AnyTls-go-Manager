@@ -80,7 +80,6 @@ import {
   generateAnyTlsLink,
   generateClashYaml,
   generateRandomPassword,
-  hiddifyDirectImportLink,
   hiddifySubscriptionImportLink,
   subscriptionFetchWarning,
   generateSingBoxJson,
@@ -1525,7 +1524,7 @@ function QrShareModal({
         <AntiLeakGuide />
 
         <div className="w-full">
-          <a className="btn btn-primary w-full" href={hiddifyDirectImportLink(link)}>
+          <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}>
             <Share2 size={16} />
             {t('addToHiddify')}
           </a>
@@ -1736,6 +1735,58 @@ function SettingsModal({
   const [secretPassword, setSecretPassword] = useState('');
   const [secretBusy, setSecretBusy] = useState(false);
   const [secretError, setSecretError] = useState('');
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [moving, setMoving] = useState<{ title: string; url: string } | null>(null);
+
+  // Full-screen handover overlay (1.0.6): after a secret-path change or a
+  // panel restart the admin is taken to the (new) address automatically
+  // on the SAME origin — never via a stored host/IP, which lost the
+  // session and stranded the admin on a dead address in 1.0.5.
+  const goToPanelAddress = (redirectPath: string, title: string, waitForUp: boolean) => {
+    const target = `${window.location.origin}${redirectPath || '/'}`;
+    setMoving({ title, url: target });
+    if (!waitForUp) {
+      window.setTimeout(() => window.location.assign(target), 900);
+      return;
+    }
+    const startedAt = Date.now();
+    const poll = async () => {
+      try {
+        const res = await fetch(target, { cache: 'no-store' });
+        if (res.ok && Date.now() - startedAt > 2500) {
+          window.location.assign(target);
+          return;
+        }
+      } catch {
+        /* panel still down; keep waiting */
+      }
+      if (Date.now() - startedAt > 45000) {
+        window.location.assign(target);
+        return;
+      }
+      window.setTimeout(poll, 1500);
+    };
+    window.setTimeout(poll, 2000);
+  };
+
+  const restartPanel = () => {
+    askConfirm({
+      title: t('restartPanelConfirmTitle'),
+      message: t('restartPanelConfirmMsg'),
+      confirmLabel: t('restartPanel'),
+      danger: true,
+      onConfirm: async () => {
+        setRestartBusy(true);
+        try {
+          const res = await api.restartPanel();
+          goToPanelAddress(res.redirectPath, t('restartingPanel'), true);
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
+          setRestartBusy(false);
+        }
+      },
+    });
+  };
   const fileRef = useRef<HTMLInputElement>(null);
 
   const refreshSsl = async (live = false) => {
@@ -1960,10 +2011,9 @@ function SettingsModal({
         setSecretBusy(true);
         try {
           const res = await api.changeBasePath({ currentPassword: secretPassword, newBasePath: clean });
-          toast(res.message);
-          await onSaved();
-          // Take the admin straight to the new address; the old one is dead.
-          window.location.assign(res.panelUrl);
+          // Do NOT refresh data here: every API call under the old path
+          // 404s now. Hand over to the new address on this same origin.
+          goToPanelAddress(res.redirectPath, t('movingToNewAddress'), false);
         } catch (err) {
           setSecretError(errorMessage(err, t));
         } finally {
@@ -2303,6 +2353,54 @@ function SettingsModal({
           </div>
         );
       })()}
+
+      {sectionTitle(<RotateCcw size={18} />, t('restartPanel'))}
+      <div
+        className="rounded-[20px] p-4 flex flex-col gap-3"
+        style={{
+          background: 'var(--surface2)',
+          border: '1px solid var(--border)',
+          boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+        }}
+      >
+        <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+          {t('restartPanelHint')}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="btn btn-danger" onClick={restartPanel} disabled={restartBusy}>
+            {restartBusy && <Loader2 size={16} className="spin" />}
+            <RotateCcw size={16} />
+            {t('restartPanel')}
+          </button>
+        </div>
+      </div>
+
+      {moving && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center p-6"
+          style={{ background: 'rgba(4,9,20,0.72)', backdropFilter: 'blur(10px) saturate(1.4)' }}
+          role="alertdialog"
+          aria-live="polite"
+        >
+          <div
+            className="rounded-[20px] p-6 flex flex-col items-center gap-3 text-center max-w-sm w-full"
+            style={{
+              background: 'var(--surface)',
+              border: '1px solid var(--border)',
+              boxShadow: '0 24px 60px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.10)',
+            }}
+          >
+            <Loader2 size={34} className="spin" style={{ color: 'var(--accent)' }} />
+            <p className="font-bold">{moving.title}</p>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+              {t('waitPanelUp')}
+            </p>
+            <p className="mono text-xs font-bold break-all" dir="ltr" style={{ color: 'var(--accent)' }}>
+              {moving.url}
+            </p>
+          </div>
+        </div>
+      )}
 
       {sectionTitle(<History size={18} />, t('secAudit'))}
       {audit === null ? (
@@ -3077,7 +3175,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.5';
+    : 'v1.0.6';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4109,7 +4207,7 @@ function SubPage({ token }: { token: string }) {
             )}
 
             <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>
-            <a className="btn btn-primary w-full" href={hiddifyDirectImportLink(info.link)}>
+            <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}>
               <Share2 size={16} />
               {t('addToHiddify')}
             </a>

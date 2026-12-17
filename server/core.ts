@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.5';
+export const PANEL_VERSION = '1.0.6';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -318,6 +318,49 @@ export function buildPanelHttpsUrl(
   const portPart = httpsPort && httpsPort !== 443 ? `:${httpsPort}` : '';
   const path = basePath ? (basePath.startsWith('/') ? basePath : `/${basePath}`) : '';
   return `https://${domain}${portPart}${path}`;
+}
+
+/**
+ * Same-origin redirect target after a secret-path change (1.0.6). The UI
+ * must navigate on the origin the admin is already using — building an
+ * absolute URL from the stored public host/IP sent admins to a different
+ * host (or 127.0.0.1) and lost the session, so the panel looked dead.
+ */
+export function basePathRedirectPath(basePath: string | null | undefined): string {
+  const clean = String(basePath || '').trim().replace(/^\/+|\/+$/g, '');
+  return clean ? `/${clean}` : '/';
+}
+
+/** Masks a secret path for diagnostics: '/nino' -> '/n***'. */
+export function maskSecretPath(basePath: string | null | undefined): string {
+  const clean = String(basePath || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!clean) return '(none)';
+  return `/${clean[0]}***`;
+}
+
+/** Masks the secret-path segment of a panel URL for diagnostics. */
+export function maskPanelUrl(url: string, basePath: string | null | undefined): string {
+  const clean = String(basePath || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!clean) return url;
+  return url.replace(new RegExp(`/${clean}(?=$|[/?#])`), maskSecretPath(clean));
+}
+
+/** Sliding-window rate limit check (pure; caller stores the hits). */
+export function rateLimitExceeded(
+  hits: number[],
+  now: number,
+  max: number,
+  windowMs: number,
+): { limited: boolean; retryAfterSec: number; kept: number[] } {
+  const kept = hits.filter((t) => now - t < windowMs);
+  if (kept.length >= max) {
+    return {
+      limited: true,
+      retryAfterSec: Math.max(1, Math.ceil((kept[0] + windowMs - now) / 1000)),
+      kept,
+    };
+  }
+  return { limited: false, retryAfterSec: 0, kept };
 }
 
 export interface ProxySiteOptions {
@@ -1633,6 +1676,20 @@ export interface DiagnosticInput {
     lastSyncAt: string | null;
     error: string | null;
   };
+  /** Domain HTTPS state (1.0.6); domain is not a secret, path stays masked. */
+  ssl?: {
+    domain: string;
+    status: string;
+    provider: string;
+    httpsPort: number | null;
+    expiresAt: string | null;
+    lastError: string | null;
+  } | null;
+  /** Whether a secret panel path is set, and its masked form. */
+  secretPathSet?: boolean;
+  secretPathMasked?: string;
+  /** Panel login address with the secret segment masked. */
+  panelUrlMasked?: string;
   processes: DiagnosticProcess[];
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
@@ -1694,6 +1751,12 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
     noErrors: fa ? 'خطای اخیری ثبت نشده' : 'no recent errors',
     checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (Hiddify)' : 'Client anti-leak checklist (Hiddify)',
+    ssl: fa ? 'HTTPS دامنه (SSL)' : 'Domain HTTPS (SSL)',
+    sslNone: fa ? 'فعال نیست' : 'not active',
+    secretPath: fa ? 'مسیر مخفی پنل' : 'Secret panel path',
+    secretPathSet: fa ? 'تنظیم شده (ماسک‌شده)' : 'set (masked)',
+    secretPathNone: fa ? 'تنظیم نشده (ریشه)' : 'not set (root)',
+    panelUrl: fa ? 'آدرس ورود پنل (ماسک‌شده)' : 'Panel login address (masked)',
     yes: fa ? 'بله' : 'yes',
     no: fa ? 'نه' : 'no',
   };
@@ -1710,6 +1773,21 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push(
     `${L.panelPort}: ${input.panelPort} (${input.panelListening ? L.listening : L.notListening})`,
   );
+  const ssl = input.ssl;
+  if (ssl && ssl.domain) {
+    lines.push(
+      `${L.ssl}: ${ssl.status} domain=${ssl.domain} provider=${ssl.provider}` +
+        ` httpsPort=${ssl.httpsPort ?? input.panelPort}` +
+        `${ssl.expiresAt ? ` expires=${ssl.expiresAt}` : ''}` +
+        `${ssl.lastError ? ` error: ${ssl.lastError}` : ''}`,
+    );
+  } else {
+    lines.push(`${L.ssl}: ${L.sslNone}`);
+  }
+  lines.push(
+    `${L.secretPath}: ${input.secretPathSet ? `${L.secretPathSet} ${input.secretPathMasked || ''}`.trim() : L.secretPathNone}`,
+  );
+  if (input.panelUrlMasked) lines.push(`${L.panelUrl}: ${input.panelUrlMasked}`);
   lines.push('');
   const egressPlace = [input.egress.country, input.egress.city].filter(Boolean).join(' / ');
   lines.push(

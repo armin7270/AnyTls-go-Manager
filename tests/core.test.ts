@@ -36,6 +36,10 @@ import {
   generateSecretPath,
   pickBackendPort,
   buildPanelHttpsUrl,
+  basePathRedirectPath,
+  maskSecretPath,
+  maskPanelUrl,
+  rateLimitExceeded,
   normalizeSslState,
   buildCaddyfile,
   buildNginxSite,
@@ -545,13 +549,19 @@ test('buildDiagnosticReport is honest about unavailable data and carries checkli
 });
 
 
-test('hiddify direct deep link needs no server fetch and keeps sni+insecure', () => {
-  const direct = 'anytls://secret@203.0.113.7:8443?sni=zoom.us&insecure=1#User-01';
-  const deep = hiddifyDirectImportLink(direct);
-  assert.equal(deep, `hiddify://import/${direct}`);
-  assert.ok(!deep.includes('/api/sub/'), 'direct import must not fetch the panel');
+test('hiddify primary import is the sing-box subscription, not an anytls:// link', () => {
+  // Regression: Hiddify builds without anytls:// URI parsing fail with
+  // "Unsupported scheme 'anytls'"; the subscription endpoint serves a
+  // full sing-box JSON config instead (official Hiddify docs).
   const sub = hiddifySubscriptionImportLink('https://vpn.example.com', 'tok123', 'User 01');
   assert.equal(sub, 'hiddify://import/https://vpn.example.com/api/sub/tok123/hiddify#User%2001');
+  assert.ok(!sub.includes('anytls://'), 'primary Hiddify import must not embed an anytls:// link');
+  const full = generateSingBoxFull(linkParams) as any;
+  assert.ok(full.outbounds.some((o: any) => o.type === 'anytls'));
+  assert.equal(full.route.final, 'proxy');
+  // Legacy direct-link helper stays for clients that parse anytls://.
+  const direct = 'anytls://secret@203.0.113.7:8443?sni=zoom.us&insecure=1#User-01';
+  assert.equal(hiddifyDirectImportLink(direct), `hiddify://import/${direct}`);
 });
 
 test('subscriptionFetchWarning: http/IP warns, https domain does not', () => {
@@ -672,8 +682,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.5 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.5');
+test('panel version is 1.0.6 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.6');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -843,4 +853,78 @@ test('normalizeSslState keeps httpsPort and validateBackup keeps backend port', 
   assert.equal(restored.ok, true);
   assert.equal(restored.value.panelBackendPort, 12053);
   assert.equal(restored.value.ssl?.httpsPort, 2053);
+});
+
+// --- 1.0.6: same-origin redirect, panel restart, full diagnostics -------
+
+test('basePathRedirectPath is a same-origin path, never an absolute URL', () => {
+  assert.equal(basePathRedirectPath('/nino'), '/nino');
+  assert.equal(basePathRedirectPath('nino'), '/nino');
+  assert.equal(basePathRedirectPath('/nino/'), '/nino');
+  assert.equal(basePathRedirectPath(''), '/');
+  assert.equal(basePathRedirectPath(null), '/');
+  assert.equal(basePathRedirectPath(undefined), '/');
+});
+
+test('maskSecretPath and maskPanelUrl never leak the full secret path', () => {
+  assert.equal(maskSecretPath('/nino'), '/n***');
+  assert.equal(maskSecretPath(''), '(none)');
+  assert.equal(
+    maskPanelUrl('https://panel.example.com:2053/nino', '/nino'),
+    'https://panel.example.com:2053/n***',
+  );
+  assert.equal(maskPanelUrl('http://203.0.113.10:2053', ''), 'http://203.0.113.10:2053');
+});
+
+test('rateLimitExceeded enforces the restart budget with retry-after', () => {
+  const now = 1_000_000;
+  const windowMs = 10 * 60 * 1000;
+  assert.equal(rateLimitExceeded([], now, 3, windowMs).limited, false);
+  assert.equal(rateLimitExceeded([now - 1000, now - 2000], now, 3, windowMs).limited, false);
+  const blocked = rateLimitExceeded([now - 3000, now - 2000, now - 1000], now, 3, windowMs);
+  assert.equal(blocked.limited, true);
+  assert.ok(blocked.retryAfterSec > 0 && blocked.retryAfterSec <= 600);
+  // Old hits fall out of the window.
+  assert.equal(
+    rateLimitExceeded([now - windowMs - 1, now - windowMs - 2, now - windowMs - 3], now, 3, windowMs).limited,
+    false,
+  );
+});
+
+test('diagnostic report carries SSL/domain/masked path, never the secret', () => {
+  const report = buildDiagnosticReport({
+    generatedAt: '2026-12-17T17:00:10.000Z',
+    panelVersion: '1.0.6',
+    coreVersion: 'v0.0.13',
+    coreInstalled: true,
+    standalone: true,
+    osInfo: 'Linux test (x64)',
+    uptimeSeconds: 100,
+    publicHost: '',
+    panelPort: 2053,
+    panelListening: true,
+    ssl: {
+      domain: 'panel.example.com',
+      status: 'active',
+      provider: 'caddy',
+      httpsPort: 2053,
+      expiresAt: '2027-03-01T00:00:00.000Z',
+      lastError: null,
+    },
+    secretPathSet: true,
+    secretPathMasked: maskSecretPath('/nino'),
+    panelUrlMasked: maskPanelUrl('https://panel.example.com:2053/nino', '/nino'),
+    egress: { ipv4: '203.0.113.10', country: 'The Netherlands', city: 'Amsterdam', source: 'test', error: null },
+    serverIpv4: ['203.0.113.10'],
+    serverIpv6: [],
+    dnsResolvers: ['127.0.0.53'],
+    trafficAccounting: { enabled: true, method: 'nftables', lastSyncAt: null, error: null },
+    processes: [],
+    recentErrors: [],
+  }, 'fa');
+  assert.match(report, /panel\.example\.com/);
+  assert.match(report, /httpsPort=2053/);
+  assert.match(report, /\/n\*\*\*/);
+  assert.ok(!report.includes('/nino'), 'full secret path must not appear');
+  assert.ok(!report.includes('nino'), 'secret path name must not appear at all');
 });

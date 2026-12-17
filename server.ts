@@ -62,6 +62,10 @@ import {
   generateSecretPath,
   pickBackendPort,
   buildPanelHttpsUrl,
+  basePathRedirectPath,
+  maskSecretPath,
+  maskPanelUrl,
+  rateLimitExceeded,
   normalizeSslState,
   buildCaddyfile,
   buildNginxSite,
@@ -83,7 +87,7 @@ function createZipArchive(options?: any) {
 const GITHUB_FORK = 'armin7270/AnyTls-go-Manager';
 /** Core version seen in a running process log line, e.g. anytls/0.0.13. */
 let observedCoreVersion: string | null = null;
-const SYSTEMD_UNIT = '/etc/systemd/system/anytls-panel.service';
+const SYSTEMD_UNIT = process.env.TIP_SYSTEMD_UNIT || '/etc/systemd/system/anytls-panel.service';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -449,6 +453,7 @@ function knownSecrets(): string[] {
     if (cfg.password) secrets.push(cfg.password);
     if (cfg.subToken) secrets.push(cfg.subToken);
   }
+  if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   try {
     for (const token of sessions.keys()) secrets.push(token);
   } catch {
@@ -1671,6 +1676,12 @@ async function startServer() {
       );
       failures.push(now);
       loginFailures.set(ip, failures);
+      addAudit(
+        appData,
+        'auth.login-failed',
+        `Failed login from ${ip.replace(/^(\d+\.\d+)\.\d+\.\d+$/, '$1.*.*')}`,
+      );
+      saveData(appData);
       if (failures.length >= LOGIN_MAX_FAILURES) {
         const retryAfterSec = Math.ceil(LOGIN_WINDOW_MS / 1000);
         res.setHeader('Retry-After', String(retryAfterSec));
@@ -1938,8 +1949,60 @@ async function startServer() {
       success: true,
       panelBasePath: currentBasePath,
       panelUrl: panelPublicUrl(),
+      // Same-origin redirect target (1.0.6): the UI navigates on the
+      // origin the admin already uses, so the session survives and a
+      // stored public host/IP can never send them to a dead address.
+      redirectPath: basePathRedirectPath(currentBasePath),
       message: `Secret path updated. Open the panel at ${panelPublicUrl()} — the old address no longer works.`,
     });
+  });
+
+  // Panel restart (x-ui style, 1.0.6). Only the panel service restarts:
+  // the process exits and systemd (Restart=always) brings it back on the
+  // same address. AnyTLS child processes are in the same systemd cgroup,
+  // so tunnels drop for a few seconds and respawn on startup — the UI
+  // warns about this honestly before confirming.
+  const restartHits = new Map<string, number[]>();
+  api.post('/settings/restart', requireAuth, (req: Request, res: Response) => {
+    if (!req.body || req.body.confirm !== true) {
+      res.status(400).json({ error: 'Restarting the panel requires { confirm: true }' });
+      return;
+    }
+    if (!isStandalone() || !fs.existsSync(SYSTEMD_UNIT)) {
+      res.status(400).json({
+        error:
+          'Panel restart from Settings needs a standalone systemd install. On the server you can always run: tip-ui restart',
+      });
+      return;
+    }
+    const ip = clientIp(req);
+    const now = Date.now();
+    const gate = rateLimitExceeded(restartHits.get(ip) || [], now, 3, 10 * 60 * 1000);
+    restartHits.set(ip, gate.kept);
+    if (gate.limited) {
+      res.setHeader('Retry-After', String(gate.retryAfterSec));
+      res.status(429).json({
+        error: 'Panel restart rate limit: at most 3 restarts per 10 minutes.',
+        retryAfterSec: gate.retryAfterSec,
+      });
+      return;
+    }
+    restartHits.set(ip, [...gate.kept, now]);
+    addAudit(appData, 'settings.restart', 'Panel restart requested from Settings');
+    saveData(appData);
+    const simulated = process.env.TIP_RESTART_SIMULATE === '1';
+    res.json({
+      success: true,
+      restartScheduled: true,
+      simulated,
+      panelUrl: panelPublicUrl(),
+      redirectPath: basePathRedirectPath(basePath()),
+      message: 'Panel is restarting. You will be taken back to the same address when it is up.',
+    });
+    if (!simulated) {
+      // Let the response flush, then exit; systemd restarts the service.
+      setTimeout(() => process.exit(0), 900);
+    }
   });
 
   // -------------------------------------------------- Domain & HTTPS (SSL)
@@ -2898,14 +2961,14 @@ async function startServer() {
       res.send(rotationLinks.join('\n') + '\n');
       return;
     }
-    if (format === 'hiddify') {
-      // Base64 link list: the format Hiddify imports as a subscription.
+    if (format === 'hiddify' || format === 'singbox') {
+      // Root fix (1.0.6): Hiddify builds without anytls:// URI parsing
+      // reject a base64 link list with "Unsupported scheme 'anytls'".
+      // Official Hiddify docs: a subscription may contain a sing-box JSON
+      // config, so serve the full anti-leak sing-box JSON with the
+      // subscription headers Hiddify reads. The anytls:// list stays
+      // available as format=anytls for clients that parse it.
       setSubHeaders();
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.send(Buffer.from(rotationLinks.join('\n') + '\n', 'utf-8').toString('base64') + '\n');
-      return;
-    }
-    if (format === 'singbox') {
       res.json(generateSingBoxFull(params));
       return;
     }
@@ -2948,7 +3011,7 @@ async function startServer() {
         clash: `/api/sub/${cfg.subToken}/clash`,
       },
       antiLeakNote:
-        'An AnyTLS link alone does not control DNS/routing. In Hiddify use the hiddify subscription and apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
+        'The Hiddify subscription returns a full sing-box JSON config (some Hiddify builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
     });
   };
   app.get('/api/sub/:token/:format', handleSubscription);
@@ -3178,6 +3241,21 @@ async function startServer() {
       publicHost: appData.publicHost,
       panelPort: appData.panelPort,
       panelListening: panelCheck.isListening,
+      ssl: appData.ssl
+        ? {
+            domain: appData.ssl.domain,
+            status: appData.ssl.status,
+            provider: appData.ssl.provider,
+            httpsPort: appData.ssl.httpsPort ?? null,
+            expiresAt: appData.ssl.expiresAt,
+            lastError: appData.ssl.lastError
+              ? redactLogText(appData.ssl.lastError, knownSecrets())
+              : null,
+          }
+        : null,
+      secretPathSet: Boolean(basePath()),
+      secretPathMasked: maskSecretPath(basePath()),
+      panelUrlMasked: maskPanelUrl(panelPublicUrl(), basePath()),
       egress,
       serverIpv4: addresses.ipv4,
       serverIpv6: addresses.ipv6,

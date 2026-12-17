@@ -254,10 +254,17 @@ export const api = {
   async changeBasePath(payload: {
     currentPassword: string;
     newBasePath: string;
-  }): Promise<{ panelBasePath: string; panelUrl: string; message: string }> {
+  }): Promise<{ panelBasePath: string; panelUrl: string; redirectPath: string; message: string }> {
     return apiRequest('/api/settings/base-path', {
       method: 'POST',
       body: JSON.stringify({ ...payload, confirm: true }),
+    });
+  },
+
+  async restartPanel(): Promise<{ restartScheduled: boolean; panelUrl: string; redirectPath: string; message: string }> {
+    return apiRequest('/api/settings/restart', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
     });
   },
 

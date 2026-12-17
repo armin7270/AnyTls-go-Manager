@@ -172,7 +172,10 @@ formats, and its token can be rotated.
 اشتراک روی `https://دامنه/sub/...` می‌ماند. `publicHost` خودکار همان دامنه
 می‌شود تا لینک‌های اشتراک HTTPS شوند. اگر مسیر مخفی نداشته باشید خودکار
 ساخته و نشان داده می‌شود و در تنظیمات یا `tip-ui` گزینه ۸ اسم دلخواهتان را
-می‌گذارید.
+می‌گذارید؛ بعد از تغییر مسیر، پنل خودکار با صفحه انتقال به آدرس تازه
+می‌رود. دکمه «ری‌استارت پنل» در تنظیمات و گزینه ۱۴ منوی `tip-ui` مثل
+x-ui فقط سرویس پنل را ری‌استارت می‌کند و به همان آدرس برمی‌گردد (تونل‌ها
+چند ثانیه قطع و خودکار وصل می‌شوند).
 
 - روش پیش‌فرض: **Caddy** (اگر نباشد خودکار نصب می‌شود) با گواهی
   Let’s Encrypt و تمدید خودکار؛ فایل مدیریت‌شده جدا:
@@ -194,7 +197,10 @@ the panel (443 serves subscriptions only) and the subscription page stays
 at `https://your-domain/sub/...`. `publicHost` becomes that domain
 automatically so subscription links are HTTPS too. A secret path is
 generated and shown when none exists; set your own name in Settings or
-`tip-ui` option 8. Default: **Caddy** (auto-installed) with
+`tip-ui` option 8; after changing it, the panel moves you to the new
+address automatically. A "Restart panel" button in Settings and `tip-ui`
+option 14 restarts only the panel service x-ui style and returns to the
+same address (tunnels drop for a few seconds and reconnect). Default: **Caddy** (auto-installed) with
 Let's Encrypt + auto-renewal, managed site file
 `/etc/caddy/conf.d/anytls-panel.caddy`. Cloudflare DNS-01 via certbot is
 available with an API token (stored on-server only, mode 600); if Caddy
