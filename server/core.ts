@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.3';
+export const PANEL_VERSION = '1.1.4';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -180,6 +180,12 @@ export interface StoredConfig {
   processError?: string;
   /** Hysteria2 self-signed cert SHA-256 fingerprint (pinSHA256), when used. */
   certPinSha256?: string;
+  /** Hysteria2 Salamander obfs password (1.1.4); absent = obfs off. */
+  obfsPassword?: string;
+  /** Hysteria2 port-hopping range end (port..portRangeEnd UDP); absent = off. */
+  portRangeEnd?: number;
+  /** Client hop interval seconds (5..120, default 30). */
+  hopIntervalSec?: number;
   /**
    * Multi-protocol user group (1.1.1): configs sharing a groupId — or, for
    * legacy rows, the same remark — form ONE subscription containing every
@@ -1082,6 +1088,13 @@ export interface NormalizedConfigInput {
   notes: string;
   tags: string[];
   insecure: boolean;
+  /** Hysteria2 Salamander obfs (default on for new Hysteria2 configs). */
+  obfsEnabled: boolean;
+  obfsPassword?: string;
+  /** Hysteria2 port hopping over UDP port..portRangeEnd. */
+  portHopping: boolean;
+  portRangeEnd?: number;
+  hopIntervalSec: number;
 }
 
 export function validateConfigInput(
@@ -1222,7 +1235,55 @@ export function validateConfigInput(
     sniList = [...(sni ? [sni] : []), ...cleaned.filter((d) => d !== sni)].slice(0, 4);
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? [] : sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
+  // Hysteria2 Salamander obfs + port hopping (1.1.4). AnyTLS ignores both.
+  const isHy2 = protocol === 'hysteria2';
+  let obfsEnabled = false;
+  if (isHy2) {
+    if (input.obfsEnabled !== undefined && input.obfsEnabled !== null) {
+      if (typeof input.obfsEnabled !== 'boolean') return fail('obfsEnabled must be a boolean', 'obfsEnabled');
+      obfsEnabled = input.obfsEnabled;
+    } else if (typeof input.obfsPassword === 'string' && input.obfsPassword) {
+      obfsEnabled = true;
+    } else {
+      obfsEnabled = true; // default on: plain QUIC is easily fingerprinted
+    }
+  }
+  let obfsPassword: string | undefined;
+  if (isHy2 && obfsEnabled && input.obfsPassword !== undefined && input.obfsPassword !== null && input.obfsPassword !== '') {
+    if (typeof input.obfsPassword !== 'string' || input.obfsPassword.length < 8 || input.obfsPassword.length > 128 || /[\s\u0000-\u001f\u007f]/.test(input.obfsPassword)) {
+      return fail('obfsPassword must be 8 to 128 characters without spaces', 'obfsPassword');
+    }
+    obfsPassword = input.obfsPassword;
+  }
+  let portHopping = false;
+  if (isHy2) {
+    if (input.portHopping !== undefined && input.portHopping !== null) {
+      if (typeof input.portHopping !== 'boolean') return fail('portHopping must be a boolean', 'portHopping');
+      portHopping = input.portHopping;
+    } else if (typeof input.portRangeEnd === 'number') {
+      portHopping = true;
+    }
+  }
+  let portRangeEnd: number | undefined;
+  if (isHy2 && portHopping) {
+    const end = input.portRangeEnd === undefined || input.portRangeEnd === null
+      ? Math.min(port + 99, 65535) : input.portRangeEnd;
+    if (typeof end !== 'number' || !Number.isInteger(end) || end <= port || end > 65535) {
+      return fail('portRangeEnd must be an integer greater than port and at most 65535', 'portRangeEnd');
+    }
+    if (end - port > 1000) return fail('Port-hopping range must be at most 1000 ports', 'portRangeEnd');
+    if (port < 1024) return fail('Port hopping needs a base port of 1024 or higher', 'port');
+    portRangeEnd = end;
+  }
+  let hopIntervalSec = 30;
+  if (input.hopIntervalSec !== undefined && input.hopIntervalSec !== null) {
+    if (typeof input.hopIntervalSec !== 'number' || !Number.isInteger(input.hopIntervalSec) || input.hopIntervalSec < 5 || input.hopIntervalSec > 120) {
+      return fail('hopIntervalSec must be an integer between 5 and 120', 'hopIntervalSec');
+    }
+    hopIntervalSec = input.hopIntervalSec;
+  }
+
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? [] : sniList, trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,6 +1488,25 @@ export interface LinkParams {
   remark: string;
   /** Hysteria2 self-signed certificate SHA-256 fingerprint (pinSHA256). */
   certPinSha256?: string;
+  /** Active panel certificate domain; wins over any stored Hysteria2 SNI. */
+  certDomain?: string;
+  obfsPassword?: string;
+  portRangeEnd?: number;
+  hopIntervalSec?: number;
+}
+
+/**
+ * TLS server_name actually emitted for Hysteria2. With a panel domain
+ * certificate (no self-signed pin) it is always that certificate domain,
+ * even when an older stored SNI is empty or a leftover AnyTLS camouflage
+ * name. With a pin, the self-signed certificate name is used.
+ */
+export function effectiveHysteriaServerName(params: LinkParams): string {
+  const certDomain = typeof params.certDomain === 'string' ? params.certDomain.trim().toLowerCase() : '';
+  if (!params.certPinSha256 && certDomain && isValidHostname(certDomain)) return certDomain;
+  const sni = typeof params.sni === 'string' ? params.sni.trim().toLowerCase() : '';
+  if (sni && isValidHostname(sni)) return sni;
+  return isValidHostname(params.host) ? params.host.toLowerCase() : '';
 }
 
 function hostForUrl(host: string): string {
@@ -1480,19 +1560,25 @@ export function generateAnyTlsLink(params: LinkParams): string {
 /** Standard Hysteria2 URI: hysteria2://password@host:port/?sni=&insecure=&pinSHA256=#remark */
 export function generateHysteria2Link(params: LinkParams): string {
   const query = new URLSearchParams();
-  const serverName =
-    params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
+  const serverName = effectiveHysteriaServerName(params);
   if (serverName) query.set('sni', serverName);
   query.set('alpn', 'h3');
   if (params.certPinSha256) {
     query.set('pinSHA256', params.certPinSha256);
     query.set('insecure', '1');
-  } else if (params.insecure) {
-    query.set('insecure', '1');
   }
+  // Domain-certificate Hysteria2 is never insecure, even if an old stored
+  // config still carries insecure=true from its AnyTLS life.
+  if (params.obfsPassword) {
+    query.set('obfs', 'salamander');
+    query.set('obfs-password', params.obfsPassword);
+  }
+  const hopping = params.portRangeEnd && params.portRangeEnd > params.port;
+  if (hopping) query.set('mport', `${params.port}-${params.portRangeEnd}`);
   const qs = query.toString();
+  const authorityPort = hopping ? `${params.port}-${params.portRangeEnd}` : String(params.port);
   return (
-    `hysteria2://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}/` +
+    `hysteria2://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${authorityPort}/` +
     (qs ? `?${qs}` : '') +
     `#${encodeURIComponent(params.remark)}`
   );
@@ -1517,6 +1603,7 @@ export function buildHysteria2ServerYaml(opts: {
   certFile: string;
   keyFile: string;
   masqueradeUrl?: string;
+  obfsPassword?: string;
 }): string {
   const lines = [
     `listen: ${JSON.stringify(`:${opts.port}`)}`,
@@ -1526,6 +1613,9 @@ export function buildHysteria2ServerYaml(opts: {
     'auth:',
     '  type: password',
     `  password: ${JSON.stringify(opts.password)}`,
+    ...(opts.obfsPassword
+      ? ['obfs:', '  type: salamander', '  salamander:', `    password: ${JSON.stringify(opts.obfsPassword)}`]
+      : []),
     'masquerade:',
     '  type: proxy',
     '  proxy:',
@@ -1587,15 +1677,22 @@ export function singBoxOutbounds(
   const tagBase = options.tagBase || 'proxy';
   const direct = options.includeDirect === false ? [] : [{ type: 'direct', tag: 'direct' }];
   if (normalizeProtocol(params.protocol) === 'hysteria2') {
-    const serverName =
-      params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
+    const serverName = effectiveHysteriaServerName(params);
     return [
       {
         type: 'hysteria2',
         tag: tagBase,
         server: params.host,
-        server_port: params.port,
+        ...(params.portRangeEnd && params.portRangeEnd > params.port
+          ? {
+              server_ports: [`${params.port}:${params.portRangeEnd}`],
+              hop_interval: `${params.hopIntervalSec || 30}s`,
+            }
+          : { server_port: params.port }),
         password: params.password,
+        ...(params.obfsPassword
+          ? { obfs: { type: 'salamander', password: params.obfsPassword } }
+          : {}),
         tls: {
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
@@ -1860,8 +1957,7 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
     const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
     for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
     if (isHy2) {
-      const serverName =
-        item.sni && isValidHostname(item.sni) ? item.sni : isValidHostname(item.host) ? item.host : '';
+      const serverName = effectiveHysteriaServerName(item);
       lines.push(
         `  - name: ${yamlString(names[0])}`,
         '    type: hysteria2',
@@ -1872,6 +1968,12 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `    skip-cert-verify: ${item.certPinSha256 ? 'true' : 'false'}`,
         '    alpn: [h3]',
         ...(item.certPinSha256 ? [`    fingerprint: ${yamlString(item.certPinSha256)}`] : []),
+        ...(item.portRangeEnd && item.portRangeEnd > item.port
+          ? [`    ports: ${yamlString(`${item.port}-${item.portRangeEnd}`)}`, `    hop-interval: ${item.hopIntervalSec || 30}`]
+          : []),
+        ...(item.obfsPassword
+          ? ['    obfs: salamander', `    obfs-password: ${yamlString(item.obfsPassword)}`]
+          : []),
         '    udp: true',
       );
     } else {
@@ -2017,6 +2119,11 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       notes: raw.notes ?? '',
       tags: raw.tags ?? [],
       insecure: raw.insecure ?? true,
+      obfsEnabled: raw.obfsPassword ? true : raw.obfsEnabled,
+      obfsPassword: raw.obfsPassword,
+      portHopping: raw.portRangeEnd ? true : raw.portHopping,
+      portRangeEnd: raw.portRangeEnd,
+      hopIntervalSec: raw.hopIntervalSec,
     },
     { passwordRequired: true, allowEmptySni: true },
   );
@@ -2085,6 +2192,9 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           : null,
       trafficHistory: history,
       processError: typeof raw.processError === 'string' ? raw.processError.slice(0, 500) : undefined,
+      obfsPassword: v.protocol === 'hysteria2' && v.obfsEnabled ? v.obfsPassword : undefined,
+      portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
+      hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
       groupId:
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId
@@ -2241,6 +2351,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     /\b(password|passwd|pwd|token|subToken|secret|api[-_]?key|session)(\s*[:=]\s*)[^\s,;&"']+/gi,
     '$1$2******',
   );
+  out = out.replace(/(obfs[-_]?password\s*[:=]\s*)[^\s,;&"']+/gi, '$1******');
   out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
 
   out = out.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (m, a, b) => {
@@ -2381,6 +2492,42 @@ export interface DiagnosticProcess {
   restartCount?: number;
   /** Traffic counted in the last hour from history; null when unknown. */
   trafficLastHourBytes?: number | null;
+  /** Hysteria2 local UDP/ufw facts; never an external-open claim. */
+  udpFirewall?: DiagnosticUdpFirewall;
+  obfs?: string;
+  portRangeEnd?: number;
+}
+
+export interface DiagnosticUdpFirewall {
+  /** Local UDP socket seen by ss/check; this does not prove external reachability. */
+  localListening: boolean | null;
+  ufwStatus: 'active' | 'inactive' | 'not-installed' | 'unknown';
+  ufwRule: 'allowed' | 'not-found' | 'unknown';
+  /** The VPS/provider firewall is outside the panel and must be checked there. */
+  providerCheckRequired: true;
+}
+
+/** Parse `ss -lunp` output for one local UDP listener. */
+export function parseSsUdpListening(output: string, port: number): boolean {
+  const suffix = `:${port}`;
+  return output.split('\n').some((line) => {
+    const cols = line.trim().split(/\s+/);
+    return cols.some((col) => col === suffix || col.endsWith(suffix));
+  });
+}
+
+/** Parse `ufw status verbose` for status and an allow rule for one UDP port. */
+export function parseUfwUdpRule(
+  output: string,
+  port: number,
+): { ufwStatus: 'active' | 'inactive' | 'unknown'; ufwRule: 'allowed' | 'not-found' | 'unknown' } {
+  const statusMatch = /Status:\s*(active|inactive)/i.exec(output);
+  if (!statusMatch) return { ufwStatus: 'unknown', ufwRule: 'unknown' };
+  const ufwStatus = statusMatch[1].toLowerCase() as 'active' | 'inactive';
+  if (ufwStatus === 'inactive') return { ufwStatus, ufwRule: 'unknown' };
+  const rule = new RegExp(`^\\s*${port}/udp(?:\\s|$)`, 'im');
+  const anyRule = new RegExp(`^\\s*${port}(?:\\s|$)`, 'im');
+  return { ufwStatus, ufwRule: rule.test(output) || anyRule.test(output) ? 'allowed' : 'not-found' };
 }
 
 export interface DiagnosticInput {
@@ -2500,6 +2647,10 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     secretPathNone: fa ? 'تنظیم نشده (ریشه)' : 'not set (root)',
     panelUrl: fa ? 'آدرس ورود پنل (ماسک‌شده)' : 'Panel login address (masked)',
     subscriptionUrl: fa ? 'آدرس اشتراک HTTPS' : 'HTTPS subscription address',
+    udpFirewall: fa ? 'فایروال UDP محلی' : 'Local UDP firewall',
+    providerFirewallWarning: fa
+      ? 'هشدار: روشن بودن پروسس و باز بودن ufw محلی یعنی پورت از بیرون باز است نیست؛ UDP این پورت باید در فایروال ارائه‌دهنده/VPS هم جداگانه باز باشد.'
+      : 'Warning: a running process and local ufw rule do not prove external reachability; this UDP port must also be opened separately in the VPS/provider firewall.',
     yes: fa ? 'بله' : 'yes',
     no: fa ? 'نه' : 'no',
   };
@@ -2568,12 +2719,20 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
         `- ${p.remark} [${p.protocol || 'anytls'}] :${p.port}${p.protocol === 'hysteria2' ? '/udp' : '/tcp'} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
           `${p.listening ? L.listening : L.notListening} ` +
           (p.protocol === 'hysteria2'
-            ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`
+            ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'} obfs=${p.obfs || 'off'}${p.portRangeEnd ? ` hop=${p.port}-${p.portRangeEnd}/udp` : ''}`
             : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,
       );
+      if (p.protocol === 'hysteria2' && p.udpFirewall) {
+        const fw = p.udpFirewall;
+        lines.push(
+          `  ${L.udpFirewall}: ${p.port}/udp local_ss=${fw.localListening === null ? 'unknown' : fw.localListening ? 'listening' : 'not-listening'} ` +
+            `ufw=${fw.ufwStatus} ufw_rule=${fw.ufwRule} provider_firewall=check-required`,
+        );
+        lines.push(`  ${L.providerFirewallWarning}`);
+      }
     }
   }
   lines.push('');
