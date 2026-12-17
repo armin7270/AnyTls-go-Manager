@@ -1,8 +1,22 @@
 # Changelog — تغییرات
 
+## 1.1.4 — 2026-12-18
+
+- Hysteria2 Salamander obfs (default on for new configs, separate
+  auto-generated password, migrated on once for existing Hysteria2
+  configs) and UDP port hopping (port range + hop interval, nftables
+  redirect to the base port so counting/cap keep working, ufw range
+  opening, overlap/reserved-port validation). All outputs carry them:
+  hysteria2:// link (obfs/obfs-password, mport), sing-box/Hiddify group
+  subscription (obfs, server_ports, hop_interval), Mihomo/Clash (obfs,
+  ports, hop-interval). AnyTLS stays the selector default in the ONE
+  group profile. The hopping range must also be opened in the
+  VPS/provider firewall; this improves the odds on filtered UDP paths
+  but does not guarantee connection in Iran.
+
 ## 1.1.3 — 2026-12-18
 
-- Hysteria2 in the ONE group profile: outbound/link/Clash always carry the panel certificate domain as server_name with explicit ALPN h3, insecure only for a self-signed pin, AnyTLS is the selector default so a blocked UDP path cannot make the whole profile unavailable, subscription responses are no-store, diagnostics show the real server_name, and an active ufw gets the Hysteria2 UDP port opened automatically.
+- Hysteria2 in the ONE group profile: outbound/link/Clash always carry the panel certificate domain as server_name with explicit ALPN h3, insecure only for a self-signed pin, AnyTLS is the selector default so a blocked UDP path cannot make the whole profile unavailable, subscription responses are no-store, diagnostics show the real server_name plus local ss/ufw UDP facts with an explicit provider-firewall warning (local listening is never presented as external reachability), and an active ufw gets the Hysteria2 UDP port opened automatically.
 
 ## 1.1.2 — 2026-12-18
 
