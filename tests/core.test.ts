@@ -689,8 +689,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.8 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.8');
+test('panel version is 1.0.9 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.9');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1044,4 +1044,85 @@ test('normalizeSslState keeps acme-ip IP domain, ACME methods listed', () => {
   assert.equal(ip.domain, '45.91.168.219');
   assert.equal(ip.status, 'active');
   assert.deepEqual(ACME_METHODS.map((m) => m.id), ['caddy', 'cloudflare', 'certbot', 'acme-ip']);
+});
+
+// --- 1.0.9: Hiddify dns-bootstrap root fix, live SSL steps, cert info ---
+import {
+  generateHiddifySingBox,
+  createSslJob,
+  sslJobStep,
+  sslJobLog,
+  sslJobFinish,
+  parseOpensslCertInfo,
+} from '../server/core';
+
+test('hiddify subscription has no dangling dns-bootstrap reference (regression)', () => {
+  const params = {
+    host: 'api.example.com', port: 8443, password: 'x', remark: 'khodam.mobile',
+    sni: 'www.amazon.com', sniList: ['www.amazon.com', 'cloudflare.com', 'zoom.us'],
+  } as any;
+  const hiddify: any = generateHiddifySingBox(params);
+  // Simulate Hiddify's parser: keep only outbounds, drop dns/route.
+  const kept = { outbounds: hiddify.outbounds };
+  const text = JSON.stringify(kept);
+  assert.ok(!text.includes('dns-bootstrap'), 'outbounds must not reference dropped dns server');
+  assert.ok(!text.includes('domain_resolver'));
+  // SNI rotation survives: urltest + one outbound per SNI.
+  assert.equal(hiddify.outbounds[0].type, 'urltest');
+  assert.equal(hiddify.outbounds.filter((o: any) => o.type === 'anytls').length, 3);
+  // Full sing-box format keeps the bootstrap resolver for manual paste.
+  const full: any = generateSingBoxFull(params);
+  assert.equal(full.outbounds[1].domain_resolver.server, 'dns-bootstrap');
+  assert.equal(full.route.default_domain_resolver.server, 'dns-bootstrap');
+  assert.ok(full.dns.servers.some((d: any) => d.tag === 'dns-bootstrap'));
+});
+
+test('ssl job steps advance with real timestamps and elapsed log timer', () => {
+  const t0 = new Date('2026-12-17T20:00:00.000Z');
+  const job = createSslJob('api.example.com', 'caddy', t0);
+  assert.deepEqual(job.steps.map((x) => x.id), ['dns', 'proxy', 'acme', 'wait', 'install', 'verify']);
+  sslJobStep(job, 'dns', 'running', null, t0);
+  sslJobLog(job, 'DNS check', new Date(t0.getTime() + 65000));
+  assert.match(job.log[0], /^\[01:05\] DNS check$/);
+  sslJobStep(job, 'dns', 'done', 'api.example.com -> 45.91.168.219', new Date(t0.getTime() + 66000));
+  assert.equal(job.steps[0].finishedAt, '2026-12-17T20:01:06.000Z');
+  sslJobStep(job, 'acme', 'running', null, new Date(t0.getTime() + 70000));
+  sslJobFinish(job, false, new Date(t0.getTime() + 80000));
+  assert.equal(job.status, 'error');
+  assert.equal(job.steps.find((x) => x.id === 'acme')?.status, 'error');
+  assert.equal(job.steps.find((x) => x.id === 'wait')?.status, 'skipped');
+});
+
+test('parseOpensslCertInfo reads issuer, dates and SAN domains', () => {
+  const info = parseOpensslCertInfo([
+    'issuer=C = US, O = Let\'s Encrypt, CN = R12',
+    'notBefore=Dec 17 15:31:32 2026 GMT',
+    'notAfter=Mar 17 15:31:31 2027 GMT',
+    'X509v3 Subject Alternative Name:',
+    '    DNS:api.example.com, DNS:www.example.com',
+  ].join('\n'));
+  assert.equal(info.issuer, "Let's Encrypt");
+  assert.equal(info.issuedAt, '2026-12-17T15:31:32.000Z');
+  assert.equal(info.expiresAt, '2027-03-17T15:31:31.000Z');
+  assert.deepEqual(info.certDomains, ['api.example.com', 'www.example.com']);
+});
+
+test('diagnostic report carries certificate issuer/issued/domains', () => {
+  const report = buildDiagnosticReport({
+    generatedAt: '2026-12-17T20:00:00.000Z', panelVersion: '1.0.9', coreVersion: 'v0.0.13',
+    coreInstalled: true, standalone: true, osInfo: 'Linux', uptimeSeconds: 1,
+    publicHost: 'api.example.com', panelPort: 2053, panelListening: true,
+    egress: { ipv4: null, country: null, city: null, source: 'test', error: null },
+    serverIpv4: [], serverIpv6: [], dnsResolvers: [],
+    trafficAccounting: { enabled: true, method: 'nftables', lastSyncAt: null, error: null },
+    ssl: {
+      domain: 'api.example.com', status: 'active', provider: 'caddy', httpsPort: 2053,
+      expiresAt: '2027-03-17T15:31:31.000Z', issuer: "Let's Encrypt",
+      issuedAt: '2026-12-17T15:31:32.000Z', certDomains: ['api.example.com'], lastError: null,
+    },
+    processes: [], recentErrors: [],
+  } as any, 'en');
+  assert.match(report, /issuer=Let's Encrypt/);
+  assert.match(report, /issued=2026-12-17/);
+  assert.match(report, /domains=api\.example\.com/);
 });

@@ -34,6 +34,7 @@ import {
   generateAnyTlsLink,
   generateSingBox,
   generateSingBoxFull,
+  generateHiddifySingBox,
   generateClash,
   parseNftCounters,
   counterDelta,
@@ -87,6 +88,12 @@ import {
   sslPortConflictMessage,
   sslReservedPorts,
   type SslState,
+  createSslJob,
+  sslJobStep,
+  sslJobLog,
+  sslJobFinish,
+  type SslJob,
+  type SslJobStepId,
 } from './server/core';
 
 function createZipArchive(options?: any) {
@@ -2134,6 +2141,14 @@ async function startServer() {
   // rate-limited, and secrets (Cloudflare token) are never logged.
   const sslHits = new Map<string, number[]>();
   let sslJobRunning = false;
+  // Live issuance steps (1.0.9): driven by real runSslSetup events only.
+  let sslJob: SslJob | null = null;
+  const jobStep = (id: SslJobStepId, status: 'running' | 'done' | 'error' | 'skipped', detail?: string | null) => {
+    if (sslJob) sslJobStep(sslJob, id, status, detail);
+  };
+  const jobLog = (line: string, secrets: string[] = []) => {
+    if (sslJob) sslJobLog(sslJob, redactLogText(line, [...knownSecrets(), ...secrets.filter(Boolean)]));
+  };
 
   function sslGate(req: Request, res: Response): boolean {
     if (!req.body || req.body.confirm !== true) {
@@ -2188,7 +2203,15 @@ async function startServer() {
     domain: string,
     port: number,
     pathName: string,
-  ): Promise<{ reachable: boolean; certValid: boolean; expiresAt: string | null; error: string | null }> {
+  ): Promise<{
+    reachable: boolean;
+    certValid: boolean;
+    expiresAt: string | null;
+    error: string | null;
+    issuer: string | null;
+    issuedAt: string | null;
+    certDomains: string[];
+  }> {
     return new Promise((resolve) => {
       const req = https.request(
         {
@@ -2208,12 +2231,22 @@ async function startServer() {
           const certValid = Boolean(
             expiresAt && expires!.getTime() > Date.now() && certCoversDomain(cert.subjectaltname, domain),
           );
+          const issued = cert.valid_from ? new Date(cert.valid_from) : null;
+          const issuer =
+            String(cert.issuer?.O || cert.issuer?.CN || '').trim().slice(0, 120) || null;
+          const certDomains = String(cert.subjectaltname || '')
+            .split(',')
+            .map((part: string) => part.trim().replace(/^DNS:/i, '').toLowerCase())
+            .filter((d: string) => d && !d.startsWith('ip address:'));
           res.resume();
           res.on('end', () =>
             resolve({
               reachable: (res.statusCode || 0) < 500,
               certValid,
               expiresAt,
+              issuer,
+              issuedAt: issued && !Number.isNaN(issued.getTime()) ? issued.toISOString() : null,
+              certDomains,
               error: certValid
                 ? null
                 : `Certificate on port ${port} is not valid for ${domain} yet (SAN/expiry check failed); issuance may still be running.`,
@@ -2223,13 +2256,16 @@ async function startServer() {
       );
       req.on('timeout', () => {
         req.destroy();
-        resolve({ reachable: false, certValid: false, expiresAt: null, error: `HTTPS on port ${port} did not answer on this server (timeout).` });
+        resolve({ reachable: false, certValid: false, expiresAt: null, issuer: null, issuedAt: null, certDomains: [], error: `HTTPS on port ${port} did not answer on this server (timeout).` });
       });
       req.on('error', (err: any) =>
         resolve({
           reachable: false,
           certValid: false,
           expiresAt: null,
+          issuer: null,
+          issuedAt: null,
+          certDomains: [],
           error: `HTTPS on port ${port} did not answer on this server (${String(err?.code || err?.message || err).slice(0, 80)}).`,
         }),
       );
@@ -2237,13 +2273,18 @@ async function startServer() {
     });
   }
 
-  async function verifyHttpsUrl(url: string, attempts = 18): Promise<boolean> {
+  async function verifyHttpsUrl(
+    url: string,
+    attempts = 18,
+    onAttempt?: (attempt: number, attempts: number, error: string | null) => void,
+  ): Promise<boolean> {
     let parsed: URL;
     try { parsed = new URL(url); } catch { return false; }
     const port = parsed.port ? Number(parsed.port) : 443;
     for (let i = 0; i < attempts; i++) {
       const probe = await probeHttpsLoopback(parsed.hostname, port, parsed.pathname || '/');
       if (probe.reachable && probe.certValid) return true;
+      onAttempt?.(i + 1, attempts, probe.error);
       if (i < attempts - 1) await new Promise((r) => setTimeout(r, 5000));
     }
     return false;
@@ -2254,6 +2295,17 @@ async function startServer() {
   async function certExpiry(domain: string): Promise<string | null> {
     const probe = await probeHttpsLoopback(domain, 443, '/api/system-info');
     return probe.expiresAt;
+  }
+
+  async function certInfo(domain: string) {
+    const probe = await probeHttpsLoopback(domain, 443, '/api/system-info');
+    return {
+      expiresAt: probe.expiresAt,
+      issuer: probe.issuer,
+      issuedAt: probe.issuedAt,
+      certDomains: probe.certDomains,
+      certValid: probe.certValid,
+    };
   }
 
   /**
@@ -2321,7 +2373,11 @@ async function startServer() {
     cloudflareToken: string,
     confirmDnsMismatch: boolean,
   ): Promise<void> {
+    sslJob = createSslJob(domain, provider);
+    jobLog(`SSL setup started for ${domain} via ${provider} (ACME request is real; steps below are live)`);
     const fail = (message: string) => {
+      jobLog(`FAILED: ${message}`, [cloudflareToken]);
+      if (sslJob) sslJobFinish(sslJob, false);
       console.error(`[Panel] SSL setup for ${domain} failed: ${message}`);
       setSsl({ domain, provider, status: 'error', lastError: message.slice(0, 500) });
       addAudit(appData, 'ssl.setup-failed', `${domain}: ${message.slice(0, 200)}`);
@@ -2339,6 +2395,8 @@ async function startServer() {
         addAudit(appData, 'ssl.secret-path-generated', 'Secret panel path generated for domain HTTPS');
       }
       setSsl({ domain, provider, status: 'pending', httpsPort, lastError: null });
+      jobStep('dns', 'running', `Resolving ${domain}`);
+      jobLog(`DNS check: resolving ${domain} (server IP ${cachedServerIp})`);
       // DNS pre-check: honest error instead of a cryptic ACME failure.
       let addresses: string[] = [];
       try {
@@ -2362,11 +2420,16 @@ async function startServer() {
         );
         return;
       }
+      jobStep('dns', 'done', `${domain} -> ${addresses.join(', ')}`);
+      jobLog(`DNS OK: ${domain} -> ${addresses.join(', ')}`);
       if (commandExists('ufw')) {
         for (const p of ['80/tcp', '443/tcp', `${httpsPort}/tcp`]) {
           await execFileAsync('ufw', ['allow', p], 15000).catch(() => {});
         }
+        jobLog(`Firewall: opened 80/tcp, 443/tcp, ${httpsPort}/tcp in ufw`);
       }
+      jobStep('proxy', 'running', 'Writing managed proxy site');
+      jobLog('Proxy site: writing managed Caddy/nginx site (443 = subscription, panel port = panel)');
 
       // Interim proxy target: while this process still occupies the public
       // panel port, the proxy can only own 443 (subscription surface) and
@@ -2385,6 +2448,9 @@ async function startServer() {
         try {
           fs.chmodSync(credFile, 0o600);
         } catch {}
+        jobStep('proxy', 'done', 'Caddy ready for the issued certificate');
+        jobStep('acme', 'running', 'ACME DNS-01 via Cloudflare (certbot)');
+        jobLog('ACME request sent: certbot DNS-01 challenge via Cloudflare API (token never logged)');
         await execFileAsync(
           'certbot',
           [
@@ -2398,6 +2464,8 @@ async function startServer() {
         const hookDir = '/etc/letsencrypt/renewal-hooks/deploy';
         fs.mkdirSync(hookDir, { recursive: true });
         fs.writeFileSync(path.join(hookDir, 'anytls-caddy-reload.sh'), '#!/bin/sh\nsystemctl reload caddy || systemctl restart caddy\n', { mode: 0o755 });
+        jobStep('acme', 'done', 'Certificate issued by ACME (DNS-01)');
+        jobLog('ACME: certificate issued; installing it on the proxy site');
         await writeProxySite(domain, 'cloudflare', interimBackend, httpsPort, { subOnly: true });
       } else {
         // Explicit certbot choice = HTTP-01 via certbot+nginx (ACME
@@ -2413,6 +2481,9 @@ async function startServer() {
         }
         if (caddyOk) {
           await writeProxySite(domain, 'caddy', interimBackend, httpsPort, { subOnly: true });
+          jobStep('proxy', 'done', 'Managed Caddy site written and reloaded');
+          jobStep('acme', 'running', 'ACME HTTP-01 + TLS-ALPN-01 via Caddy');
+          jobLog('ACME request sent: Caddy asks Let\'s Encrypt (HTTP-01 on :80, TLS-ALPN-01 on :443)');
         } else {
           effectiveProvider = 'certbot';
           await aptInstall(['nginx', 'certbot', 'python3-certbot-nginx']);
@@ -2427,25 +2498,57 @@ async function startServer() {
           await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(async () => {
             await execFileAsync('systemctl', ['restart', 'nginx'], 60000);
           });
+          jobStep('proxy', 'done', 'Managed nginx site written and reloaded');
+          jobStep('acme', 'running', 'ACME HTTP-01 via certbot+nginx');
+          jobLog('ACME request sent: certbot HTTP-01 challenge on port 80');
           await execFileAsync(
             'certbot',
             ['--nginx', '-d', domain, '--non-interactive', '--agree-tos', '--register-unsafely-without-email', '--redirect'],
             600000,
           );
+          jobStep('acme', 'done', 'Certificate issued by ACME (HTTP-01)');
+          jobLog('ACME: certificate issued; installing it on the proxy site');
           await writeProxySite(domain, 'certbot', interimBackend, httpsPort, { subOnly: true });
         }
       }
 
-      const ok = await verifyHttpsUrl(`https://${domain}/api/system-info`);
+      jobStep('wait', 'running', `Waiting for https://${domain} to answer with a valid certificate`);
+      jobLog(`Waiting for issuance: probing https://${domain} on this server every 5s (timer is real)`);
+      const ok = await verifyHttpsUrl(`https://${domain}/api/system-info`, 18, (attempt, attempts, error) => {
+        jobLog(`Issuance check ${attempt}/${attempts}: not ready yet${error ? ` (${error})` : ''}`);
+      });
       if (!ok) {
         fail(
           `Certificate/proxy configured for ${domain} but https://${domain} did not answer yet. Check: DNS A record -> ${cachedServerIp}, ports 80, 443 and ${httpsPort} open in the server firewall AND the provider panel, then use "Check status" or run: sudo tip-ui (SSL menu). Caddy keeps retrying issuance automatically.`,
         );
         return;
       }
-      const expiresAt = await certExpiry(domain);
+      jobStep('wait', 'done', 'HTTPS answers with a valid certificate');
+      if (sslJob?.steps.find((x) => x.id === 'acme')?.status === 'running') {
+        jobStep('acme', 'done', 'Certificate issued by ACME');
+      }
+      jobStep('install', 'running', 'Installing certificate on panel + subscription');
+      const info = await certInfo(domain);
+      const expiresAt = info.expiresAt;
       appData.publicHost = domain;
-      setSsl({ domain, provider: effectiveProvider, status: 'active', httpsPort, expiresAt, lastError: null });
+      setSsl({
+        domain,
+        provider: effectiveProvider,
+        status: 'active',
+        httpsPort,
+        expiresAt,
+        issuer: info.issuer,
+        issuedAt: info.issuedAt,
+        certDomains: info.certDomains,
+        lastError: null,
+      });
+      jobStep('install', 'done', `Panel https://${domain}:${httpsPort}/secret-path, subscription https://${domain}/sub/...`);
+      jobStep('verify', 'running', 'Final SAN/expiry verification');
+      jobLog(
+        `Certificate verified: issuer=${info.issuer || '?'} issued=${info.issuedAt || '?'} expires=${expiresAt || '?'} domains=${info.certDomains.join(',') || domain}`,
+      );
+      jobStep('verify', info.certValid ? 'done' : 'error', info.certValid ? 'SAN covers the domain, certificate in date' : 'Certificate check failed');
+      if (sslJob) sslJobFinish(sslJob, info.certValid);
       addAudit(
         appData,
         'ssl.setup',
@@ -2492,6 +2595,7 @@ async function startServer() {
       panelUrl: panelPublicUrl(),
       isStandalone: isStandalone(),
       jobRunning: sslJobRunning,
+      job: sslJob,
       live,
     });
   });
@@ -2562,8 +2666,14 @@ async function startServer() {
       } else if (commandExists('caddy')) {
         await reloadCaddy();
       }
-      const expiresAt = await certExpiry(ssl.domain);
-      setSsl({ expiresAt: expiresAt || ssl.expiresAt, lastError: null });
+      const info = await certInfo(ssl.domain);
+      setSsl({
+        expiresAt: info.expiresAt || ssl.expiresAt,
+        issuer: info.issuer || ssl.issuer || null,
+        issuedAt: info.issuedAt || ssl.issuedAt || null,
+        certDomains: info.certDomains.length ? info.certDomains : ssl.certDomains || [],
+        lastError: null,
+      });
       addAudit(appData, 'ssl.renew', ssl.domain);
       saveData(appData);
       res.json({ success: true, ssl: appData.ssl, panelUrl: panelPublicUrl(), message: 'Renewal check done. Caddy/certbot renew automatically before expiry.' });
@@ -3129,6 +3239,10 @@ async function startServer() {
       return;
     }
     if (format === 'hiddify' || format === 'singbox') {
+      // 1.0.9 root fix: Hiddify drops the dns section on import, so its
+      // payload must not reference dns-bootstrap from the outbounds
+      // ("domain resolver not found: dns-bootstrap"). The singbox format
+      // stays the full config for manual paste / complete clients.
       // Root fix (1.0.6): Hiddify builds without anytls:// URI parsing
       // reject a base64 link list with "Unsupported scheme 'anytls'".
       // Official Hiddify docs: a subscription may contain a sing-box JSON
@@ -3136,7 +3250,7 @@ async function startServer() {
       // subscription headers Hiddify reads. The anytls:// list stays
       // available as format=anytls for clients that parse it.
       setSubHeaders();
-      res.json(generateSingBoxFull(params));
+      res.json(format === 'hiddify' ? generateHiddifySingBox(params) : generateSingBoxFull(params));
       return;
     }
     if (format === 'singbox-outbound') {
@@ -3416,6 +3530,9 @@ async function startServer() {
             provider: appData.ssl.provider,
             httpsPort: appData.ssl.httpsPort ?? null,
             expiresAt: appData.ssl.expiresAt,
+            issuer: appData.ssl.issuer ?? null,
+            issuedAt: appData.ssl.issuedAt ?? null,
+            certDomains: appData.ssl.certDomains ?? [],
             lastError: appData.ssl.lastError
               ? redactLogText(appData.ssl.lastError, knownSecrets())
               : null,

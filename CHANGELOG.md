@@ -1,5 +1,27 @@
 # Changelog — تغییرات
 
+## 1.0.9 — 2026-12-17
+
+- **Root fix for Hiddify import error `domain resolver not found:
+  dns-bootstrap`:** Hiddify's subscription parser keeps only the
+  outbounds and drops the dns section, but our outbounds referenced
+  `domain_resolver: dns-bootstrap`, so "Add to Hiddify" failed while
+  manual sing-box paste worked. The Hiddify subscription payload now
+  carries no reference to a dropped dns server (SNI rotation and the
+  anti-leak shape stay); the full sing-box format for manual paste
+  keeps the bootstrap resolver. Regression test simulates Hiddify's
+  outbound-only parse.
+- **Live SSL issuance steps (x-ui style):** panel (FA/EN) and `tip-ui`
+  now show the real issuance steps with per-step status, a real
+  elapsed timer and a copyable redacted issuance log: DNS check, proxy
+  site, the ACME request/challenge for the chosen method, waiting for
+  issuance (probed every 5s), installing the certificate on panel +
+  subscription, and final SAN/expiry verification. No fabricated
+  steps; `active` is only set with a valid SAN/in-date certificate.
+- **Certificate facts are visible:** issuer, issued date, expiry,
+  days left and certificate domains in panel Settings, `tip-ui` SSL
+  status and the diagnostic report.
+
 ## 1.0.8 — 2026-12-17
 
 - Root fix for SSL stuck on "pending" while HTTPS already worked from

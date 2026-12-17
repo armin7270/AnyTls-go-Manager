@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.8';
+export const PANEL_VERSION = '1.0.9';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -197,6 +197,12 @@ export interface SslState {
   httpsPort?: number | null;
   /** ISO date the current certificate expires, when known. */
   expiresAt: string | null;
+  /** Certificate issuer (e.g. Let's Encrypt), when read from the live cert. */
+  issuer?: string | null;
+  /** ISO date the current certificate was issued, when known. */
+  issuedAt?: string | null;
+  /** DNS names on the certificate (SAN), when known. */
+  certDomains?: string[];
   lastError: string | null;
   updatedAt: string;
 }
@@ -207,6 +213,9 @@ export const EMPTY_SSL: SslState = {
   status: 'none',
   httpsPort: null,
   expiresAt: null,
+  issuer: null,
+  issuedAt: null,
+  certDomains: [],
   lastError: null,
   updatedAt: '',
 };
@@ -566,6 +575,9 @@ export interface SslLiveCheck {
   certValid: boolean;
   expiresAt: string | null;
   error: string | null;
+  issuer?: string | null;
+  issuedAt?: string | null;
+  certDomains?: string[];
 }
 
 /**
@@ -581,7 +593,15 @@ export interface SslLiveCheck {
 export function sslStateAfterLiveCheck(current: SslState, live: SslLiveCheck): SslState {
   if (!current.domain) return current;
   if (live.reachable && live.certValid) {
-    return { ...current, status: 'active', expiresAt: live.expiresAt || current.expiresAt, lastError: null };
+    return {
+      ...current,
+      status: 'active',
+      expiresAt: live.expiresAt || current.expiresAt,
+      issuer: live.issuer || current.issuer || null,
+      issuedAt: live.issuedAt || current.issuedAt || null,
+      certDomains: live.certDomains?.length ? live.certDomains : current.certDomains || [],
+      lastError: null,
+    };
   }
   const reason =
     live.error ||
@@ -609,6 +629,119 @@ export function sslDaysLeft(expiresAt: string | null | undefined, now: Date = ne
   const t = new Date(expiresAt).getTime();
   if (Number.isNaN(t)) return null;
   return Math.floor((t - now.getTime()) / 86400000);
+}
+
+/* ------------------------------------------------------------------ */
+/* Live SSL issuance steps (1.0.9, x-ui style). Every step is driven  */
+/* by a real event in runSslSetup / tip-ui — never fabricated: DNS    */
+/* lookup, proxy site write, the ACME request itself (Caddy reload /  */
+/* certbot exec), waiting for the certificate to answer, installing   */
+/* it on panel+subscription, and the final SAN/expiry verification.   */
+/* ------------------------------------------------------------------ */
+
+export const SSL_JOB_STEP_IDS = ['dns', 'proxy', 'acme', 'wait', 'install', 'verify'] as const;
+export type SslJobStepId = (typeof SSL_JOB_STEP_IDS)[number];
+export type SslJobStepStatus = 'queued' | 'running' | 'done' | 'error' | 'skipped';
+
+export interface SslJobStep {
+  id: SslJobStepId;
+  status: SslJobStepStatus;
+  startedAt: string | null;
+  finishedAt: string | null;
+  detail: string | null;
+}
+
+export interface SslJob {
+  domain: string;
+  provider: SslProvider;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  steps: SslJobStep[];
+  log: string[];
+}
+
+export function createSslJob(domain: string, provider: SslProvider, now: Date = new Date()): SslJob {
+  return {
+    domain,
+    provider,
+    status: 'running',
+    startedAt: now.toISOString(),
+    finishedAt: null,
+    steps: SSL_JOB_STEP_IDS.map((id) => ({ id, status: 'queued' as const, startedAt: null, finishedAt: null, detail: null })),
+    log: [],
+  };
+}
+
+/** Advances one real step; running stamps the start, done/error the end. */
+export function sslJobStep(
+  job: SslJob,
+  id: SslJobStepId,
+  status: SslJobStepStatus,
+  detail?: string | null,
+  now: Date = new Date(),
+): SslJob {
+  const step = job.steps.find((x) => x.id === id);
+  if (!step) return job;
+  step.status = status;
+  if (status === 'running' && !step.startedAt) step.startedAt = now.toISOString();
+  if (status === 'done' || status === 'error' || status === 'skipped') {
+    if (!step.startedAt) step.startedAt = now.toISOString();
+    step.finishedAt = now.toISOString();
+  }
+  if (detail !== undefined) step.detail = detail ? detail.slice(0, 300) : null;
+  return job;
+}
+
+/** Appends one already-redacted log line with a real elapsed timer. */
+export function sslJobLog(job: SslJob, line: string, now: Date = new Date()): SslJob {
+  const elapsed = Math.max(0, Math.floor((now.getTime() - Date.parse(job.startedAt)) / 1000));
+  const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+  const ss = String(elapsed % 60).padStart(2, '0');
+  job.log.push(`[${mm}:${ss}] ${String(line).slice(0, 400)}`);
+  if (job.log.length > 200) job.log = job.log.slice(-200);
+  return job;
+}
+
+export function sslJobFinish(job: SslJob, ok: boolean, now: Date = new Date()): SslJob {
+  job.status = ok ? 'done' : 'error';
+  job.finishedAt = now.toISOString();
+  if (!ok) {
+    const running = job.steps.find((x) => x.status === 'running');
+    if (running) sslJobStep(job, running.id, 'error', running.detail, now);
+    for (const step of job.steps) if (step.status === 'queued') sslJobStep(job, step.id, 'skipped', null, now);
+  }
+  return job;
+}
+
+/** Parses `openssl x509 -noout -issuer -dates -ext subjectAltName` text. */
+export function parseOpensslCertInfo(output: string): {
+  issuer: string | null;
+  issuedAt: string | null;
+  expiresAt: string | null;
+  certDomains: string[];
+} {
+  const text = String(output || '');
+  const issuerMatch = text.match(/^issuer=(.+)$/m);
+  let issuer: string | null = null;
+  if (issuerMatch) {
+    const raw = issuerMatch[1].trim();
+    const o = raw.match(/(?:^|,\s*)O\s*=\s*([^,]+)/);
+    const cn = raw.match(/(?:^|,\s*)CN\s*=\s*([^,]+)/);
+    issuer = (o?.[1] || cn?.[1] || raw).trim().slice(0, 120) || null;
+  }
+  const parseDate = (label: string): string | null => {
+    const m = text.match(new RegExp(`^${label}=(.+)$`, 'm'));
+    if (!m) return null;
+    const d = new Date(m[1].trim());
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  };
+  const certDomains: string[] = [];
+  for (const m of text.matchAll(/DNS:([a-z0-9.*-]+)/gi)) {
+    const d = m[1].toLowerCase();
+    if (!certDomains.includes(d)) certDomains.push(d);
+  }
+  return { issuer, issuedAt: parseDate('notBefore'), expiresAt: parseDate('notAfter'), certDomains };
 }
 
 /** Compares dotted versions: -1 a<b, 0 equal, 1 a>b. Non-numeric parts = 0. */
@@ -792,6 +925,11 @@ export function normalizeSslState(raw: unknown): SslState {
     status: domainCheck.ok ? status : 'none',
     httpsPort,
     expiresAt: typeof (raw as any).expiresAt === 'string' ? (raw as any).expiresAt : null,
+    issuer: typeof (raw as any).issuer === 'string' ? (raw as any).issuer.slice(0, 120) : null,
+    issuedAt: typeof (raw as any).issuedAt === 'string' ? (raw as any).issuedAt : null,
+    certDomains: Array.isArray((raw as any).certDomains)
+      ? (raw as any).certDomains.filter((d: unknown) => typeof d === 'string').slice(0, 20)
+      : [],
     lastError: typeof (raw as any).lastError === 'string' ? (raw as any).lastError.slice(0, 500) : null,
     updatedAt: typeof (raw as any).updatedAt === 'string' ? (raw as any).updatedAt : '',
   };
@@ -1281,7 +1419,10 @@ function yamlString(value: string): string {
  * SNI and switches on failure/slowness. urltest params per sing-box docs:
  * url generate_204, interval 3m, tolerance 50ms.
  */
-export function singBoxOutbounds(params: LinkParams): Record<string, unknown>[] {
+export function singBoxOutbounds(
+  params: LinkParams,
+  options: { hiddify?: boolean } = {},
+): Record<string, unknown>[] {
   const list = effectiveSniList(params);
   const make = (tag: string, sni: string): Record<string, unknown> => ({
     type: 'anytls',
@@ -1293,7 +1434,15 @@ export function singBoxOutbounds(params: LinkParams): Record<string, unknown>[] 
     idle_session_timeout: '30s',
     min_idle_session: 1,
     tls: { enabled: true, server_name: sni, insecure: true },
-    domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+    // 1.0.9 root fix: Hiddify's subscription parser keeps only the
+    // outbounds and drops the dns section, so an outbound referencing
+    // domain_resolver "dns-bootstrap" fails import with
+    // "domain resolver not found: dns-bootstrap". The Hiddify variant
+    // omits the reference (Hiddify resolves the server domain with its
+    // own outbound resolver); the full sing-box config keeps it.
+    ...(options.hiddify
+      ? {}
+      : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
   });
   if (list.length === 1) {
     return [make('proxy', list[0]), { type: 'direct', tag: 'direct' }];
@@ -1313,7 +1462,10 @@ export function singBoxOutbounds(params: LinkParams): Record<string, unknown>[] 
   ];
 }
 
-export function generateSingBoxFull(params: LinkParams): Record<string, unknown> {
+export function generateSingBoxFull(
+  params: LinkParams,
+  options: { hiddify?: boolean } = {},
+): Record<string, unknown> {
   return {
     log: { level: 'info', timestamp: true },
     dns: {
@@ -1351,7 +1503,7 @@ export function generateSingBoxFull(params: LinkParams): Record<string, unknown>
       },
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
-    outbounds: singBoxOutbounds(params),
+    outbounds: singBoxOutbounds(params, options),
     route: {
       rules: [
         { action: 'sniff' },
@@ -1360,9 +1512,21 @@ export function generateSingBoxFull(params: LinkParams): Record<string, unknown>
       ],
       final: 'proxy',
       auto_detect_interface: true,
-      default_domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+      ...(options.hiddify
+        ? {}
+        : { default_domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
     },
   };
+}
+
+/**
+ * Subscription payload for Hiddify (1.0.9): same anti-leak sing-box JSON
+ * and SNI rotation, but no outbound/route reference to a dns server tag,
+ * because Hiddify drops the dns section on import and then rejects the
+ * profile with "domain resolver not found: dns-bootstrap".
+ */
+export function generateHiddifySingBox(params: LinkParams): Record<string, unknown> {
+  return generateSingBoxFull(params, { hiddify: true });
 }
 
 /**
@@ -1936,6 +2100,9 @@ export interface DiagnosticInput {
     provider: string;
     httpsPort: number | null;
     expiresAt: string | null;
+    issuer?: string | null;
+    issuedAt?: string | null;
+    certDomains?: string[];
     lastError: string | null;
   } | null;
   /** Whether a secret panel path is set, and its masked form. */
@@ -2036,6 +2203,12 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
         `${ssl.expiresAt ? ` expires=${ssl.expiresAt}` : ''}` +
         `${ssl.lastError ? ` error: ${ssl.lastError}` : ''}`,
     );
+    if (ssl.issuer || ssl.issuedAt || ssl.certDomains?.length) {
+      lines.push(
+        `${fa ? 'گواهی' : 'Certificate'}: issuer=${ssl.issuer || '?'} issued=${ssl.issuedAt || '?'} ` +
+          `expires=${ssl.expiresAt || '?'} domains=${(ssl.certDomains || []).join(',') || ssl.domain}`,
+      );
+    }
   } else {
     lines.push(`${L.ssl}: ${L.sslNone}`);
   }

@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.0.8"
+TIP_UI_VERSION="1.0.9"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -680,7 +680,21 @@ cert_expiry() {
   # Loopback + SNI: resolving our own domain from the server depends on
   # NAT hairpin, which many VPS networks do not provide (1.0.8).
   echo | openssl s_client -servername "$1" -connect "127.0.0.1:443" 2>/dev/null \
-    | openssl x509 -noout -enddate 2>/dev/null | sed 's/notAfter=//'
+    | openssl x509 -noout -enddate 2>/dev/null | grep -m1 '^notAfter=' | sed 's/notAfter=//'
+}
+cert_info_text() {
+  # Live certificate facts over loopback+SNI: issuer / issued / expiry / SAN.
+  echo | openssl s_client -servername "$1" -connect "127.0.0.1:443" 2>/dev/null \
+    | openssl x509 -noout -issuer -dates -ext subjectAltName 2>/dev/null
+}
+# Live issuance steps (1.0.9, x-ui style): real elapsed timer from setup start.
+SSL_JOB_START=0
+ssl_job_begin() { SSL_JOB_START="$(date +%s)"; ssl_step "SSL setup started for $1 via $2 (ACME request is real)"; }
+ssl_step() {
+  local now elapsed=0
+  now="$(date +%s)"
+  [ "${SSL_JOB_START:-0}" -gt 0 ] && elapsed=$((now - SSL_JOB_START))
+  printf '[%02d:%02d] %s\n' $((elapsed / 60)) $((elapsed % 60)) "$1"
 }
 https_ok_loopback() {
   # $1 domain [$2 port] — verify our own HTTPS site over loopback.
@@ -688,18 +702,27 @@ https_ok_loopback() {
 }
 ssl_set_state() {
   # $1 domain $2 provider $3 status $4 expires $5 error
-  TIP_VALUE="$(TIP_D="$1" TIP_P="$2" TIP_S="$3" TIP_E="$4" TIP_ERR="$5" TIP_HP="${TIP_HP_OVERRIDE:-$(https_port)}" node -e '
+  local cert_text=""
+  [ "$3" = "active" ] && [ -n "$1" ] && cert_text="$(cert_info_text "$1")"
+  TIP_VALUE="$(TIP_D="$1" TIP_P="$2" TIP_S="$3" TIP_E="$4" TIP_ERR="$5" TIP_CERT="$cert_text" TIP_HP="${TIP_HP_OVERRIDE:-$(https_port)}" node -e '
+const text=process.env.TIP_CERT||"";
+const issuerRaw=(text.match(/^issuer=(.+)$/m)||[])[1]||"";
+const issuer=((issuerRaw.match(/(?:^|,\s*)O\s*=\s*([^,]+)/)||[])[1]||(issuerRaw.match(/(?:^|,\s*)CN\s*=\s*([^,]+)/)||[])[1]||issuerRaw).trim().slice(0,120)||null;
+const dateOf=(label)=>{const m=text.match(new RegExp("^"+label+"=(.+)$","m"));if(!m)return null;const d=new Date(m[1].trim());return isNaN(d)?null:d.toISOString();};
+const domains=[...new Set([...text.matchAll(/DNS:([a-z0-9.*-]+)/gi)].map(m=>m[1].toLowerCase()))];
 console.log(JSON.stringify({domain:process.env.TIP_D,provider:process.env.TIP_P,status:process.env.TIP_S,
 httpsPort:process.env.TIP_S==="none"?null:parseInt(process.env.TIP_HP,10)||null,
-expiresAt:process.env.TIP_E?new Date(process.env.TIP_E).toISOString():null,
+expiresAt:process.env.TIP_E?new Date(process.env.TIP_E).toISOString():(dateOf("notAfter")),
+issuer,issuedAt:dateOf("notBefore"),certDomains:domains,
 lastError:process.env.TIP_ERR||null,updatedAt:new Date().toISOString()}))')" cfg_node setSsl
 }
 ssl_verify_and_save() {
   # $1 domain $2 provider
   local domain="$1" provider="$2" i ok=""
-  echo "$(fa_en "در انتظار پاسخ https://${domain} (گرفتن گواهی ممکن است یک دقیقه طول بکشد)..." "Waiting for https://${domain} (issuance can take a minute)...")"
+  ssl_step "$(fa_en "قدم انتظار صدور: در انتظار پاسخ https://${domain} با گواهی معتبر (هر ۵ ثانیه بررسی، تایمر واقعی)..." "Step wait: waiting for https://${domain} with a valid certificate (probing every 5s, real timer)...")"
   for i in $(seq 1 18); do
     if https_ok_loopback "$domain"; then ok=1; break; fi
+    ssl_step "$(fa_en "بررسی صدور ${i}/18: هنوز آماده نیست" "Issuance check ${i}/18: not ready yet")"
     sleep 5
   done
   if [ -n "$ok" ]; then
@@ -709,6 +732,8 @@ ssl_verify_and_save() {
     echo -e "${GREEN}$(fa_en "HTTPS فعال شد" "HTTPS is active")${NC}"
     echo " - $(t panel_url): ${BOLD}$(panel_url)${NC}"
     echo " - $(fa_en "آدرس اشتراک" "Subscription address"): https://${domain}/sub/..."
+    ssl_step "$(fa_en "قدم نصب و بررسی نهایی: گواهی روی پنل و اشتراک نصب و SAN/انقضا بررسی شد" "Steps install+verify: certificate installed on panel+subscription, SAN/expiry verified")"
+    cert_info_text "$domain" | sed 's/^/ - /'
     echo "$(fa_en "انقضای گواهی" "Certificate expiry"): ${exp:-?} ($(fa_en "تمدید خودکار" "auto-renews"))"
     https_ok_loopback "$domain" "$(https_port)" \
       || echo -e "${YELLOW}$(fa_en "آدرس پنل هنوز از این سرور جواب نداد؛ باز بودن پورت $(https_port) در فایروال ارائه‌دهنده را بررسی کنید." "Panel address did not answer from this server yet; check port $(https_port) in the provider firewall.")${NC}"
@@ -734,6 +759,7 @@ ssl_finish_layout() {
   fi
   local generated; generated="$(ensure_ssl_layout)"
   [ -n "$generated" ] && echo -e "${YELLOW}$(fa_en "مسیر مخفی ساخته شد" "Secret path generated"): ${BOLD}${generated}${NC}"
+  ssl_step "$(fa_en "قدم سایت پروکسی: نوشتن سایت مدیریت‌شده Caddy (443 اشتراک، پورت پنل پنل)" "Step proxy: writing managed Caddy site (443 subscription, panel port panel)")"
   set_unit_listen "$(backend_port)" "127.0.0.1"
   systemctl restart "$SERVICE_NAME" 2>/dev/null || true
   sleep 2
@@ -762,11 +788,14 @@ ssl_domain_setup() {
   fi
   echo "$(fa_en "پیش‌نیاز: پورت 80 و 443 و پورت پنل ($(panel_port)) باز باشند. آدرس پنل https://${domain}:$(panel_port)/مسیر-مخفی می‌شود و اشتراک روی https://${domain}/sub می‌ماند." "Requirement: ports 80, 443 and the panel port ($(panel_port)) open. Panel address becomes https://${domain}:$(panel_port)/secret-path; subscription stays at https://${domain}/sub/...")"
   confirm || { echo "$(t cancelled)"; pause; return 0; }
+  ssl_job_begin "$domain" "caddy"
+  ssl_step "$(fa_en "قدم DNS انجام شد: ${domain} -> ${resolved}" "Step DNS done: ${domain} -> ${resolved}")"
   if ! command -v caddy >/dev/null 2>&1; then
     echo "$(fa_en "نصب Caddy..." "Installing Caddy...")"
     apt-get update -y -q && apt-get install -y -q caddy || {
       echo -e "${RED}$(fa_en "نصب Caddy ناموفق بود؛ از داخل پنل (تنظیمات > دامنه و HTTPS) راه certbot هم هست." "Caddy install failed; the panel Settings > Domain & HTTPS also has a certbot fallback.")${NC}"; pause; return 1; }
   fi
+  ssl_step "$(fa_en "قدم ACME: درخواست واقعی به Let's Encrypt با Caddy (HTTP-01 روی 80 و TLS-ALPN-01 روی 443)" "Step ACME: real request to Let's Encrypt via Caddy (HTTP-01 :80, TLS-ALPN-01 :443)")"
   ssl_finish_layout "$domain" "caddy"
 }
 ssl_cloudflare_setup() {
@@ -783,6 +812,8 @@ ssl_cloudflare_setup() {
   printf 'dns_cloudflare_api_token = %s\n' "$token" > /etc/anytls-panel/cloudflare.ini
   chmod 600 /etc/anytls-panel/cloudflare.ini
   token=""
+  ssl_job_begin "$domain" "cloudflare"
+  ssl_step "$(fa_en "قدم ACME: درخواست واقعی DNS-01 از راه Cloudflare با certbot (توکن در لاگ نمی‌آید)" "Step ACME: real DNS-01 request via Cloudflare with certbot (token never logged)")"
   if ! certbot certonly --dns-cloudflare \
       --dns-cloudflare-credentials /etc/anytls-panel/cloudflare.ini \
       --dns-cloudflare-propagation-seconds 30 \
@@ -818,6 +849,8 @@ server {
 EOF
   ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/anytls-panel
   nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
+  ssl_job_begin "$domain" "certbot"
+  ssl_step "$(fa_en "قدم سایت پروکسی انجام شد؛ قدم ACME: درخواست واقعی HTTP-01 با certbot روی پورت 80" "Step proxy done; step ACME: real HTTP-01 request via certbot on port 80")"
   if ! certbot --nginx -d "$domain" --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
     echo -e "${RED}$(fa_en "certbot گواهی نگرفت؛ DNS و پورت 80 را بررسی کنید یا روش Cloudflare DNS-01 را بزنید." "certbot failed; check DNS and port 80, or use the Cloudflare DNS-01 method.")${NC}"; pause; return 1
   fi
@@ -843,6 +876,8 @@ ssl_ip_setup() {
   command -v ufw >/dev/null 2>&1 && { ufw allow 80/tcp >/dev/null 2>&1 || true; ufw allow 443/tcp >/dev/null 2>&1 || true; }
   # Standalone issuance needs port 80 free; stop caddy briefly.
   systemctl stop caddy 2>/dev/null || true
+  ssl_job_begin "$ip" "acme-ip"
+  ssl_step "$(fa_en "قدم ACME: درخواست واقعی گواهی IP کوتاه‌عمر با acme.sh (HTTP-01 مستقل روی 80)" "Step ACME: real short-lived IP certificate request via acme.sh (standalone HTTP-01 :80)")"
   if ! "${HOME}/.acme.sh/acme.sh" --issue --standalone -d "$ip" --server letsencrypt \
         --certificate-profile shortlived --days 3; then
     systemctl start caddy 2>/dev/null || true
@@ -866,6 +901,8 @@ ssl_status() {
   [ -n "$(cfg_nested ssl.lastError)" ] && echo -e " - ${RED}$(cfg_nested ssl.lastError)${NC}"
   if [ -n "$domain" ]; then
     echo " - $(fa_en "انقضای زنده گواهی" "Live certificate expiry"): $(cert_expiry "$domain")"
+    echo " - $(fa_en "صادرکننده/صدور/دامنه‌های گواهی" "Issuer/issued/domains"):"
+    cert_info_text "$domain" | sed 's/^/   /'
     if https_ok_loopback "$domain"; then
       echo " - HTTPS: OK"
       # Repair a lost/stale state from the managed proxy site.

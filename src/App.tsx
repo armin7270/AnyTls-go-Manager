@@ -1820,6 +1820,20 @@ function SettingsModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [sslNow, setSslNow] = useState(() => Date.now());
+  useEffect(() => {
+    // Live issuance steps (1.0.9): poll while a job runs / cert pending,
+    // tick the real elapsed timer every second.
+    if (!sslInfo?.jobRunning && sslInfo?.job?.status !== 'running' && sslInfo?.ssl?.status !== 'pending') return;
+    const poll = window.setInterval(() => void refreshSsl(false), 2000);
+    const tick = window.setInterval(() => setSslNow(Date.now()), 1000);
+    return () => {
+      window.clearInterval(poll);
+      window.clearInterval(tick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sslInfo?.jobRunning, sslInfo?.job?.status, sslInfo?.ssl?.status]);
+
   useEffect(() => {
     api
       .getAudit()
@@ -2304,7 +2318,139 @@ function SettingsModal({
                     : ''}
                 </span>
               )}
+              {ssl?.issuer && (
+                <span className="badge">
+                  {t('sslIssuer')}: <span className="mono" dir="ltr">{ssl.issuer}</span>
+                </span>
+              )}
+              {ssl?.issuedAt && (
+                <span className="badge">
+                  {t('sslIssued')}: {formatDate(ssl.issuedAt, lang)}
+                </span>
+              )}
+              {ssl?.certDomains && ssl.certDomains.length > 0 && (
+                <span className="badge">
+                  {t('sslCertDomains')}: <span className="mono" dir="ltr">{ssl.certDomains.join(', ')}</span>
+                </span>
+              )}
             </div>
+            {sslInfo?.job && (
+              <div
+                className="rounded-[20px] p-4 flex flex-col gap-3"
+                style={{
+                  background: 'var(--surface2)',
+                  border: '1px solid var(--border)',
+                  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+                }}
+              >
+                <p className="text-sm font-bold flex flex-wrap items-center gap-2">
+                  <Lock size={16} />
+                  {t('sslJobTitle')}
+                  <span className="mono" dir="ltr">{sslInfo.job.domain}</span>
+                  <span className="badge">
+                    {t('sslJobElapsed')}:{' '}
+                    <span className="mono" dir="ltr">
+                      {(() => {
+                        const end = sslInfo.job.finishedAt ? Date.parse(sslInfo.job.finishedAt) : sslNow;
+                        const sec = Math.max(0, Math.floor((end - Date.parse(sslInfo.job.startedAt)) / 1000));
+                        return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+                      })()}
+                    </span>
+                  </span>
+                </p>
+                <ol className="flex flex-col gap-2">
+                  {sslInfo.job.steps.map((step) => {
+                    const labelKey = {
+                      dns: 'sslStepDns',
+                      proxy: 'sslStepProxy',
+                      acme: 'sslStepAcme',
+                      wait: 'sslStepWait',
+                      install: 'sslStepInstall',
+                      verify: 'sslStepVerify',
+                    }[step.id] as
+                      | 'sslStepDns'
+                      | 'sslStepProxy'
+                      | 'sslStepAcme'
+                      | 'sslStepWait'
+                      | 'sslStepInstall'
+                      | 'sslStepVerify';
+                    const statusKey = {
+                      queued: 'sslStepQueued',
+                      running: 'sslStepRunning',
+                      done: 'sslStepDone',
+                      error: 'sslStepError',
+                      skipped: 'sslStepSkipped',
+                    }[step.status] as
+                      | 'sslStepQueued'
+                      | 'sslStepRunning'
+                      | 'sslStepDone'
+                      | 'sslStepError'
+                      | 'sslStepSkipped';
+                    const color =
+                      step.status === 'done'
+                        ? 'var(--connected)'
+                        : step.status === 'error'
+                          ? 'var(--error)'
+                          : step.status === 'running'
+                            ? 'var(--connecting)'
+                            : 'var(--muted)';
+                    return (
+                      <li key={step.id} className="flex flex-wrap items-center gap-2 text-sm">
+                        <span
+                          aria-hidden
+                          className="inline-flex items-center justify-center shrink-0"
+                          style={{
+                            width: 22,
+                            height: 22,
+                            borderRadius: 999,
+                            color: '#fff',
+                            background:
+                              step.status === 'done'
+                                ? 'linear-gradient(135deg, #22C55E 0%, #16A34A 100%)'
+                                : step.status === 'error'
+                                  ? 'linear-gradient(135deg, #FF3344 0%, #D94B5B 100%)'
+                                  : step.status === 'running'
+                                    ? 'linear-gradient(135deg, #F59E0B 0%, #FBBF24 100%)'
+                                    : 'linear-gradient(135deg, #2196F3 0%, #22D3EE 100%)',
+                          }}
+                        >
+                          {step.status === 'running' ? <Loader2 size={13} className="spin" /> : <Lock size={12} />}
+                        </span>
+                        <span className="font-bold">{t(labelKey)}</span>
+                        <span style={{ color }}>{t(statusKey)}</span>
+                        {step.detail && (
+                          <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+                            {step.detail}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ol>
+                {sslInfo.job.log.length > 0 && (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <p className="text-xs font-bold flex-1">{t('sslJobLog')}</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => copyText(sslInfo.job!.log.join('\n'))}
+                      >
+                        <Copy size={14} />
+                        {t('copy')}
+                      </button>
+                    </div>
+                    <pre
+                      className="mono text-xs p-3 rounded-xl overflow-x-auto whitespace-pre-wrap"
+                      dir="ltr"
+                      style={{ background: 'var(--surface)', border: '1px solid var(--border)', maxHeight: 220, overflowY: 'auto' }}
+                    >
+                      {sslInfo.job.log.join('\n')}
+                    </pre>
+                  </>
+                )}
+              </div>
+            )}
             {ssl?.lastError && (
               <p className="text-sm leading-7" style={{ color: 'var(--error)' }} role="alert">
                 {ssl.lastError}
@@ -3272,7 +3418,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.8';
+    : 'v1.0.9';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

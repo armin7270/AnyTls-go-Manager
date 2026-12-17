@@ -39,8 +39,29 @@ export interface SslState {
   status: 'none' | 'pending' | 'active' | 'error';
   httpsPort?: number | null;
   expiresAt: string | null;
+  issuer?: string | null;
+  issuedAt?: string | null;
+  certDomains?: string[];
   lastError: string | null;
   updatedAt: string;
+}
+
+export interface SslJobStep {
+  id: 'dns' | 'proxy' | 'acme' | 'wait' | 'install' | 'verify';
+  status: 'queued' | 'running' | 'done' | 'error' | 'skipped';
+  startedAt: string | null;
+  finishedAt: string | null;
+  detail: string | null;
+}
+
+export interface SslJob {
+  domain: string;
+  provider: string;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  steps: SslJobStep[];
+  log: string[];
 }
 
 export interface SslStatusResponse {
@@ -53,6 +74,7 @@ export interface SslStatusResponse {
   panelUrl?: string;
   isStandalone: boolean;
   jobRunning: boolean;
+  job?: SslJob | null;
   live: { reachable: boolean; expiresAt: string | null; error: string | null } | null;
 }
 

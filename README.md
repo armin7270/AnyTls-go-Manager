@@ -314,3 +314,8 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.0.9
+
+- اشتراک Hiddify دیگر به `dns-bootstrap` ارجاع نمی‌دهد؛ Hiddify بخش DNS را هنگام وارد کردن دور می‌اندازد و قبلاً با خطای «domain resolver not found: dns-bootstrap» رد می‌شد. فرمت sing-box کامل برای پیست دستی سر جایش است.
+- قدم‌های زنده صدور SSL مثل x-ui در پنل و `tip-ui`: بررسی DNS، سایت پروکسی، درخواست ACME و چالش، انتظار صدور با تایمر واقعی، نصب روی پنل و اشتراک و بررسی نهایی، همراه لاگ قابل کپی و صادرکننده/تاریخ صدور/انقضا/دامنه‌های گواهی.
