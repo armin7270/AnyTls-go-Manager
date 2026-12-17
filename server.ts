@@ -1,206 +1,654 @@
-import express, { Request, Response } from 'express';
+// TipsTopNetwork AnyTLS Panel — backend server.
+//
+// Security notes:
+// - Admin passwords are hashed with scrypt; legacy hashes (pbkdf2/sha256/
+//   plaintext) are upgraded on first successful login.
+// - The panel never kills processes it did not start. If a config port is
+//   occupied by a foreign process, the config is marked failed with a clear
+//   error instead of killing the occupant.
+// - anytls-go takes the config password as a CLI argument (-p), so it is
+//   visible in `ps` output to local users. This is an upstream limitation;
+//   passwords are masked in panel logs. See README.
+
+import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import net from 'net';
 import crypto from 'crypto';
-import { spawn, ChildProcess, exec, execSync } from 'child_process';
+import { spawn, ChildProcess, execFile } from 'child_process';
 import * as archiverModule from 'archiver';
-import { createServer as createViteServer } from 'vite';
+
+import {
+  PANEL_VERSION,
+  AppData,
+  StoredConfig,
+  validateConfigInput,
+  hashPasswordScrypt,
+  verifyPassword,
+  isExpired,
+  daysRemaining,
+  generateAnyTlsLink,
+  generateSingBox,
+  generateClash,
+  parseNftCounters,
+  counterDelta,
+  validateBackup,
+  isValidHost,
+} from './server/core';
 
 function createZipArchive(options?: any) {
   const mod: any = archiverModule;
-  if (typeof mod.ZipArchive === 'function') {
-    return new mod.ZipArchive(options);
-  }
-  if (typeof mod.default === 'function') {
-    return mod.default('zip', options);
-  }
-  if (typeof mod === 'function') {
-    return mod('zip', options);
-  }
+  if (typeof mod.ZipArchive === 'function') return new mod.ZipArchive(options);
+  if (typeof mod.default === 'function') return mod.default('zip', options);
+  if (typeof mod === 'function') return mod('zip', options);
   throw new Error('Unable to initialize zip archive');
 }
 
-interface StoredConfig {
-  id: string;
-  remark: string;
-  port: number;
-  password: string;
-  sni: string;
-  trafficLimitGB: number;
-  trafficUsedBytes: number;
-  expireDays: number;
-  expireAt: string | null;
-  createdAt: string;
-  status: 'active' | 'disabled' | 'expired';
-  insecure: boolean;
-  notes?: string;
+const GITHUB_FORK = 'armin7270/AnyTls-go-Manager';
+const SYSTEMD_UNIT = '/etc/systemd/system/anytls-panel.service';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const SUB_RATE_LIMIT = 60;
+const SUB_RATE_WINDOW_MS = 60 * 1000;
+const FAILED_RETRY_BACKOFF_MS = 5 * 60 * 1000;
+const BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
+const MAX_BACKUPS = 7;
+
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(process.cwd(), 'data');
+const DATA_FILE = path.join(DATA_DIR, 'config.json');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+
+// ---------------------------------------------------------------------------
+// Data storage: atomic writes, 600/700 permissions, rotating backups
+// ---------------------------------------------------------------------------
+
+function ensureDataDirs(): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(DATA_DIR, 0o700);
+  } catch {}
+  fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(BACKUP_DIR, 0o700);
+  } catch {}
 }
 
-interface AppData {
-  admin: {
-    username: string;
-    passwordHash: string;
-    salt: string;
+let lastBackupAt = 0;
+
+function pruneBackups(): void {
+  try {
+    const files = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => f.startsWith('config-') && f.endsWith('.json'))
+      .sort();
+    while (files.length > MAX_BACKUPS) {
+      const oldest = files.shift() as string;
+      try {
+        fs.unlinkSync(path.join(BACKUP_DIR, oldest));
+      } catch {}
+    }
+  } catch {}
+}
+
+/** Copies the current data file into backups/ (throttled unless forced). */
+function rotateBackup(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastBackupAt < BACKUP_MIN_INTERVAL_MS) return;
+  try {
+    ensureDataDirs();
+    if (!fs.existsSync(DATA_FILE)) return;
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    const dest = path.join(BACKUP_DIR, `config-${stamp}.json`);
+    fs.copyFileSync(DATA_FILE, dest);
+    try {
+      fs.chmodSync(dest, 0o600);
+    } catch {}
+    lastBackupAt = now;
+    pruneBackups();
+  } catch (err: any) {
+    console.error(`[Panel] Backup rotation failed: ${err.message}`);
+  }
+}
+
+function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
+  ensureDataDirs();
+  rotateBackup(Boolean(opts.forceBackup));
+  const tmpFile = path.join(DATA_DIR, `.config.json.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  const payload = JSON.stringify(data, null, 2);
+  const fd = fs.openSync(tmpFile, 'w', 0o600);
+  try {
+    fs.writeSync(fd, payload, null, 'utf-8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpFile, DATA_FILE);
+  try {
+    fs.chmodSync(DATA_FILE, 0o600);
+  } catch {}
+}
+
+function addAudit(data: AppData, action: string, detail: string): void {
+  // Audit details must never contain passwords or tokens.
+  data.auditLog.push({ t: new Date().toISOString(), action, detail: detail.slice(0, 500) });
+  if (data.auditLog.length > 200) data.auditLog = data.auditLog.slice(-200);
+}
+
+function randomPassword(length = 16): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+  return out;
+}
+
+function freshData(): AppData {
+  const username = (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin';
+  const envPassword = process.env.ADMIN_PASSWORD;
+  let password: string;
+  if (envPassword) {
+    password = envPassword;
+    if (password.length < 10) {
+      console.warn('[Panel] ADMIN_PASSWORD is shorter than 10 characters; you will be forced to change it on first login.');
+    }
+  } else {
+    password = randomPassword(16);
+    // Printed exactly once so the operator can sign in and change it.
+    console.log('================================================================');
+    console.log(`[Panel] First run: admin username "${username}"`);
+    console.log(`[Panel] First run: generated admin password: ${password}`);
+    console.log('[Panel] You must change this password on first login.');
+    console.log('================================================================');
+  }
+  const hashed = hashPasswordScrypt(password);
+  const envPort = Number(process.env.PORT);
+  return {
+    admin: {
+      username,
+      passwordHash: hashed.passwordHash,
+      salt: hashed.salt,
+      passwordAlgo: 'scrypt',
+      mustChangePassword: true,
+    },
+    serverIp: '127.0.0.1',
+    panelPort: Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535 ? envPort : 3000,
+    isStandalone: process.env.STANDALONE_PANEL === 'true',
+    publicHost: '',
+    settings: { firewallAuto: false, trafficAccounting: true },
+    configs: [],
+    auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
   };
-  serverIp: string;
-  panelPort: number;
-  isStandalone?: boolean;
-  configs: StoredConfig[];
 }
 
-// ----------------------------------------------------
-// AnyTLS Server Process Manager
-// ----------------------------------------------------
+/** Fills defaults for data written by older versions. Returns true if changed. */
+function normalizeData(data: AppData): boolean {
+  let changed = false;
+  const d: any = data as any;
+
+  if (typeof d.publicHost !== 'string') {
+    d.publicHost = '';
+    changed = true;
+  }
+  if (!d.settings || typeof d.settings !== 'object') {
+    d.settings = { firewallAuto: false, trafficAccounting: true };
+    changed = true;
+  } else {
+    if (typeof d.settings.firewallAuto !== 'boolean') {
+      d.settings.firewallAuto = false;
+      changed = true;
+    }
+    if (typeof d.settings.trafficAccounting !== 'boolean') {
+      d.settings.trafficAccounting = true;
+      changed = true;
+    }
+  }
+  if (!Array.isArray(d.auditLog)) {
+    d.auditLog = [];
+    changed = true;
+  }
+  if (!Array.isArray(d.configs)) {
+    d.configs = [];
+    changed = true;
+  }
+  if (typeof d.serverIp !== 'string' || !d.serverIp) {
+    d.serverIp = '127.0.0.1';
+    changed = true;
+  }
+  if (!Number.isInteger(d.panelPort) || d.panelPort < 1 || d.panelPort > 65535) {
+    d.panelPort = 3000;
+    changed = true;
+  }
+
+  // Admin migration. Legacy data (no passwordAlgo, e.g. old installs with
+  // the former default password) is forced to change password on next login.
+  if (typeof d.admin.mustChangePassword !== 'boolean') {
+    d.admin.mustChangePassword = !d.admin.passwordAlgo;
+    changed = true;
+  }
+  if (
+    !d.admin.passwordAlgo &&
+    typeof d.admin.passwordHash === 'string' &&
+    /^[0-9a-f]{128}$/i.test(d.admin.passwordHash)
+  ) {
+    d.admin.passwordAlgo = 'pbkdf2-legacy';
+    changed = true;
+  }
+  // Plaintext admin password from ancient installers: hash it immediately so
+  // it never stays on disk, and force a change.
+  if (typeof d.admin.password === 'string' && d.admin.password.length > 0) {
+    const hashed = hashPasswordScrypt(d.admin.password);
+    d.admin.passwordHash = hashed.passwordHash;
+    d.admin.salt = hashed.salt;
+    d.admin.passwordAlgo = 'scrypt';
+    d.admin.mustChangePassword = true;
+    delete d.admin.password;
+    changed = true;
+    console.warn('[Panel] Legacy plaintext admin password was upgraded to scrypt; change it on next login.');
+  }
+
+  for (const cfg of d.configs as StoredConfig[]) {
+    if (!Array.isArray(cfg.tags)) {
+      cfg.tags = [];
+      changed = true;
+    }
+    if (typeof cfg.subToken !== 'string' || cfg.subToken.length < 16) {
+      cfg.subToken = crypto.randomBytes(24).toString('base64url');
+      changed = true;
+    }
+    if (typeof cfg.notes !== 'string') {
+      cfg.notes = '';
+      changed = true;
+    }
+    if (typeof cfg.sni !== 'string') {
+      cfg.sni = '';
+      changed = true;
+    }
+    if (typeof cfg.insecure !== 'boolean') {
+      cfg.insecure = true;
+      changed = true;
+    }
+    if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
+      cfg.trafficUsedBytes = 0;
+      changed = true;
+    }
+    if (!Array.isArray(cfg.trafficHistory)) {
+      cfg.trafficHistory = [];
+      changed = true;
+    }
+    if (cfg.lastCounterBytes === undefined) {
+      cfg.lastCounterBytes = null;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function tryRestoreFromBackups(): AppData | null {
+  try {
+    const files = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => f.startsWith('config-') && f.endsWith('.json'))
+      .sort()
+      .reverse();
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, file), 'utf-8'));
+        const validated = validateBackup(parsed);
+        if (validated.ok) {
+          console.error(`[Panel] Recovered data from backup ${file}`);
+          return validated.value;
+        }
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+function loadInitialData(): AppData {
+  ensureDataDirs();
+  if (!fs.existsSync(DATA_FILE)) {
+    const data = freshData();
+    saveData(data);
+    return data;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
+    const validated = validateBackup(parsed);
+    if (!validated.ok) throw new Error(`Invalid data structure: ${validated.error}`);
+    const data = validated.value;
+    // validateBackup preserves isStandalone; keep the raw flag if present.
+    if (parsed && typeof parsed.isStandalone === 'boolean') data.isStandalone = parsed.isStandalone;
+    const changed = normalizeData(data);
+    if (changed) saveData(data);
+    return data;
+  } catch (err: any) {
+    console.error(`[Panel] ERROR: data file ${DATA_FILE} is corrupt or invalid: ${err.message}`);
+    // Preserve the corrupt file for forensics, then try backups.
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.renameSync(DATA_FILE, path.join(DATA_DIR, `config.corrupt-${stamp}.json`));
+    } catch {}
+    const restored = tryRestoreFromBackups();
+    if (restored) {
+      normalizeData(restored);
+      addAudit(restored, 'panel.data-recovered', 'Data restored from backup after corruption');
+      saveData(restored);
+      return restored;
+    }
+    console.error('[Panel] ERROR: no valid backup found. Starting with empty safe data (no demo configs).');
+    const data = freshData();
+    addAudit(data, 'panel.data-reset', 'Corrupt data with no valid backup; started empty');
+    saveData(data);
+    return data;
+  }
+}
+
+let appData: AppData = loadInitialData();
+
+function isStandalone(): boolean {
+  return (
+    appData.isStandalone === true ||
+    process.env.STANDALONE_PANEL === 'true' ||
+    process.env.VITE_STANDALONE === 'true' ||
+    fs.existsSync(SYSTEMD_UNIT)
+  );
+}
+
+// Detected public IP (cached; publicHost overrides it for links).
+let cachedServerIp = appData.serverIp && appData.serverIp !== '127.0.0.1' ? appData.serverIp : '127.0.0.1';
+
+async function detectServerIp(): Promise<void> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const res = await fetch('https://api.ipify.org?format=json', { signal: controller.signal });
+    clearTimeout(timer);
+    const json: any = await res.json();
+    if (json && typeof json.ip === 'string' && isValidHost(json.ip)) {
+      cachedServerIp = json.ip;
+    }
+  } catch {
+    try {
+      const ifaces = os.networkInterfaces();
+      outer: for (const name of Object.keys(ifaces)) {
+        for (const iface of ifaces[name] || []) {
+          if (!iface.internal && iface.family === 'IPv4') {
+            cachedServerIp = iface.address;
+            break outer;
+          }
+        }
+      }
+    } catch {}
+  }
+  if (cachedServerIp !== '127.0.0.1' && appData.serverIp !== cachedServerIp) {
+    appData.serverIp = cachedServerIp;
+    try {
+      saveData(appData);
+    } catch {}
+  }
+}
+
+function effectiveHost(): string {
+  return appData.publicHost || cachedServerIp || appData.serverIp || '127.0.0.1';
+}
+
+// ---------------------------------------------------------------------------
+// anytls-server process manager (never kills foreign processes)
+// ---------------------------------------------------------------------------
+
+type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
+
 interface ProcessInfo {
   configId: string;
-  remark: string;
   port: number;
   process?: ChildProcess;
   pid?: number;
   status: 'running' | 'stopped' | 'failed';
+  error: string;
   startedAt?: string;
   logs: string[];
+  lastAttemptAt: number;
+  /** Eligible for watchdog keep-alive (was running, or freshly created/enabled). */
+  keepAlive: boolean;
+  intentionalStop: boolean;
 }
 
 const activeProcesses = new Map<string, ProcessInfo>();
 
 function getAnyTlsBinaryPath(): string | null {
-  // First check if it's already in system PATH
-  try {
-    const whichOut = execSync('which anytls-server 2>/dev/null', { encoding: 'utf-8' }).trim();
-    if (whichOut && fs.existsSync(whichOut)) {
-      try {
-        fs.chmodSync(whichOut, 0o755);
-      } catch {}
-      return whichOut;
-    }
-  } catch {}
-
   const candidates = [
+    process.env.ANYTLS_BINARY || '',
     '/usr/local/bin/anytls-server',
     '/usr/bin/anytls-server',
-    '/root/anytls-server',
-    '/root/anytls/anytls-server',
-    '/root/anytls-go/anytls-server',
     '/opt/anytls-panel/anytls-server',
     '/opt/anytls-panel/bin/anytls-server',
     path.join(process.cwd(), 'anytls-server'),
     path.join(process.cwd(), 'bin', 'anytls-server'),
-  ];
-
+  ].filter(Boolean);
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      try {
-        fs.chmodSync(p, 0o755);
-      } catch {}
-      // If it exists in a custom folder, try creating a symlink in /usr/local/bin so the whole OS finds it
-      if (p !== '/usr/local/bin/anytls-server' && !fs.existsSync('/usr/local/bin/anytls-server')) {
-        try {
-          fs.symlinkSync(p, '/usr/local/bin/anytls-server');
-        } catch {}
-      }
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  // PATH lookup without a shell.
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'anytls-server');
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
       return p;
-    }
+    } catch {}
   }
   return null;
 }
 
-function addProcessLog(configId: string, message: string) {
+function maskSecret(text: string, secret: string): string {
+  if (!secret) return text;
+  return text.split(secret).join('******');
+}
+
+function addProcessLog(configId: string, message: string): void {
   const info = activeProcesses.get(configId);
-  if (info) {
-    const timestamp = new Date().toLocaleTimeString();
-    info.logs.push(`[${timestamp}] ${message}`);
-    if (info.logs.length > 100) {
-      info.logs.shift();
-    }
+  if (!info) return;
+  const timestamp = new Date().toLocaleTimeString('en-GB');
+  info.logs.push(`[${timestamp}] ${message}`);
+  if (info.logs.length > 100) info.logs.splice(0, info.logs.length - 100);
+}
+
+function setConfigProcessError(configId: string, error: string): void {
+  const cfg = appData.configs.find((c) => c.id === configId);
+  if (cfg && cfg.processError !== error) {
+    cfg.processError = error || undefined;
+    try {
+      saveData(appData);
+    } catch {}
   }
 }
 
-// Kill any old stray processes on the designated port before binding
-function killPortOccupant(port: number): Promise<void> {
+/** True when something already listens on the port (foreign or ours). */
+function isPortOccupied(port: number): Promise<boolean> {
   return new Promise((resolve) => {
-    if (os.platform() === 'linux') {
-      exec(`fuser -k ${port}/tcp 2>/dev/null || true`, () => {
-        setTimeout(resolve, 150);
-      });
-    } else {
+    const server = net.createServer();
+    server.once('error', (err: any) => {
+      resolve(err && err.code === 'EADDRINUSE');
+    });
+    server.once('listening', () => {
+      server.close(() => resolve(false));
+    });
+    server.listen(port, '0.0.0.0');
+  });
+}
+
+function checkPortListening(port: number): Promise<{ isListening: boolean; details: string }> {
+  return new Promise((resolve) => {
+    const client = new net.Socket();
+    client.setTimeout(500);
+    client.once('connect', () => {
+      client.destroy();
+      resolve({ isListening: true, details: `TCP probe connected to 127.0.0.1:${port}` });
+    });
+    client.once('timeout', () => {
+      client.destroy();
+      resolve({ isListening: false, details: 'Connection timed out' });
+    });
+    client.once('error', (e: any) => {
+      client.destroy();
+      resolve({ isListening: false, details: e.message });
+    });
+    client.connect(port, '127.0.0.1');
+  });
+}
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  timeoutMs = 5000,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err: any, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({ stdout: String(stdout), stderr: String(stderr) });
+      }
+    });
+  });
+}
+
+function commandExists(cmd: string): boolean {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    try {
+      fs.accessSync(path.join(dir, cmd), fs.constants.X_OK);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+async function ufwAllow(port: number): Promise<void> {
+  if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  try {
+    await execFileAsync('ufw', ['allow', `${port}/tcp`], 10000);
+  } catch (err: any) {
+    console.warn(`[Panel] ufw allow ${port}/tcp failed: ${err.message}`);
+  }
+}
+
+async function ufwDelete(port: number): Promise<void> {
+  if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  try {
+    await execFileAsync('ufw', ['delete', 'allow', `${port}/tcp`], 10000);
+  } catch (err: any) {
+    console.warn(`[Panel] ufw delete allow ${port}/tcp failed: ${err.message}`);
+  }
+}
+
+function stopAnyTlsServer(configId: string): Promise<void> {
+  const info = activeProcesses.get(configId);
+  if (!info || !info.process) {
+    if (info) {
+      info.status = 'stopped';
+      info.pid = undefined;
+      info.process = undefined;
+    }
+    return Promise.resolve();
+  }
+  const child = info.process;
+  info.intentionalStop = true;
+  addProcessLog(configId, `Stopping process (PID: ${info.pid})...`);
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
       resolve();
+    };
+    child.once('exit', finish);
+    try {
+      child.kill('SIGTERM');
+    } catch {}
+    setTimeout(() => {
+      try {
+        if (!child.killed) child.kill('SIGKILL');
+      } catch {}
+    }, 800);
+    setTimeout(finish, 2500);
+  }).then(() => {
+    if (info.process === child) {
+      info.process = undefined;
+      info.pid = undefined;
+      if (info.status === 'running') info.status = 'stopped';
     }
   });
 }
 
-// Check if port is actively listening on the host
-function checkPortInListenState(port: number): Promise<{ isListening: boolean; details: string }> {
-  return new Promise((resolve) => {
-    if (os.platform() === 'linux') {
-      exec(`ss -lntp 2>/dev/null | grep ":${port} " || true`, (err, stdout) => {
-        const line = stdout.trim();
-        if (line) {
-          resolve({ isListening: true, details: line });
-        } else {
-          resolve({ isListening: false, details: 'Port not listed in ss -lntp' });
-        }
-      });
-    } else {
-      // Fallback check
-      const client = new net.Socket();
-      client.setTimeout(400);
-      client.once('connect', () => {
-        client.destroy();
-        resolve({ isListening: true, details: `TCP probe connected to 127.0.0.1:${port}` });
-      });
-      client.once('timeout', () => {
-        client.destroy();
-        resolve({ isListening: false, details: 'Connection timed out' });
-      });
-      client.once('error', (e) => {
-        client.destroy();
-        resolve({ isListening: false, details: e.message });
-      });
-      client.connect(port, '127.0.0.1');
-    }
-  });
+async function waitPortFree(port: number, timeoutMs = 2500): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (!(await isPortOccupied(port))) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return !(await isPortOccupied(port));
 }
 
 async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
-  // Stop existing internal handle
-  stopAnyTlsServer(config.id);
+  const existing = activeProcesses.get(config.id);
+  const keepAlive = existing?.keepAlive ?? true;
+  const previousLogs = existing?.logs ?? [];
+
+  // Stop our own process for this config first, then wait for the port.
+  if (existing?.process) {
+    await stopAnyTlsServer(config.id);
+    await waitPortFree(existing.port);
+  }
+
+  const info: ProcessInfo = {
+    configId: config.id,
+    port: config.port,
+    status: 'stopped',
+    error: '',
+    logs: previousLogs,
+    lastAttemptAt: Date.now(),
+    keepAlive,
+    intentionalStop: false,
+  };
+  activeProcesses.set(config.id, info);
 
   if (config.status !== 'active') {
     return false;
   }
 
   const binaryPath = getAnyTlsBinaryPath();
-  const info: ProcessInfo = {
-    configId: config.id,
-    remark: config.remark,
-    port: config.port,
-    status: 'stopped',
-    logs: [],
-  };
-  activeProcesses.set(config.id, info);
-
   if (!binaryPath) {
     info.status = 'failed';
-    const warnMsg = `Binary anytls-server not found at /usr/local/bin/anytls-server. On Ubuntu server, please run install.sh.`;
-    addProcessLog(config.id, warnMsg);
-    console.warn(`[AnyTLS] ${warnMsg} (Config: ${config.remark}, Port: ${config.port})`);
+    info.error = 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
+    addProcessLog(config.id, info.error);
+    setConfigProcessError(config.id, info.error);
+    console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark}, Port: ${config.port})`);
+    return false;
+  }
+
+  // Never kill a foreign occupant: report and back off instead.
+  if (await isPortOccupied(config.port)) {
+    info.status = 'failed';
+    info.error = `Port ${config.port} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
+    addProcessLog(config.id, info.error);
+    setConfigProcessError(config.id, info.error);
+    console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
     return false;
   }
 
   try {
-    // Clean up any stray process holding this port
-    await killPortOccupant(config.port);
-
+    await ufwAllow(config.port);
     addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
     console.log(`[AnyTLS] Spawning ${binaryPath} -l 0.0.0.0:${config.port} for "${config.remark}"`);
-
-    // Ensure port is open in firewall
-    if (os.platform() === 'linux') {
-      exec(`ufw allow ${config.port}/tcp >/dev/null 2>&1 || true`, () => {});
-    }
 
     const child = spawn(binaryPath, ['-l', `0.0.0.0:${config.port}`, '-p', config.password], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -210,506 +658,878 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     info.process = child;
     info.pid = child.pid;
     info.status = 'running';
+    info.error = '';
     info.startedAt = new Date().toISOString();
-    addProcessLog(config.id, `Process started successfully (PID: ${child.pid}) listening on 0.0.0.0:${config.port}`);
+    info.keepAlive = true;
+    addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on 0.0.0.0:${config.port}`);
+    setConfigProcessError(config.id, '');
 
-    // Verify after a short delay that port has actually entered LISTEN mode
     setTimeout(async () => {
-      const check = await checkPortInListenState(config.port);
+      const check = await checkPortListening(config.port);
       if (check.isListening) {
-        addProcessLog(config.id, `✓ Port ${config.port} confirmed in LISTEN state: ${check.details}`);
+        addProcessLog(config.id, `Port ${config.port} confirmed listening: ${check.details}`);
       } else if (info.status === 'running') {
-        addProcessLog(config.id, `⚠️ Process PID ${child.pid} alive, waiting for port binding...`);
+        addProcessLog(config.id, `Process PID ${child.pid} alive, waiting for port binding...`);
       }
     }, 600);
 
     child.stdout?.on('data', (data: Buffer) => {
-      const msg = data.toString().trim();
+      const msg = maskSecret(data.toString().trim(), config.password);
       if (msg) {
         addProcessLog(config.id, msg);
         console.log(`[AnyTLS ${config.port}] ${msg}`);
       }
     });
-
     child.stderr?.on('data', (data: Buffer) => {
-      const msg = data.toString().trim();
+      const msg = maskSecret(data.toString().trim(), config.password);
       if (msg) {
         addProcessLog(config.id, msg);
         console.error(`[AnyTLS ${config.port}] ${msg}`);
       }
     });
-
     child.on('error', (err: Error) => {
       info.status = 'failed';
-      addProcessLog(config.id, `Process error: ${err.message}`);
-      console.error(`[AnyTLS ${config.port}] Process error:`, err);
+      info.error = `Process error: ${err.message}`;
+      info.lastAttemptAt = Date.now();
+      addProcessLog(config.id, info.error);
+      setConfigProcessError(config.id, info.error);
+      console.error(`[AnyTLS ${config.port}] Process error: ${err.message}`);
     });
-
     child.on('exit', (code: number | null, signal: string | null) => {
-      info.status = 'stopped';
+      const wasIntentional = info.intentionalStop;
       info.pid = undefined;
       info.process = undefined;
       addProcessLog(config.id, `Process exited with code ${code ?? 'null'} signal ${signal ?? 'none'}`);
       console.log(`[AnyTLS ${config.port}] Process exited with code ${code}`);
+      if (wasIntentional) {
+        info.status = 'stopped';
+        info.error = '';
+      } else {
+        info.status = 'failed';
+        info.error = `Process exited unexpectedly (code ${code ?? 'null'}, signal ${signal ?? 'none'})`;
+        info.lastAttemptAt = Date.now();
+        setConfigProcessError(config.id, info.error);
+      }
     });
 
     return true;
   } catch (err: any) {
     info.status = 'failed';
-    addProcessLog(config.id, `Failed to launch process: ${err.message}`);
-    console.error(`[AnyTLS ${config.port}] Failed to launch:`, err);
+    info.error = `Failed to launch process: ${err.message}`;
+    addProcessLog(config.id, info.error);
+    setConfigProcessError(config.id, info.error);
+    console.error(`[AnyTLS ${config.port}] Failed to launch: ${err.message}`);
     return false;
   }
 }
 
-function stopAnyTlsServer(configId: string): void {
-  const info = activeProcesses.get(configId);
-  if (info) {
-    if (info.process) {
-      try {
-        addProcessLog(configId, `Stopping process (PID: ${info.pid})...`);
-        info.process.kill('SIGTERM');
-        setTimeout(() => {
-          if (info.process && !info.process.killed) {
-            try {
-              info.process.kill('SIGKILL');
-            } catch {}
-          }
-        }, 800);
-      } catch (err: any) {
-        console.error(`[AnyTLS] Error stopping process ${configId}:`, err);
-      }
-    }
-    // Also ensure port occupant is cleared
-    if (info.port) {
-      killPortOccupant(info.port);
-    }
-    info.status = 'stopped';
-    info.pid = undefined;
-    info.process = undefined;
-  }
+function processStatusFor(cfg: StoredConfig): ProcessStatus {
+  if (cfg.status !== 'active') return 'disabled';
+  const proc = activeProcesses.get(cfg.id);
+  if (!proc) return 'stopped';
+  return proc.status;
 }
 
-function syncAllAnyTlsProcesses(): void {
-  const data = loadData();
-  const currentActiveIds = new Set<string>();
+function toAdminConfig(cfg: StoredConfig) {
+  const proc = activeProcesses.get(cfg.id);
+  return {
+    ...cfg,
+    processRunning: proc?.status === 'running',
+    processPid: proc?.pid ?? null,
+    processStatus: processStatusFor(cfg),
+    processError: proc?.error || cfg.processError || '',
+    subUrlPath: `/sub/${cfg.subToken}`,
+  };
+}
 
-  for (const cfg of data.configs) {
-    if (cfg.status === 'active') {
-      currentActiveIds.add(cfg.id);
+async function syncAllAnyTlsProcesses(): Promise<void> {
+  const activeIds = new Set<string>();
+  for (const cfg of appData.configs) {
+    if (cfg.status === 'active' && !isExpired(cfg)) {
+      activeIds.add(cfg.id);
       const existing = activeProcesses.get(cfg.id);
       if (!existing || existing.status !== 'running' || existing.port !== cfg.port) {
-        startAnyTlsServer(cfg);
+        await startAnyTlsServer(cfg);
       }
     } else {
-      stopAnyTlsServer(cfg.id);
+      await stopAnyTlsServer(cfg.id);
     }
   }
-
-  // Stop any orphaned processes
-  for (const [id] of activeProcesses.entries()) {
-    if (!currentActiveIds.has(id)) {
-      stopAnyTlsServer(id);
+  for (const id of Array.from(activeProcesses.keys())) {
+    if (!activeIds.has(id) && !appData.configs.some((c) => c.id === id)) {
+      await stopAnyTlsServer(id);
       activeProcesses.delete(id);
     }
   }
 }
 
-// Background Watchdog: Runs every 20 seconds
-// 1. Checks and auto-disables expired configurations
-// 2. Checks if any active configuration process exited unexpectedly and restarts it
-function startProcessWatchdog(): void {
-  setInterval(async () => {
+// ---------------------------------------------------------------------------
+// Traffic accounting via nftables counters
+// ---------------------------------------------------------------------------
+
+interface TrafficAccountingState {
+  method: 'nftables' | 'unavailable';
+  lastSyncAt: string | null;
+  error: string | null;
+  ready: boolean;
+  loggedError: string;
+}
+
+const trafficState: TrafficAccountingState = {
+  method: 'unavailable',
+  lastSyncAt: null,
+  error: null,
+  ready: false,
+  loggedError: '',
+};
+
+function nftBinary(): string | null {
+  for (const p of ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft']) {
     try {
-      const data = loadData();
-      let changed = false;
-      const now = new Date();
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {}
+  }
+  return commandExists('nft') ? 'nft' : null;
+}
 
-      for (const cfg of data.configs) {
-        // Expiration check: Date
-        const isTimeExpired = cfg.expireAt ? new Date(cfg.expireAt) < now : false;
-        // Expiration check: Traffic Limit
-        const isTrafficExpired = cfg.trafficLimitGB > 0 && cfg.trafficUsedBytes >= cfg.trafficLimitGB * 1024 * 1024 * 1024;
+function setTrafficError(message: string): void {
+  trafficState.method = 'unavailable';
+  trafficState.ready = false;
+  trafficState.error = message;
+  if (trafficState.loggedError !== message) {
+    trafficState.loggedError = message;
+    console.warn(`[Traffic] Accounting unavailable: ${message}`);
+  }
+}
 
-        if ((isTimeExpired || isTrafficExpired) && cfg.status === 'active') {
-          console.log(`[Watchdog] Config "${cfg.remark}" expired (Time: ${isTimeExpired}, Traffic: ${isTrafficExpired}). Stopping process.`);
-          cfg.status = 'expired';
-          stopAnyTlsServer(cfg.id);
-          changed = true;
-          continue;
-        }
+async function nftExec(args: string[]): Promise<string> {
+  const nft = nftBinary();
+  if (!nft) throw new Error('nft binary not found (install nftables)');
+  const { stdout } = await execFileAsync(nft, args, 8000);
+  return stdout;
+}
 
-        // Keep-alive check for active configurations
-        if (cfg.status === 'active') {
-          const proc = activeProcesses.get(cfg.id);
-          if (!proc || proc.status !== 'running' || !proc.pid) {
-            console.log(`[Watchdog] Active config "${cfg.remark}" (Port: ${cfg.port}) process not running. Auto-restarting...`);
-            await startAnyTlsServer(cfg);
+async function ensureNftSetup(): Promise<boolean> {
+  if (!appData.settings.trafficAccounting) {
+    trafficState.method = 'unavailable';
+    trafficState.ready = false;
+    trafficState.error = null;
+    return false;
+  }
+  if (os.platform() !== 'linux') {
+    setTrafficError('nftables accounting requires Linux');
+    return false;
+  }
+  if (!nftBinary()) {
+    setTrafficError('nft binary not found (install nftables)');
+    return false;
+  }
+  try {
+    await nftExec(['add', 'table', 'inet', 'anytls_panel']);
+    await nftExec([
+      'add', 'chain', 'inet', 'anytls_panel', 'input',
+      '{ type filter hook input priority 0; policy accept; }',
+    ]);
+    await nftExec([
+      'add', 'chain', 'inet', 'anytls_panel', 'output',
+      '{ type filter hook output priority 0; policy accept; }',
+    ]);
+    trafficState.method = 'nftables';
+    trafficState.ready = true;
+    trafficState.error = null;
+    trafficState.loggedError = '';
+    return true;
+  } catch (err: any) {
+    const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
+    setTrafficError(`nft setup failed (root/CAP_NET_ADMIN required): ${detail}`);
+    return false;
+  }
+}
+
+async function nftExistingCounterPorts(): Promise<Set<number>> {
+  const ports = new Set<number>();
+  try {
+    const out = await nftExec(['-j', 'list', 'counters', 'table', 'inet', 'anytls_panel']);
+    for (const port of Object.keys(parseNftCounters(out))) ports.add(Number(port));
+  } catch {}
+  return ports;
+}
+
+async function nftAddConfigRules(port: number): Promise<void> {
+  if (!appData.settings.trafficAccounting) return;
+  if (!(await ensureNftSetup())) return;
+  const existing = await nftExistingCounterPorts();
+  try {
+    if (!existing.has(port)) {
+      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `anytls_in_${port}`]);
+      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `anytls_out_${port}`]);
+      await nftExec([
+        'add', 'rule', 'inet', 'anytls_panel', 'input',
+        'tcp', 'dport', String(port), 'counter', 'name', `anytls_in_${port}`,
+      ]);
+      await nftExec([
+        'add', 'rule', 'inet', 'anytls_panel', 'output',
+        'tcp', 'sport', String(port), 'counter', 'name', `anytls_out_${port}`,
+      ]);
+    }
+  } catch (err: any) {
+    const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
+    setTrafficError(`nft rule creation failed for port ${port}: ${detail}`);
+  }
+}
+
+async function nftRemoveConfigRules(port: number): Promise<void> {
+  if (os.platform() !== 'linux' || !nftBinary()) return;
+  try {
+    for (const chain of ['input', 'output'] as const) {
+      const out = await nftExec(['-a', 'list', 'chain', 'inet', 'anytls_panel', chain]);
+      for (const line of out.split('\n')) {
+        if (line.includes(`anytls_${chain === 'input' ? 'in' : 'out'}_${port}`)) {
+          const m = /# handle (\d+)/.exec(line);
+          if (m) {
+            await nftExec(['delete', 'rule', 'inet', 'anytls_panel', chain, 'handle', m[1]]);
           }
         }
       }
+    }
+    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `anytls_in_${port}`]).catch(() => {});
+    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `anytls_out_${port}`]).catch(() => {});
+  } catch {
+    // Table may not exist (accounting was never enabled); nothing to remove.
+  }
+}
 
-      if (changed) {
-        saveData(data);
+async function nftTeardown(): Promise<void> {
+  if (os.platform() !== 'linux' || !nftBinary()) return;
+  try {
+    await nftExec(['delete', 'table', 'inet', 'anytls_panel']);
+  } catch {}
+  trafficState.ready = false;
+  trafficState.method = 'unavailable';
+}
+
+async function syncTrafficCounters(): Promise<void> {
+  if (!appData.settings.trafficAccounting) return;
+  if (!(await ensureNftSetup())) return;
+
+  // Make sure rules exist for every active config.
+  for (const cfg of appData.configs) {
+    if (cfg.status === 'active') await nftAddConfigRules(cfg.port);
+  }
+
+  let counters: Record<number, number>;
+  try {
+    const out = await nftExec(['-j', 'list', 'counters', 'table', 'inet', 'anytls_panel']);
+    counters = parseNftCounters(out);
+  } catch {
+    try {
+      const out = await nftExec(['list', 'counters', 'table', 'inet', 'anytls_panel']);
+      counters = parseNftCounters(out);
+    } catch (err: any) {
+      const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
+      setTrafficError(`nft counter read failed: ${detail}`);
+      return;
+    }
+  }
+
+  let changed = false;
+  const nowIso = new Date().toISOString();
+  for (const cfg of appData.configs) {
+    const current = counters[cfg.port];
+    if (current === undefined) continue;
+    const delta = counterDelta(current, cfg.lastCounterBytes);
+    if (delta > 0) {
+      cfg.trafficUsedBytes += delta;
+      cfg.trafficHistory = [...(cfg.trafficHistory || []), { t: nowIso, usedBytes: cfg.trafficUsedBytes }].slice(-72);
+      changed = true;
+    }
+    if (cfg.lastCounterBytes !== current) {
+      cfg.lastCounterBytes = current;
+      changed = true;
+    }
+  }
+  trafficState.lastSyncAt = nowIso;
+  trafficState.method = 'nftables';
+  trafficState.error = null;
+  if (changed) {
+    try {
+      saveData(appData);
+    } catch (err: any) {
+      console.error(`[Traffic] Failed to persist usage: ${err.message}`);
+    }
+  }
+  await expireOverdueConfigs();
+}
+
+async function expireOverdueConfigs(): Promise<void> {
+  let changed = false;
+  for (const cfg of appData.configs) {
+    if (cfg.status === 'active' && isExpired(cfg)) {
+      console.log(`[Watchdog] Config "${cfg.remark}" expired. Stopping process.`);
+      cfg.status = 'expired';
+      changed = true;
+      await stopAnyTlsServer(cfg.id);
+      await nftRemoveConfigRules(cfg.port);
+    }
+  }
+  if (changed) saveData(appData);
+}
+
+function startWatchdog(): void {
+  setInterval(async () => {
+    try {
+      await expireOverdueConfigs();
+      const now = Date.now();
+      for (const cfg of appData.configs) {
+        if (cfg.status !== 'active') continue;
+        const proc = activeProcesses.get(cfg.id);
+        if (proc && proc.status === 'running') continue;
+        // Keep-alive only for configs that were running or freshly
+        // created/enabled, and never retry a failed start more than
+        // once per backoff window (missing binary / occupied port).
+        if (proc && !proc.keepAlive) continue;
+        if (proc && proc.status === 'failed' && now - proc.lastAttemptAt < FAILED_RETRY_BACKOFF_MS) continue;
+        if (proc && proc.status === 'stopped' && !proc.keepAlive) continue;
+        console.log(`[Watchdog] Active config "${cfg.remark}" (Port: ${cfg.port}) not running. Restarting...`);
+        await startAnyTlsServer(cfg);
       }
-    } catch (err) {
-      console.error('[Watchdog] Error during supervisor cycle:', err);
+    } catch (err: any) {
+      console.error(`[Watchdog] Error during supervisor cycle: ${err.message}`);
     }
   }, 20000);
+
+  setInterval(() => {
+    syncTrafficCounters().catch((err: any) =>
+      console.error(`[Traffic] Sync failed: ${err.message}`),
+    );
+  }, 30000);
 }
 
-process.on('SIGTERM', () => {
-  for (const [id] of activeProcesses) {
-    stopAnyTlsServer(id);
-  }
+process.on('SIGTERM', async () => {
+  for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
+  process.exit(0);
+});
+process.on('SIGINT', async () => {
+  for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
 });
 
-process.on('SIGINT', () => {
-  for (const [id] of activeProcesses) {
-    stopAnyTlsServer(id);
-  }
-  process.exit(0);
-});
+// ---------------------------------------------------------------------------
+// Sessions + rate limiting
+// ---------------------------------------------------------------------------
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-const DATA_FILE = path.join(DATA_DIR, 'config.json');
+interface Session {
+  username: string;
+  expiresAt: number;
+}
+const sessions = new Map<string, Session>();
+const loginFailures = new Map<string, number[]>();
+const subHits = new Map<string, number[]>();
 
-function hashPassword(password: string, salt: string): string {
-  return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+function clientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function getSession(req: Request): { token: string; session: Session } | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  const session = sessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  return { token, session };
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  if (!getSession(req)) {
+    res.status(401).json({ error: 'Please sign in first' });
+    return;
+  }
+  next();
+}
+
+function invalidateOtherSessions(keepToken: string): void {
+  for (const token of Array.from(sessions.keys())) {
+    if (token !== keepToken) sessions.delete(token);
   }
 }
 
-function getDefaultData(): AppData {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const passwordHash = hashPassword('admin123', salt);
+/** Verifies the admin password, upgrading legacy hashes to scrypt on success. */
+function verifyAdminPassword(password: string): boolean {
+  const result = verifyPassword(password, appData.admin);
+  if (result.ok && result.needsUpgrade) {
+    const hashed = hashPasswordScrypt(password);
+    appData.admin.passwordHash = hashed.passwordHash;
+    appData.admin.salt = hashed.salt;
+    appData.admin.passwordAlgo = 'scrypt';
+    delete appData.admin.password;
+    saveData(appData);
+    console.log('[Panel] Admin password hash upgraded to scrypt.');
+  }
+  return result.ok;
+}
 
+function setAdminPassword(newPassword: string): void {
+  const hashed = hashPasswordScrypt(newPassword);
+  appData.admin.passwordHash = hashed.passwordHash;
+  appData.admin.salt = hashed.salt;
+  appData.admin.passwordAlgo = 'scrypt';
+  appData.admin.mustChangePassword = false;
+  delete appData.admin.password;
+}
+
+function validateNewAdminPassword(password: unknown): string | null {
+  if (typeof password !== 'string') return 'New password is required';
+  if (password.length < 10) return 'New password must be at least 10 characters';
+  if (password.length > 256) return 'New password must be at most 256 characters';
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Config helpers
+// ---------------------------------------------------------------------------
+
+function portConflict(port: number, excludeId?: string): string | null {
+  if (port === appData.panelPort) return `Port ${port} is used by the panel itself`;
+  const other = appData.configs.find((c) => c.port === port && c.id !== excludeId);
+  if (other) return `Port ${port} is already assigned to config "${other.remark}"`;
+  return null;
+}
+
+function createStoredConfig(
+  value: ReturnType<typeof validateConfigInput>,
+): StoredConfig {
+  const v = value.value;
   const now = new Date();
-  const thirtyDaysLater = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-
   return {
-    admin: {
-      username: 'admin',
-      passwordHash,
-      salt,
-    },
-    serverIp: '127.0.0.1',
-    panelPort: 3000,
-    configs: [
-      {
-        id: 'cfg-' + crypto.randomBytes(4).toString('hex'),
-        remark: 'User-VIP-01',
-        port: 8443,
-        password: crypto.randomBytes(12).toString('base64url'),
-        sni: 'cloudflare.com',
-        trafficLimitGB: 50,
-        trafficUsedBytes: 12.4 * 1024 * 1024 * 1024,
-        expireDays: 30,
-        expireAt: thirtyDaysLater.toISOString(),
-        createdAt: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString(),
-        status: 'active',
-        insecure: true,
-        notes: 'Default AnyTLS test config for Android and iOS clients',
-      },
-      {
-        id: 'cfg-' + crypto.randomBytes(4).toString('hex'),
-        remark: 'User-Work-02',
-        port: 9443,
-        password: crypto.randomBytes(12).toString('base64url'),
-        sni: 'speedtest.net',
-        trafficLimitGB: 100,
-        trafficUsedBytes: 45.8 * 1024 * 1024 * 1024,
-        expireDays: 60,
-        expireAt: new Date(now.getTime() + 28 * 24 * 60 * 60 * 1000).toISOString(),
-        createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000).toISOString(),
-        status: 'active',
-        insecure: true,
-        notes: 'Compatible with Sing-Box and Clash/Mihomo',
-      },
-    ],
+    id: 'cfg-' + crypto.randomBytes(6).toString('hex'),
+    remark: v.remark,
+    port: v.port,
+    password: v.password || crypto.randomBytes(16).toString('base64url'),
+    sni: v.sni,
+    trafficLimitGB: v.trafficLimitGB,
+    trafficUsedBytes: 0,
+    expireDays: v.expireDays,
+    expireAt: v.expireDays > 0 ? new Date(now.getTime() + v.expireDays * 86400000).toISOString() : null,
+    createdAt: now.toISOString(),
+    status: 'active',
+    insecure: v.insecure,
+    notes: v.notes,
+    tags: v.tags,
+    subToken: crypto.randomBytes(24).toString('base64url'),
+    lastCounterBytes: null,
+    trafficHistory: [],
   };
 }
 
-function loadData(): AppData {
-  ensureDataDir();
-  if (!fs.existsSync(DATA_FILE)) {
-    const defaultData = getDefaultData();
-    fs.writeFileSync(DATA_FILE, JSON.stringify(defaultData, null, 2), 'utf-8');
-    return defaultData;
+interface RenewOptions {
+  addDays: number;
+  addTrafficGB: number;
+  resetTraffic: boolean;
+}
+
+function parseRenewOptions(body: any): { ok: boolean; value: RenewOptions; error?: string } {
+  const addDays = body?.addDays === undefined ? 30 : body.addDays;
+  const addTrafficGB = body?.addTrafficGB === undefined ? 0 : body.addTrafficGB;
+  const resetTraffic = body?.resetTraffic === undefined ? false : body.resetTraffic;
+  if (typeof addDays !== 'number' || !Number.isInteger(addDays) || addDays < 0 || addDays > 3650) {
+    return { ok: false, value: { addDays: 0, addTrafficGB: 0, resetTraffic: false }, error: 'addDays must be an integer between 0 and 3650' };
   }
+  if (typeof addTrafficGB !== 'number' || !Number.isFinite(addTrafficGB) || addTrafficGB < 0 || addTrafficGB > 100000) {
+    return { ok: false, value: { addDays: 0, addTrafficGB: 0, resetTraffic: false }, error: 'addTrafficGB must be a number between 0 and 100000' };
+  }
+  if (typeof resetTraffic !== 'boolean') {
+    return { ok: false, value: { addDays: 0, addTrafficGB: 0, resetTraffic: false }, error: 'resetTraffic must be a boolean' };
+  }
+  return { ok: true, value: { addDays, addTrafficGB, resetTraffic } };
+}
+
+function applyRenew(cfg: StoredConfig, opts: RenewOptions): void {
+  if (opts.addDays > 0) {
+    const base =
+      cfg.expireAt && new Date(cfg.expireAt).getTime() > Date.now()
+        ? new Date(cfg.expireAt).getTime()
+        : Date.now();
+    cfg.expireAt = new Date(base + opts.addDays * 86400000).toISOString();
+    cfg.expireDays += opts.addDays;
+  }
+  // Adding traffic only makes sense with a finite limit; 0 means unlimited.
+  if (opts.addTrafficGB > 0 && cfg.trafficLimitGB > 0) {
+    cfg.trafficLimitGB += opts.addTrafficGB;
+  }
+  if (opts.resetTraffic) {
+    cfg.trafficUsedBytes = 0;
+    cfg.trafficHistory = [
+      ...(cfg.trafficHistory || []),
+      { t: new Date().toISOString(), usedBytes: 0 },
+    ].slice(-72);
+  }
+  if (!isExpired(cfg)) cfg.status = 'active';
+}
+
+async function activateConfig(cfg: StoredConfig): Promise<void> {
+  cfg.status = 'active';
+  const proc = activeProcesses.get(cfg.id);
+  if (proc) proc.keepAlive = true;
+  await nftAddConfigRules(cfg.port);
+  await startAnyTlsServer(cfg);
+}
+
+async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired'): Promise<void> {
+  cfg.status = status;
+  const proc = activeProcesses.get(cfg.id);
+  if (proc) proc.keepAlive = false;
+  await syncTrafficCounters().catch(() => {});
+  await stopAnyTlsServer(cfg.id);
+  await nftRemoveConfigRules(cfg.port);
+}
+
+async function deleteConfig(cfg: StoredConfig): Promise<void> {
+  await syncTrafficCounters().catch(() => {});
+  await stopAnyTlsServer(cfg.id);
+  activeProcesses.delete(cfg.id);
+  await nftRemoveConfigRules(cfg.port);
+  await ufwDelete(cfg.port);
+  appData.configs = appData.configs.filter((c) => c.id !== cfg.id);
+}
+
+// ---------------------------------------------------------------------------
+// Server status sampling (real deltas, no fabricated numbers)
+// ---------------------------------------------------------------------------
+
+let lastCpuSample: { idle: number; total: number } | null = null;
+let lastNetSample: { rx: number; tx: number; at: number } | null = null;
+
+function sampleCpuUsage(): { cpuUsage: number | null; cpuReady: boolean } {
+  let idle = 0;
+  let total = 0;
+  for (const cpu of os.cpus()) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  const previous = lastCpuSample;
+  lastCpuSample = { idle, total };
+  if (!previous || total <= previous.total) return { cpuUsage: null, cpuReady: false };
+  const idleDelta = idle - previous.idle;
+  const totalDelta = total - previous.total;
+  const usage = Math.max(0, Math.min(100, (1 - idleDelta / totalDelta) * 100));
+  return { cpuUsage: Math.round(usage * 10) / 10, cpuReady: true };
+}
+
+function sampleNetRates(): { netRxBps: number | null; netTxBps: number | null } {
+  let content: string;
   try {
-    const content = fs.readFileSync(DATA_FILE, 'utf-8');
-    const parsed = JSON.parse(content);
-    // backward compatibility check
-    if (parsed.admin && parsed.admin.password && !parsed.admin.passwordHash) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      parsed.admin.passwordHash = hashPassword(parsed.admin.password, salt);
-      parsed.admin.salt = salt;
-      delete parsed.admin.password;
-      saveData(parsed);
-    }
-    return parsed;
-  } catch (err) {
-    console.error('Error loading config.json:', err);
-    return getDefaultData();
+    content = fs.readFileSync('/proc/net/dev', 'utf-8');
+  } catch {
+    return { netRxBps: null, netTxBps: null };
   }
+  let rx = 0;
+  let tx = 0;
+  for (const line of content.split('\n')) {
+    const colon = line.indexOf(':');
+    if (colon === -1) continue;
+    const iface = line.slice(0, colon).trim();
+    if (!iface || iface === 'lo') continue;
+    const fields = line.slice(colon + 1).trim().split(/\s+/).map(Number);
+    if (fields.length >= 16 && Number.isFinite(fields[0]) && Number.isFinite(fields[8])) {
+      rx += fields[0];
+      tx += fields[8];
+    }
+  }
+  const now = Date.now();
+  const previous = lastNetSample;
+  lastNetSample = { rx, tx, at: now };
+  if (!previous || now <= previous.at) return { netRxBps: null, netTxBps: null };
+  const seconds = (now - previous.at) / 1000;
+  return {
+    netRxBps: Math.max(0, Math.round((rx - previous.rx) / seconds)),
+    netTxBps: Math.max(0, Math.round((tx - previous.tx) / seconds)),
+  };
 }
 
-function saveData(data: AppData): void {
-  ensureDataDir();
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
+let cachedAnytlsVersion: string | null = null;
+let anytlsVersionPromise: Promise<string> | null = null;
+
+function getAnytlsVersion(): Promise<string> {
+  if (cachedAnytlsVersion) return Promise.resolve(cachedAnytlsVersion);
+  if (anytlsVersionPromise) return anytlsVersionPromise;
+  anytlsVersionPromise = (async () => {
+    const binaryPath = getAnyTlsBinaryPath();
+    if (!binaryPath) return 'unknown';
+    for (const flag of ['-h', '--help', '-version', '--version']) {
+      try {
+        const { stdout, stderr } = await execFileAsync(binaryPath, [flag], 3000);
+        const m = /v?(\d+\.\d+\.\d+)/.exec(`${stdout}\n${stderr}`);
+        if (m) {
+          cachedAnytlsVersion = `v${m[1]}`;
+          return cachedAnytlsVersion;
+        }
+      } catch (err: any) {
+        const m = /v?(\d+\.\d+\.\d+)/.exec(`${err.stdout || ''}\n${err.stderr || ''}`);
+        if (m) {
+          cachedAnytlsVersion = `v${m[1]}`;
+          return cachedAnytlsVersion;
+        }
+      }
+    }
+    cachedAnytlsVersion = 'unknown';
+    return cachedAnytlsVersion;
+  })();
+  return anytlsVersionPromise;
 }
 
-// In-memory active tokens
-const activeTokens = new Set<string>();
+// ---------------------------------------------------------------------------
+// HTTP API
+// ---------------------------------------------------------------------------
 
 async function startServer() {
   const app = express();
-  const initialData = loadData();
+  app.set('trust proxy', 'loopback');
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '5mb' }));
 
-  const isStandaloneEnv =
-    initialData.isStandalone === true ||
-    process.env.STANDALONE_PANEL === 'true' ||
-    process.env.VITE_STANDALONE === 'true' ||
-    fs.existsSync('/etc/systemd/system/anytls-panel.service');
+  const envPort = Number(process.env.PORT);
+  const PORT =
+    Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535
+      ? envPort
+      : isStandalone()
+        ? appData.panelPort
+        : 3000;
 
-  // In standalone deployment on Ubuntu/VPS, listen on configured panelPort or process.env.PORT
-  // In development / cloud container, port MUST be 3000 as strictly mandated by ingress proxy
-  const PORT = isStandaloneEnv
-    ? (Number(initialData.panelPort) || Number(process.env.PORT) || 3000)
-    : 3000;
+  detectServerIp().catch(() => {});
 
-  app.use(express.json());
-
-  // Detect public IP once in background
-  let cachedServerIp = '127.0.0.1';
-  fetch('https://api.ipify.org?format=json')
-    .then((r) => r.json())
-    .then((res: any) => {
-      if (res && res.ip) cachedServerIp = res.ip;
-    })
-    .catch(() => {
-      try {
-        const ifaces = os.networkInterfaces();
-        for (const name of Object.keys(ifaces)) {
-          for (const iface of ifaces[name] || []) {
-            if (!iface.internal && iface.family === 'IPv4') {
-              cachedServerIp = iface.address;
-              return;
-            }
-          }
-        }
-      } catch (e) {
-        // ignore
-      }
-    });
-
-  // Simple auth middleware for API routes
-  const requireAuth = (req: Request, res: Response, next: () => void) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Please sign in first' });
-      return;
-    }
-    const token = authHeader.split(' ')[1];
-    if (!activeTokens.has(token)) {
-      res.status(401).json({ error: 'Session expired' });
-      return;
-    }
-    next();
-  };
-
-  // ----------------------------------------------------
-  // Auth Endpoints
-  // ----------------------------------------------------
+  // -------------------------------------------------- Auth
   app.post('/api/auth/login', (req: Request, res: Response) => {
-    const { username, password } = req.body;
-    const data = loadData();
+    const ip = clientIp(req);
+    const now = Date.now();
+    const failures = (loginFailures.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
+    loginFailures.set(ip, failures);
+    if (failures.length >= LOGIN_MAX_FAILURES) {
+      const retryAfterSec = Math.max(1, Math.ceil((failures[0] + LOGIN_WINDOW_MS - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: 'Too many failed login attempts. Try again later.', retryAfterSec });
+      return;
+    }
 
-    if (!username || !password) {
+    const { username, password } = req.body || {};
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
       res.status(400).json({ error: 'Username and password are required' });
       return;
     }
 
-    if (username !== data.admin.username) {
-      res.status(401).json({ error: 'Invalid username or password' });
-      return;
-    }
-
-    const calculatedHash = hashPassword(password, data.admin.salt);
-    let isAuthenticated = calculatedHash === data.admin.passwordHash;
-
-    // Backward-compatibility fallback: if hash was created with sha256 or plain text
-    if (!isAuthenticated && data.admin.salt) {
-      const sha256Hash = crypto.createHash('sha256').update(password + data.admin.salt).digest('hex');
-      if (sha256Hash === data.admin.passwordHash) {
-        isAuthenticated = true;
-        // Automatically upgrade to PBKDF2 sha512
-        data.admin.passwordHash = calculatedHash;
-        saveData(data);
+    const usernameOk = username === appData.admin.username;
+    // Always run verification to keep timing uniform-ish.
+    const passwordOk = verifyAdminPassword(password);
+    if (!usernameOk || !passwordOk) {
+      failures.push(now);
+      loginFailures.set(ip, failures);
+      if (failures.length >= LOGIN_MAX_FAILURES) {
+        const retryAfterSec = Math.ceil(LOGIN_WINDOW_MS / 1000);
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({ error: 'Too many failed login attempts. Try again later.', retryAfterSec });
+        return;
       }
-    }
-
-    if (!isAuthenticated && (data.admin as any).password === password) {
-      isAuthenticated = true;
-      delete (data.admin as any).password;
-      const newSalt = crypto.randomBytes(16).toString('hex');
-      data.admin.salt = newSalt;
-      data.admin.passwordHash = hashPassword(password, newSalt);
-      saveData(data);
-    }
-
-    if (!isAuthenticated) {
       res.status(401).json({ error: 'Invalid username or password' });
       return;
     }
 
+    loginFailures.delete(ip);
     const token = crypto.randomBytes(32).toString('hex');
-    activeTokens.add(token);
-
+    const expiresAt = now + SESSION_TTL_MS;
+    sessions.set(token, { username: appData.admin.username, expiresAt });
     res.json({
       success: true,
       token,
-      username: data.admin.username,
+      username: appData.admin.username,
+      mustChangePassword: appData.admin.mustChangePassword,
+      expiresAt: new Date(expiresAt).toISOString(),
     });
   });
 
   app.get('/api/auth/me', (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const auth = getSession(req);
+    if (!auth) {
       res.status(401).json({ isLoggedIn: false });
       return;
     }
-    const token = authHeader.split(' ')[1];
-    if (!activeTokens.has(token)) {
-      res.status(401).json({ isLoggedIn: false });
-      return;
-    }
-    const data = loadData();
     res.json({
       isLoggedIn: true,
-      username: data.admin.username,
-      panelPort: data.panelPort || 3000,
+      username: appData.admin.username,
+      panelPort: appData.panelPort,
+      mustChangePassword: appData.admin.mustChangePassword,
     });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: Request, res: Response) => {
-    const { currentPassword, newPassword } = req.body;
-    if (!currentPassword || !newPassword) {
-      res.status(400).json({ error: 'Current password and new password are required' });
-      return;
-    }
-    if (newPassword.length < 6) {
-      res.status(400).json({ error: 'New password must be at least 6 characters' });
-      return;
-    }
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const auth = getSession(req);
+    if (auth) sessions.delete(auth.token);
+    res.json({ success: true });
+  });
 
-    const data = loadData();
-    const currentHash = hashPassword(currentPassword, data.admin.salt);
-    let isAuthed = currentHash === data.admin.passwordHash;
-    if (!isAuthed && data.admin.salt) {
-      const sha256Hash = crypto.createHash('sha256').update(currentPassword + data.admin.salt).digest('hex');
-      if (sha256Hash === data.admin.passwordHash) {
-        isAuthed = true;
-      }
+  app.post('/api/auth/change-password', requireAuth, (req: Request, res: Response) => {
+    const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== 'string' || !currentPassword) {
+      res.status(400).json({ error: 'Current password is required' });
+      return;
     }
-    if (!isAuthed) {
+    const passwordError = validateNewAdminPassword(newPassword);
+    if (passwordError) {
+      res.status(400).json({ error: passwordError });
+      return;
+    }
+    if (!verifyAdminPassword(currentPassword)) {
       res.status(400).json({ error: 'Incorrect current password' });
       return;
     }
-
-    const newSalt = crypto.randomBytes(16).toString('hex');
-    data.admin.salt = newSalt;
-    data.admin.passwordHash = hashPassword(newPassword, newSalt);
-    saveData(data);
-
-    res.json({ success: true, message: 'Password changed successfully' });
+    setAdminPassword(newPassword);
+    addAudit(appData, 'admin.password-change', 'Admin password changed');
+    saveData(appData);
+    const auth = getSession(req);
+    if (auth) invalidateOtherSessions(auth.token);
+    res.json({ success: true, message: 'Password changed successfully', mustChangePassword: false });
   });
 
-  // Settings update endpoint (changes password and/or panel port)
-  app.post('/api/settings/update', requireAuth, (req: Request, res: Response) => {
-    const { currentPassword, newPassword, newPort } = req.body;
-    const data = loadData();
+  // -------------------------------------------------- Settings
+  app.get('/api/settings', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      username: appData.admin.username,
+      panelPort: appData.panelPort,
+      publicHost: appData.publicHost,
+      settings: appData.settings,
+      mustChangePassword: appData.admin.mustChangePassword,
+      isStandalone: isStandalone(),
+      panelVersion: PANEL_VERSION,
+    });
+  });
 
-    if (!currentPassword) {
+  app.post('/api/settings/update', requireAuth, async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const { currentPassword, newPassword, newPort, publicHost, firewallAuto, trafficAccounting } = body;
+
+    if (typeof currentPassword !== 'string' || !currentPassword) {
       res.status(400).json({ error: 'Current password is required to save changes' });
       return;
     }
-
-    const currentHash = hashPassword(currentPassword, data.admin.salt);
-    let isAuthed = currentHash === data.admin.passwordHash;
-    if (!isAuthed && data.admin.salt) {
-      const sha256Hash = crypto.createHash('sha256').update(currentPassword + data.admin.salt).digest('hex');
-      if (sha256Hash === data.admin.passwordHash) {
-        isAuthed = true;
-      }
-    }
-    if (!isAuthed) {
+    if (!verifyAdminPassword(currentPassword)) {
       res.status(400).json({ error: 'Incorrect current password' });
       return;
     }
 
     let passwordChanged = false;
-    if (newPassword && newPassword.trim() !== '') {
-      if (newPassword.length < 6) {
-        res.status(400).json({ error: 'New password must be at least 6 characters' });
+    if (newPassword !== undefined && newPassword !== null && newPassword !== '') {
+      const passwordError = validateNewAdminPassword(newPassword);
+      if (passwordError) {
+        res.status(400).json({ error: passwordError });
         return;
       }
-      const newSalt = crypto.randomBytes(16).toString('hex');
-      data.admin.salt = newSalt;
-      data.admin.passwordHash = hashPassword(newPassword, newSalt);
       passwordChanged = true;
     }
 
     let portChanged = false;
-    let targetPort = data.panelPort || 3000;
+    let targetPort = appData.panelPort;
     if (newPort !== undefined && newPort !== null && newPort !== '') {
-      const parsedPort = parseInt(String(newPort), 10);
-      if (isNaN(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-        res.status(400).json({ error: 'Panel port must be a number between 1 and 65535' });
+      const parsedPort = typeof newPort === 'number' ? newPort : Number(newPort);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        res.status(400).json({ error: 'Panel port must be an integer between 1 and 65535' });
         return;
       }
-      const collision = data.configs.find((c) => c.port === parsedPort);
+      const collision = appData.configs.find((c) => c.port === parsedPort);
       if (collision) {
-        res.status(400).json({ error: `Port ${parsedPort} is already assigned to AnyTLS tunnel '${collision.remark}'` });
+        res.status(409).json({ error: `Port ${parsedPort} is already assigned to AnyTLS tunnel "${collision.remark}"` });
         return;
       }
-      if (parsedPort !== data.panelPort) {
-        data.panelPort = parsedPort;
+      if (parsedPort !== appData.panelPort) {
         targetPort = parsedPort;
         portChanged = true;
       }
     }
 
-    saveData(data);
-
-    // If port changed on standalone linux system, update systemd and ufw
-    if (portChanged && os.platform() === 'linux') {
-      try {
-        const servicePath = '/etc/systemd/system/anytls-panel.service';
-        if (fs.existsSync(servicePath)) {
-          let serviceContent = fs.readFileSync(servicePath, 'utf8');
-          if (serviceContent.includes('Environment=PORT=')) {
-            serviceContent = serviceContent.replace(/Environment=PORT=\d+/, `Environment=PORT=${targetPort}`);
-          } else {
-            serviceContent = serviceContent.replace(/\[Service\]/, `[Service]\nEnvironment=PORT=${targetPort}`);
-          }
-          fs.writeFileSync(servicePath, serviceContent, 'utf8');
-          exec(`systemctl daemon-reload && ufw allow ${targetPort}/tcp >/dev/null 2>&1 || true`, () => {});
-        }
-      } catch (err) {
-        console.error('Error updating systemd service port:', err);
+    let publicHostChanged = false;
+    if (publicHost !== undefined && publicHost !== null) {
+      if (typeof publicHost !== 'string') {
+        res.status(400).json({ error: 'publicHost must be a string' });
+        return;
       }
+      const trimmed = publicHost.trim();
+      if (trimmed !== '' && !isValidHost(trimmed)) {
+        res.status(400).json({ error: 'publicHost must be empty or a valid hostname/IP (no scheme, path or port)' });
+        return;
+      }
+      if (trimmed !== appData.publicHost) {
+        appData.publicHost = trimmed;
+        publicHostChanged = true;
+      }
+    }
 
-      // Schedule graceful restart so new port takes effect
-      setTimeout(() => {
-        process.exit(0);
-      }, 1200);
+    if (firewallAuto !== undefined && typeof firewallAuto !== 'boolean') {
+      res.status(400).json({ error: 'firewallAuto must be a boolean' });
+      return;
+    }
+    if (trafficAccounting !== undefined && typeof trafficAccounting !== 'boolean') {
+      res.status(400).json({ error: 'trafficAccounting must be a boolean' });
+      return;
+    }
+
+    const previousAccounting = appData.settings.trafficAccounting;
+    if (typeof firewallAuto === 'boolean') appData.settings.firewallAuto = firewallAuto;
+    if (typeof trafficAccounting === 'boolean') appData.settings.trafficAccounting = trafficAccounting;
+    if (portChanged) appData.panelPort = targetPort;
+    if (passwordChanged) setAdminPassword(newPassword);
+
+    addAudit(
+      appData,
+      'settings.update',
+      [
+        passwordChanged ? 'password changed' : '',
+        portChanged ? `panel port -> ${targetPort}` : '',
+        publicHostChanged ? `publicHost -> ${appData.publicHost || '(auto)'}` : '',
+        `firewallAuto=${appData.settings.firewallAuto}`,
+        `trafficAccounting=${appData.settings.trafficAccounting}`,
+      ]
+        .filter(Boolean)
+        .join(', '),
+    );
+    saveData(appData);
+
+    if (passwordChanged) {
+      const auth = getSession(req);
+      if (auth) invalidateOtherSessions(auth.token);
+    }
+
+    if (previousAccounting !== appData.settings.trafficAccounting) {
+      if (appData.settings.trafficAccounting) {
+        syncTrafficCounters().catch(() => {});
+      } else {
+        await nftTeardown();
+      }
+    }
+
+    // Port change only restarts the panel on a real standalone systemd
+    // install. In local/dev/test runs the process is never exited here.
+    let restartScheduled = false;
+    if (portChanged && isStandalone() && os.platform() === 'linux' && fs.existsSync(SYSTEMD_UNIT)) {
+      try {
+        let serviceContent = fs.readFileSync(SYSTEMD_UNIT, 'utf8');
+        if (serviceContent.includes('Environment=PORT=')) {
+          serviceContent = serviceContent.replace(/Environment=PORT=\d+/, `Environment=PORT=${targetPort}`);
+        } else {
+          serviceContent = serviceContent.replace(/\[Service\]/, `[Service]\nEnvironment=PORT=${targetPort}`);
+        }
+        fs.writeFileSync(SYSTEMD_UNIT, serviceContent, 'utf8');
+        execFile('systemctl', ['daemon-reload'], () => {});
+        if (appData.settings.firewallAuto && commandExists('ufw')) {
+          execFile('ufw', ['allow', `${targetPort}/tcp`], () => {});
+        }
+        restartScheduled = true;
+        setTimeout(() => process.exit(0), 1200);
+      } catch (err: any) {
+        console.error(`[Panel] Error updating systemd service port: ${err.message}`);
+      }
     }
 
     res.json({
@@ -717,464 +1537,770 @@ async function startServer() {
       passwordChanged,
       portChanged,
       newPort: targetPort,
+      publicHost: appData.publicHost,
+      settings: appData.settings,
+      restartScheduled,
       message: portChanged
-        ? `Settings saved! Port updated to ${targetPort}. The panel service is restarting on the new port.`
+        ? restartScheduled
+          ? `Settings saved. Panel is restarting on port ${targetPort}.`
+          : `Settings saved. New panel port ${targetPort} takes effect after a panel restart.`
         : 'Settings saved successfully.',
     });
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split(' ')[1];
-      activeTokens.delete(token);
-    }
-    res.json({ success: true });
-  });
-
-  // ----------------------------------------------------
-  // Configs CRUD Endpoints
-  // ----------------------------------------------------
-  app.get('/api/configs', requireAuth, (req: Request, res: Response) => {
-    const data = loadData();
-    // Auto-update expired status if date passed
-    const now = new Date();
-    let hasChanges = false;
-    data.configs = data.configs.map((cfg) => {
-      if (cfg.expireAt && new Date(cfg.expireAt) < now && cfg.status === 'active') {
-        hasChanges = true;
-        return { ...cfg, status: 'expired' };
-      }
-      if (
-        cfg.trafficLimitGB > 0 &&
-        cfg.trafficUsedBytes >= cfg.trafficLimitGB * 1024 * 1024 * 1024 &&
-        cfg.status === 'active'
-      ) {
-        hasChanges = true;
-        return { ...cfg, status: 'expired' };
-      }
-      return cfg;
-    });
-
-    if (hasChanges) {
-      saveData(data);
-    }
-
-    const configsWithProcess = data.configs.map((cfg) => {
-      const proc = activeProcesses.get(cfg.id);
-      return {
-        ...cfg,
-        processRunning: proc?.status === 'running',
-        processPid: proc?.pid,
-      };
-    });
-
+  // -------------------------------------------------- Configs CRUD
+  app.get('/api/configs', requireAuth, async (_req: Request, res: Response) => {
+    await expireOverdueConfigs();
     res.json({
-      configs: configsWithProcess,
+      configs: appData.configs.map(toAdminConfig),
       serverIp: cachedServerIp,
+      publicHost: appData.publicHost,
+      panelPort: appData.panelPort,
+      settings: appData.settings,
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
     });
   });
 
   app.post('/api/configs', requireAuth, async (req: Request, res: Response) => {
-    const {
-      remark,
-      port,
-      password,
-      sni,
-      trafficLimitGB = 0,
-      expireDays = 30,
-      notes = '',
-      insecure = true,
-    } = req.body;
-
-    if (!remark || !port) {
-      res.status(400).json({ error: 'Remark and port are required' });
+    const validated = validateConfigInput(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
       return;
     }
-
-    const numericPort = Number(port);
-    if (isNaN(numericPort) || numericPort < 1 || numericPort > 65535) {
-      res.status(400).json({ error: 'Invalid port (must be between 1 and 65535)' });
+    const conflict = portConflict(validated.value.port);
+    if (conflict) {
+      res.status(409).json({ error: conflict, field: 'port' });
       return;
     }
+    const config = createStoredConfig(validated);
+    appData.configs.unshift(config);
+    addAudit(appData, 'config.create', `${config.remark} port ${config.port}`);
+    saveData(appData);
+    await nftAddConfigRules(config.port);
+    await startAnyTlsServer(config);
+    res.json({ success: true, config: toAdminConfig(config) });
+  });
 
-    const data = loadData();
-    const portConflict = data.configs.some((c) => c.port === numericPort);
-    if (portConflict) {
-      res.status(400).json({ error: `Port ${numericPort} is already in use` });
+  // Bulk create must be registered before /api/configs/:id routes.
+  app.post('/api/configs/bulk', requireAuth, async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const { count, remarkPrefix, startPort } = body;
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 100) {
+      res.status(400).json({ error: 'count must be an integer between 1 and 100', field: 'count' });
       return;
     }
-
-    const now = new Date();
-    let expireAt: string | null = null;
-    const daysNum = Number(expireDays);
-    if (daysNum > 0) {
-      const exp = new Date(now.getTime() + daysNum * 24 * 60 * 60 * 1000);
-      expireAt = exp.toISOString();
+    if (typeof remarkPrefix !== 'string' || remarkPrefix.trim().length < 1 || remarkPrefix.trim().length > 56) {
+      res.status(400).json({ error: 'remarkPrefix must be between 1 and 56 characters', field: 'remarkPrefix' });
+      return;
+    }
+    let firstPort = 8443;
+    if (startPort !== undefined && startPort !== null) {
+      if (typeof startPort !== 'number' || !Number.isInteger(startPort) || startPort < 1 || startPort > 65535) {
+        res.status(400).json({ error: 'startPort must be an integer between 1 and 65535', field: 'startPort' });
+        return;
+      }
+      firstPort = startPort;
     }
 
-    const finalPassword = password && password.trim()
-      ? password.trim()
-      : crypto.randomBytes(12).toString('base64url');
-
-    const newConfig: StoredConfig = {
-      id: 'cfg-' + crypto.randomBytes(6).toString('hex'),
-      remark: remark.trim(),
-      port: numericPort,
-      password: finalPassword,
-      sni: (sni !== undefined && typeof sni === 'string') ? sni.trim() : '',
-      trafficLimitGB: Number(trafficLimitGB) || 0,
-      trafficUsedBytes: 0,
-      expireDays: daysNum,
-      expireAt,
-      createdAt: now.toISOString(),
-      status: 'active',
-      insecure: insecure !== false,
-      notes: notes ? notes.trim() : '',
-    };
-
-    data.configs.unshift(newConfig);
-    saveData(data);
-
-    // Launch anytls-server process immediately
-    await startAnyTlsServer(newConfig);
-
-    res.json({
-      success: true,
-      config: {
-        ...newConfig,
-        processRunning: activeProcesses.get(newConfig.id)?.status === 'running',
-        processPid: activeProcesses.get(newConfig.id)?.pid,
-      },
+    // Validate the shared fields once with a dummy remark/port.
+    const shared = validateConfigInput({
+      remark: remarkPrefix.trim(),
+      port: firstPort,
+      sni: body.sni,
+      trafficLimitGB: body.trafficLimitGB,
+      expireDays: body.expireDays,
+      notes: body.notes,
+      tags: body.tags,
+      insecure: body.insecure,
     });
+    if (!shared.ok) {
+      res.status(400).json({ error: shared.error, field: shared.field });
+      return;
+    }
+
+    const created: StoredConfig[] = [];
+    const skipped: { port: number; reason: string }[] = [];
+    let port = firstPort;
+    while (created.length < count && port <= 65535) {
+      const conflict = portConflict(port);
+      if (conflict) {
+        skipped.push({ port, reason: conflict });
+        port++;
+        continue;
+      }
+      const index = created.length + 1;
+      const remark = `${remarkPrefix.trim()}-${String(index).padStart(2, '0')}`.slice(0, 64);
+      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined });
+      if (!validated.ok) {
+        skipped.push({ port, reason: validated.error });
+        port++;
+        continue;
+      }
+      const config = createStoredConfig(validated);
+      appData.configs.unshift(config);
+      created.push(config);
+      port++;
+    }
+    if (created.length < count) {
+      skipped.push({ port: 65535, reason: 'No more free ports available' });
+    }
+
+    addAudit(appData, 'config.bulk-create', `${created.length} configs from prefix "${remarkPrefix.trim()}"`);
+    saveData(appData);
+    for (const config of created) {
+      await nftAddConfigRules(config.port);
+      await startAnyTlsServer(config);
+    }
+    res.json({ success: true, created: created.map(toAdminConfig), skipped });
+  });
+
+  app.post('/api/configs/bulk-action', requireAuth, async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const { ids, action } = body;
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some((i) => typeof i !== 'string')) {
+      res.status(400).json({ error: 'ids must be an array of 1 to 500 config ids' });
+      return;
+    }
+    if (!['enable', 'disable', 'delete', 'renew'].includes(action)) {
+      res.status(400).json({ error: "action must be one of 'enable', 'disable', 'delete', 'renew'" });
+      return;
+    }
+    let renewOpts: RenewOptions | null = null;
+    if (action === 'renew') {
+      const parsed = parseRenewOptions(body.renew || {});
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      renewOpts = parsed.value;
+    }
+
+    const results: { id: string; success: boolean; error?: string }[] = [];
+    for (const id of ids) {
+      const cfg = appData.configs.find((c) => c.id === id);
+      if (!cfg) {
+        results.push({ id, success: false, error: 'Configuration not found' });
+        continue;
+      }
+      try {
+        if (action === 'enable') {
+          if (isExpired(cfg)) {
+            results.push({ id, success: false, error: 'Config is expired; renew it first' });
+            continue;
+          }
+          await activateConfig(cfg);
+        } else if (action === 'disable') {
+          await deactivateConfig(cfg, 'disabled');
+        } else if (action === 'delete') {
+          await deleteConfig(cfg);
+        } else if (action === 'renew' && renewOpts) {
+          applyRenew(cfg, renewOpts);
+          if (cfg.status === 'active' && !isExpired(cfg)) {
+            await activateConfig(cfg);
+          }
+        }
+        results.push({ id, success: true });
+      } catch (err: any) {
+        results.push({ id, success: false, error: err.message });
+      }
+    }
+    addAudit(appData, `config.bulk-${action}`, `${results.filter((r) => r.success).length}/${ids.length} configs`);
+    saveData(appData);
+    res.json({ success: true, results });
   });
 
   app.put('/api/configs/:id', requireAuth, async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const {
-      remark,
-      port,
-      password,
-      sni,
-      trafficLimitGB,
-      expireDays,
-      notes,
-      insecure,
-    } = req.body;
-
-    const data = loadData();
-    const index = data.configs.findIndex((c) => c.id === id);
-    if (index === -1) {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
       return;
     }
+    const body = req.body || {};
+    const merged = {
+      remark: body.remark !== undefined ? body.remark : cfg.remark,
+      port: body.port !== undefined ? body.port : cfg.port,
+      password: body.password !== undefined && body.password !== '' ? body.password : cfg.password,
+      sni: body.sni !== undefined ? body.sni : cfg.sni,
+      trafficLimitGB: body.trafficLimitGB !== undefined ? body.trafficLimitGB : cfg.trafficLimitGB,
+      expireDays: body.expireDays !== undefined ? body.expireDays : cfg.expireDays,
+      notes: body.notes !== undefined ? body.notes : cfg.notes,
+      tags: body.tags !== undefined ? body.tags : cfg.tags,
+      insecure: body.insecure !== undefined ? body.insecure : cfg.insecure,
+    };
+    const validated = validateConfigInput(merged, { passwordRequired: true });
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const v = validated.value;
+    const conflict = portConflict(v.port, cfg.id);
+    if (conflict) {
+      res.status(409).json({ error: conflict, field: 'port' });
+      return;
+    }
 
-    const current = data.configs[index];
-    const numericPort = Number(port);
-    if (numericPort && numericPort !== current.port) {
-      const portConflict = data.configs.some((c) => c.id !== id && c.port === numericPort);
-      if (portConflict) {
-        res.status(400).json({ error: `Port ${numericPort} is already in use` });
-        return;
+    const oldPort = cfg.port;
+    const portChanged = v.port !== cfg.port;
+    const passwordChanged = v.password !== cfg.password;
+    const expireDaysProvided = body.expireDays !== undefined && body.expireDays !== null;
+
+    cfg.remark = v.remark;
+    cfg.port = v.port;
+    cfg.password = v.password as string;
+    cfg.sni = v.sni;
+    cfg.trafficLimitGB = v.trafficLimitGB;
+    cfg.notes = v.notes;
+    cfg.tags = v.tags;
+    cfg.insecure = v.insecure;
+    if (expireDaysProvided) {
+      cfg.expireDays = v.expireDays;
+      cfg.expireAt =
+        v.expireDays > 0
+          ? new Date(new Date(cfg.createdAt).getTime() + v.expireDays * 86400000).toISOString()
+          : null;
+    }
+
+    // Re-evaluate expiry after edits (e.g. raised traffic limit revives it).
+    if (cfg.status === 'expired' && !isExpired(cfg)) cfg.status = 'active';
+    if (cfg.status === 'active' && isExpired(cfg)) cfg.status = 'expired';
+
+    addAudit(appData, 'config.update', `${cfg.remark} port ${cfg.port}`);
+    saveData(appData);
+
+    if (portChanged) {
+      await syncTrafficCounters().catch(() => {});
+      await nftRemoveConfigRules(oldPort);
+      cfg.lastCounterBytes = null;
+      saveData(appData);
+      await ufwDelete(oldPort);
+    }
+    if (cfg.status === 'active') {
+      await nftAddConfigRules(cfg.port);
+      if (portChanged || passwordChanged || processStatusFor(cfg) !== 'running') {
+        await startAnyTlsServer(cfg);
       }
-      current.port = numericPort;
-    }
-
-    if (remark) current.remark = remark.trim();
-    if (password) current.password = password.trim();
-    if (sni !== undefined) current.sni = typeof sni === 'string' ? sni.trim() : '';
-    if (notes !== undefined) current.notes = notes.trim();
-    if (insecure !== undefined) current.insecure = Boolean(insecure);
-    if (trafficLimitGB !== undefined) current.trafficLimitGB = Number(trafficLimitGB);
-
-    if (expireDays !== undefined) {
-      const daysNum = Number(expireDays);
-      current.expireDays = daysNum;
-      if (daysNum > 0) {
-        const createdTime = new Date(current.createdAt).getTime();
-        current.expireAt = new Date(createdTime + daysNum * 24 * 60 * 60 * 1000).toISOString();
-      } else {
-        current.expireAt = null;
-      }
-    }
-
-    data.configs[index] = current;
-    saveData(data);
-
-    // Restart process with updated port/password if active
-    if (current.status === 'active') {
-      await startAnyTlsServer(current);
     } else {
-      stopAnyTlsServer(current.id);
+      await stopAnyTlsServer(cfg.id);
+      await nftRemoveConfigRules(cfg.port);
     }
-
-    res.json({
-      success: true,
-      config: {
-        ...current,
-        processRunning: activeProcesses.get(current.id)?.status === 'running',
-        processPid: activeProcesses.get(current.id)?.pid,
-      },
-    });
+    res.json({ success: true, config: toAdminConfig(cfg) });
   });
 
-  app.post('/api/configs/:id/toggle', requireAuth, async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const data = loadData();
-    const config = data.configs.find((c) => c.id === id);
-    if (!config) {
+  app.delete('/api/configs/:id', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
       return;
     }
-
-    if (config.status === 'active') {
-      config.status = 'disabled';
-      stopAnyTlsServer(config.id);
-    } else {
-      config.status = 'active';
-      await startAnyTlsServer(config);
-    }
-
-    saveData(data);
-    res.json({ success: true, status: config.status });
-  });
-
-  app.post('/api/configs/:id/renew', requireAuth, async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const { addDays = 30, addTrafficGB = 0, resetTraffic = false } = req.body;
-
-    const data = loadData();
-    const config = data.configs.find((c) => c.id === id);
-    if (!config) {
-      res.status(404).json({ error: 'Configuration not found' });
-      return;
-    }
-
-    // Days extension
-    const daysToAdd = Number(addDays) || 0;
-    if (daysToAdd > 0) {
-      const baseTime = config.expireAt && new Date(config.expireAt) > new Date()
-        ? new Date(config.expireAt).getTime()
-        : Date.now();
-      config.expireAt = new Date(baseTime + daysToAdd * 24 * 60 * 60 * 1000).toISOString();
-      config.expireDays += daysToAdd;
-    }
-
-    // Traffic extension
-    const trafficToAdd = Number(addTrafficGB) || 0;
-    if (trafficToAdd > 0 && config.trafficLimitGB > 0) {
-      config.trafficLimitGB += trafficToAdd;
-    }
-
-    if (resetTraffic) {
-      config.trafficUsedBytes = 0;
-    }
-
-    config.status = 'active';
-    saveData(data);
-    await startAnyTlsServer(config);
-
-    res.json({ success: true, config });
-  });
-
-  app.delete('/api/configs/:id', requireAuth, (req: Request, res: Response) => {
-    const { id } = req.params;
-    const data = loadData();
-    const initialLen = data.configs.length;
-    const removedCfg = data.configs.find((c) => c.id === id);
-    data.configs = data.configs.filter((c) => c.id !== id);
-
-    if (data.configs.length === initialLen) {
-      res.status(404).json({ error: 'Configuration not found' });
-      return;
-    }
-
-    // Terminate process
-    stopAnyTlsServer(id);
-    activeProcesses.delete(id);
-
-    if (os.platform() === 'linux' && removedCfg) {
-      try {
-        exec(`ufw delete allow ${removedCfg.port}/tcp >/dev/null 2>&1 || true`, () => {});
-      } catch {}
-    }
-
-    saveData(data);
+    const label = `${cfg.remark} port ${cfg.port}`;
+    await deleteConfig(cfg);
+    addAudit(appData, 'config.delete', label);
+    saveData(appData);
     res.json({ success: true, message: 'Configuration deleted successfully' });
   });
 
-  // ----------------------------------------------------
-  // Process Details & Real-Time Logs Endpoints
-  // ----------------------------------------------------
+  app.post('/api/configs/:id/toggle', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    if (cfg.status === 'active') {
+      await deactivateConfig(cfg, 'disabled');
+    } else {
+      if (isExpired(cfg)) {
+        res.status(400).json({ error: 'Config is expired; renew it before enabling' });
+        return;
+      }
+      await activateConfig(cfg);
+    }
+    addAudit(appData, 'config.toggle', `${cfg.remark} -> ${cfg.status}`);
+    saveData(appData);
+    res.json({ success: true, status: cfg.status, config: toAdminConfig(cfg) });
+  });
+
+  app.post('/api/configs/:id/renew', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const parsed = parseRenewOptions(req.body || {});
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    applyRenew(cfg, parsed.value);
+    addAudit(
+      appData,
+      'config.renew',
+      `${cfg.remark} +${parsed.value.addDays}d +${parsed.value.addTrafficGB}GB reset=${parsed.value.resetTraffic}`,
+    );
+    saveData(appData);
+    if (cfg.status === 'active' && !isExpired(cfg)) {
+      await activateConfig(cfg);
+    }
+    res.json({ success: true, config: toAdminConfig(cfg) });
+  });
+
+  app.post('/api/configs/:id/rotate-sub', requireAuth, (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    cfg.subToken = crypto.randomBytes(24).toString('base64url');
+    addAudit(appData, 'config.rotate-sub', cfg.remark);
+    saveData(appData);
+    res.json({ success: true, subToken: cfg.subToken, subUrlPath: `/sub/${cfg.subToken}` });
+  });
+
   app.get('/api/configs/:id/process', requireAuth, async (req: Request, res: Response) => {
-    const { id } = req.params;
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
     const binaryPath = getAnyTlsBinaryPath();
-    const info = activeProcesses.get(id);
-    const data = loadData();
-    const config = data.configs.find((c) => c.id === id);
-    const targetPort = config ? config.port : (info?.port || 0);
-
-    const portCheck = targetPort ? await checkPortInListenState(targetPort) : { isListening: false, details: '' };
-
+    const info = activeProcesses.get(cfg.id);
+    const portCheck = await checkPortListening(cfg.port);
     res.json({
       binaryPath,
       binaryExists: Boolean(binaryPath),
-      status: info?.status || (config?.status === 'active' ? 'stopped' : 'disabled'),
-      pid: info?.pid,
-      port: targetPort,
+      status: processStatusFor(cfg),
+      error: info?.error || cfg.processError || '',
+      pid: info?.pid ?? null,
+      port: cfg.port,
       isListening: portCheck.isListening,
       listenDetails: portCheck.details,
-      startedAt: info?.startedAt,
+      startedAt: info?.startedAt ?? null,
       logs: info?.logs || [],
     });
   });
 
   app.post('/api/configs/:id/restart-process', requireAuth, async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const data = loadData();
-    const config = data.configs.find((c) => c.id === id);
-    if (!config) {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
       return;
     }
-    const started = await startAnyTlsServer(config);
-    const proc = activeProcesses.get(id);
+    if (cfg.status !== 'active') {
+      res.json({ success: false, status: 'disabled', pid: null, error: 'Config is not active' });
+      return;
+    }
+    const proc = activeProcesses.get(cfg.id);
+    if (proc) proc.keepAlive = true;
+    const started = await startAnyTlsServer(cfg);
+    const after = activeProcesses.get(cfg.id);
     res.json({
       success: started,
-      status: proc?.status || 'stopped',
-      pid: proc?.pid,
+      status: processStatusFor(cfg),
+      pid: after?.pid ?? null,
+      error: after?.error || '',
     });
   });
 
-  // ----------------------------------------------------
-  // Server Status & System Info
-  // ----------------------------------------------------
-  app.get('/api/server/status', requireAuth, (req: Request, res: Response) => {
-    const data = loadData();
+  // -------------------------------------------------- Public subscription
+  app.get('/api/sub/:token', (req: Request, res: Response) => {
+    const ip = clientIp(req);
+    const now = Date.now();
+    const hits = (subHits.get(ip) || []).filter((t) => now - t < SUB_RATE_WINDOW_MS);
+    if (hits.length >= SUB_RATE_LIMIT) {
+      const retryAfterSec = Math.max(1, Math.ceil((hits[0] + SUB_RATE_WINDOW_MS - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: 'Too many requests', retryAfterSec });
+      return;
+    }
+    hits.push(now);
+    subHits.set(ip, hits);
+
+    const token = req.params.token;
+    const cfg = appData.configs.find((c) => {
+      const a = Buffer.from(c.subToken);
+      const b = Buffer.from(token);
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    });
+    if (!cfg) {
+      // Uniform 404: never reveal whether a token format was close.
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+
+    const host = effectiveHost();
+    const params = {
+      host,
+      port: cfg.port,
+      password: cfg.password,
+      sni: cfg.sni,
+      insecure: cfg.insecure,
+      remark: cfg.remark,
+    };
+    const format = typeof req.query.format === 'string' ? req.query.format : 'json';
+
+    if (format === 'anytls') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(generateAnyTlsLink(params) + '\n');
+      return;
+    }
+    if (format === 'singbox') {
+      res.json(generateSingBox(params));
+      return;
+    }
+    if (format === 'clash') {
+      res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+      res.send(generateClash(params));
+      return;
+    }
+    if (format !== 'json') {
+      res.status(400).json({ error: "format must be one of 'json', 'anytls', 'singbox', 'clash'" });
+      return;
+    }
+
+    const status = cfg.status === 'active' && isExpired(cfg) ? 'expired' : cfg.status;
+    res.json({
+      remark: cfg.remark,
+      status,
+      trafficUsedBytes: cfg.trafficUsedBytes,
+      trafficLimitGB: cfg.trafficLimitGB,
+      expireAt: cfg.expireAt,
+      daysRemaining: daysRemaining(cfg.expireAt),
+      host,
+      port: cfg.port,
+      sni: cfg.sni,
+      link: generateAnyTlsLink(params),
+    });
+  });
+
+  // -------------------------------------------------- Server status
+  app.get('/api/server/status', requireAuth, async (_req: Request, res: Response) => {
+    const { cpuUsage, cpuReady } = sampleCpuUsage();
+    const { netRxBps, netTxBps } = sampleNetRates();
     const totalMem = os.totalmem();
-    const freeMem = os.freemem();
-    const usedMem = totalMem - freeMem;
+    const usedMem = totalMem - os.freemem();
 
-    // Check if anytls binary exists on system
-    const anytlsPath = '/usr/local/bin/anytls-server';
-    const anytlsInstalled = fs.existsSync(anytlsPath);
+    let diskUsedGB: number | null = null;
+    let diskTotalGB: number | null = null;
+    try {
+      const stats = fs.statfsSync(DATA_DIR);
+      const total = stats.blocks * stats.bsize;
+      const free = stats.bavail * stats.bsize;
+      diskTotalGB = Math.round((total / 1024 ** 3) * 100) / 100;
+      diskUsedGB = Math.round(((total - free) / 1024 ** 3) * 100) / 100;
+    } catch {}
 
-    const isStandalone =
-      data.isStandalone === true ||
-      process.env.STANDALONE_PANEL === 'true' ||
-      process.env.VITE_STANDALONE === 'true' ||
-      fs.existsSync('/etc/systemd/system/anytls-panel.service') ||
-      anytlsInstalled ||
-      (process.env.NODE_ENV === 'production' && !process.env.K_SERVICE);
+    const binaryPath = getAnyTlsBinaryPath();
+    const anytlsInstalled = Boolean(binaryPath);
+    const anytlsVersion = anytlsInstalled ? await getAnytlsVersion() : 'unknown';
 
-    const activeCount = data.configs.filter((c) => c.status === 'active').length;
+    const activeConfigs = appData.configs.filter((c) => c.status === 'active');
+    const runningCount = activeConfigs.filter(
+      (c) => activeProcesses.get(c.id)?.status === 'running',
+    ).length;
+    let coreStatus: 'running' | 'partial' | 'stopped' | 'not-installed';
+    if (!anytlsInstalled) coreStatus = 'not-installed';
+    else if (activeConfigs.length > 0 && runningCount === activeConfigs.length) coreStatus = 'running';
+    else if (runningCount > 0) coreStatus = 'partial';
+    else coreStatus = 'stopped';
+
+    const expiringSoon = activeConfigs
+      .map((c) => ({ id: c.id, remark: c.remark, daysRemaining: daysRemaining(c.expireAt) }))
+      .filter((w) => w.daysRemaining !== null && w.daysRemaining >= 0 && w.daysRemaining <= 7);
+    const trafficHigh = activeConfigs
+      .filter((c) => c.trafficLimitGB > 0)
+      .map((c) => ({
+        id: c.id,
+        remark: c.remark,
+        percent: Math.round((c.trafficUsedBytes / (c.trafficLimitGB * 1024 ** 3)) * 1000) / 10,
+      }))
+      .filter((w) => w.percent >= 80);
 
     res.json({
-      cpuUsage: Math.round((os.loadavg()[0] || 0.15) * 10) / 10,
+      cpuUsage,
+      cpuReady,
       memoryUsedMB: Math.round(usedMem / 1024 / 1024),
       memoryTotalMB: Math.round(totalMem / 1024 / 1024),
+      diskUsedGB,
+      diskTotalGB,
+      netRxBps,
+      netTxBps,
       uptimeSeconds: Math.round(os.uptime()),
       serverIp: cachedServerIp,
-      panelPort: data.panelPort || 3000,
+      publicHost: appData.publicHost,
+      panelPort: appData.panelPort,
       anytlsInstalled,
-      anytlsVersion: anytlsInstalled ? 'v1.0.0 (anytls-go)' : 'Ready to install on Ubuntu',
-      activeConfigsCount: activeCount,
-      totalConfigsCount: data.configs.length,
+      anytlsVersion,
+      coreStatus,
+      activeConfigsCount: activeConfigs.length,
+      totalConfigsCount: appData.configs.length,
       osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
-      isStandalone: Boolean(isStandalone),
+      isStandalone: isStandalone(),
+      settings: appData.settings,
+      trafficAccounting: {
+        enabled: appData.settings.trafficAccounting,
+        method: trafficState.method,
+        lastSyncAt: trafficState.lastSyncAt,
+        error: trafficState.error,
+      },
+      panelVersion: PANEL_VERSION,
+      warnings: { expiringSoon, trafficHigh },
     });
   });
 
-  // Public system info route for UI standalone detection
-  app.get('/api/system-info', (req: Request, res: Response) => {
-    const data = loadData();
-    const isStandalone =
-      data.isStandalone === true ||
-      process.env.STANDALONE_PANEL === 'true' ||
-      process.env.VITE_STANDALONE === 'true' ||
-      fs.existsSync('/etc/systemd/system/anytls-panel.service') ||
-      fs.existsSync('/usr/local/bin/anytls-server') ||
-      (process.env.NODE_ENV === 'production' && !process.env.K_SERVICE);
+  // Public, minimal system info (no IP, no config data).
+  app.get('/api/system-info', (_req: Request, res: Response) => {
+    res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION });
+  });
+
+  // -------------------------------------------------- Backup / audit
+  app.get('/api/backup/export', requireAuth, (_req: Request, res: Response) => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="anytls-backup-${stamp}.json"`);
+    res.send(
+      JSON.stringify(
+        { version: PANEL_VERSION, exportedAt: new Date().toISOString(), data: appData },
+        null,
+        2,
+      ),
+    );
+  });
+
+  app.post('/api/backup/import', requireAuth, async (req: Request, res: Response) => {
+    const validated = validateBackup(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: `Invalid backup: ${validated.error}` });
+      return;
+    }
+    const imported = validated.value;
+
+    // Always keep a rotating backup of the pre-import state.
+    saveData(appData, { forceBackup: true });
+
+    for (const id of Array.from(activeProcesses.keys())) {
+      await stopAnyTlsServer(id);
+    }
+    activeProcesses.clear();
+    await nftTeardown();
+
+    // Never persist a plaintext admin password from an old backup.
+    if (imported.admin.password) {
+      const hashed = hashPasswordScrypt(imported.admin.password);
+      imported.admin.passwordHash = hashed.passwordHash;
+      imported.admin.salt = hashed.salt;
+      imported.admin.passwordAlgo = 'scrypt';
+      imported.admin.mustChangePassword = true;
+      delete imported.admin.password;
+    }
+    const previousPanelPort = appData.panelPort;
+    const currentAuth = getSession(req);
+    appData = imported;
+    normalizeData(appData);
+    addAudit(appData, 'backup.import', `${appData.configs.length} configs imported`);
+    saveData(appData);
+
+    // Credentials may have changed: drop every other session.
+    if (currentAuth) invalidateOtherSessions(currentAuth.token);
+
+    cachedServerIp = appData.serverIp && appData.serverIp !== '127.0.0.1' ? appData.serverIp : cachedServerIp;
+    await syncAllAnyTlsProcesses();
+    syncTrafficCounters().catch(() => {});
 
     res.json({
-      isStandalone: Boolean(isStandalone),
-      serverIp: cachedServerIp,
+      success: true,
+      configsCount: appData.configs.length,
+      message:
+        imported.panelPort !== previousPanelPort
+          ? `Backup imported. Panel port in backup is ${imported.panelPort}; restart the panel to apply it.`
+          : 'Backup imported successfully.',
     });
   });
 
-  // ----------------------------------------------------
-  // Download One-Click Ubuntu Package (ZIP)
-  // ----------------------------------------------------
-  app.get('/api/download-zip', (req: Request, res: Response) => {
+  app.get('/api/audit', requireAuth, (_req: Request, res: Response) => {
+    res.json({ auditLog: appData.auditLog.slice(-100).reverse() });
+  });
+
+  // -------------------------------------------------- Updates
+  let updateCheckCache: { at: number; payload: any } | null = null;
+
+  async function fetchJson(url: string): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'TipsTopNetwork-AnyTLS-Panel' },
+      });
+      if (!res.ok) throw new Error(`GitHub API responded ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/update/check', requireAuth, async (_req: Request, res: Response) => {
+    const now = Date.now();
+    if (updateCheckCache && now - updateCheckCache.at < 6 * 60 * 60 * 1000) {
+      res.json({ ...updateCheckCache.payload, cached: true });
+      return;
+    }
+
+    let anytlsGo: any;
+    try {
+      const release = await fetchJson('https://api.github.com/repos/anytls/anytls-go/releases/latest');
+      anytlsGo = {
+        latestVersion: release.tag_name || 'unknown',
+        url: release.html_url || 'https://github.com/anytls/anytls-go/releases',
+        publishedAt: release.published_at || null,
+      };
+    } catch (err: any) {
+      anytlsGo = { error: `Could not check anytls-go releases: ${err.message}` };
+    }
+
+    let panelRepo: any;
+    try {
+      const release = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/releases/latest`).catch(
+        () => null,
+      );
+      const commit = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/commits/main`).catch(
+        () => null,
+      );
+      if (!release && !commit) throw new Error('GitHub API unreachable');
+      panelRepo = {
+        latestRelease: release?.tag_name || null,
+        latestCommit: commit?.sha ? String(commit.sha).slice(0, 7) : null,
+        latestCommitDate: commit?.commit?.committer?.date || null,
+        url: `https://github.com/${GITHUB_FORK}`,
+      };
+    } catch (err: any) {
+      panelRepo = { error: `Could not check panel repository: ${err.message}` };
+    }
+
+    const payload = {
+      panelVersion: PANEL_VERSION,
+      anytlsVersion: getAnyTlsBinaryPath() ? await getAnytlsVersion() : 'unknown',
+      anytlsGo,
+      panelRepo,
+      checkedAt: new Date(now).toISOString(),
+      cached: false,
+    };
+    updateCheckCache = { at: now, payload };
+    res.json(payload);
+  });
+
+  app.post('/api/update/apply', requireAuth, (req: Request, res: Response) => {
+    if (!req.body || req.body.confirm !== true) {
+      res.status(400).json({ error: 'Update requires { confirm: true }' });
+      return;
+    }
+    if (!isStandalone() || os.platform() !== 'linux') {
+      res.status(400).json({ error: 'Panel update is only available on a standalone Linux install' });
+      return;
+    }
+    const installDir = process.cwd();
+    if (!fs.existsSync(path.join(installDir, '.git'))) {
+      res.status(400).json({
+        error: `No .git directory in ${installDir}; update via git is unavailable. Reinstall from https://github.com/${GITHUB_FORK} or use the CLI update.`,
+      });
+      return;
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupRoot = `/opt/anytls-panel-backups/${stamp}`;
+    addAudit(appData, 'panel.update', `Update started, backup at ${backupRoot}`);
+    saveData(appData, { forceBackup: true });
+
+    // Detached updater: backs up data + code, pulls the fork, rebuilds and
+    // restarts the service. Rollback is manual via `anytls` CLI (see README).
+    const script = [
+      'set -e',
+      `mkdir -p "${backupRoot}"`,
+      `cp -a "${DATA_DIR}" "${backupRoot}/data" 2>/dev/null || true`,
+      `cd "${installDir}"`,
+      `tar --exclude=node_modules --exclude=dist --exclude=data --exclude=.git -czf "${backupRoot}/code.tar.gz" .`,
+      `git fetch "https://github.com/${GITHUB_FORK}.git" main`,
+      'git reset --hard FETCH_HEAD',
+      'if [ -f package-lock.json ]; then npm ci; else npm install; fi',
+      'npm run build',
+      'if command -v systemd-run >/dev/null 2>&1; then',
+      '  systemd-run --on-active=2s systemctl restart anytls-panel',
+      'else',
+      `  kill ${process.pid} || true`,
+      'fi',
+    ].join('\n');
+
+    try {
+      fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+      const logFd = fs.openSync(path.join(backupRoot, 'update.log'), 'a', 0o600);
+      const child = spawn('bash', ['-c', script], {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        cwd: installDir,
+      });
+      child.unref();
+      fs.closeSync(logFd);
+    } catch (err: any) {
+      res.status(500).json({ error: `Failed to start updater: ${err.message}` });
+      return;
+    }
+
+    res.status(202).json({
+      success: true,
+      started: true,
+      backupPath: backupRoot,
+      message: 'Update started in background. The panel will restart when the build finishes.',
+    });
+  });
+
+  // -------------------------------------------------- Downloads (auth only)
+  app.get('/api/download-zip', requireAuth, (_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="anytls-panel-ubuntu.zip"');
 
-    const archive = createZipArchive({
-      zlib: { level: 9 },
+    const archive = createZipArchive({ zlib: { level: 9 } });
+    archive.on('error', (err: Error) => {
+      console.error(`[Panel] Archiver error: ${err.message}`);
+      if (!res.headersSent) res.status(500).json({ error: err.message });
     });
-
-    archive.on('error', (err) => {
-      console.error('Archiver error:', err);
-      res.status(500).send({ error: err.message });
-    });
-
     archive.pipe(res);
 
     const projectRoot = process.cwd();
-
-    // Include key files for Ubuntu installation
     const filesToInclude = [
       'install.sh',
       'package.json',
+      'package-lock.json',
       'tsconfig.json',
       'vite.config.ts',
       'index.html',
       'server.ts',
       'metadata.json',
-      '.env.example',
+      'README.md',
+      'CHANGELOG.md',
       '.gitignore',
     ];
-
     for (const file of filesToInclude) {
       const filePath = path.join(projectRoot, file);
-      if (fs.existsSync(filePath)) {
-        archive.file(filePath, { name: file });
+      if (fs.existsSync(filePath)) archive.file(filePath, { name: file });
+    }
+    // Source trees only: never data/, node_modules/, dist/, tests/ or secrets.
+    for (const dir of ['src', 'server']) {
+      const dirPath = path.join(projectRoot, dir);
+      if (fs.existsSync(dirPath)) {
+        archive.glob('**/*', { cwd: dirPath, ignore: ['**/*.log'] }, { prefix: dir });
       }
     }
-
-    // Include bin directory (CLI utility)
     const binDir = path.join(projectRoot, 'bin');
     if (fs.existsSync(binDir)) {
-      archive.directory(binDir, 'bin');
+      archive.glob(
+        '**/*',
+        { cwd: binDir, ignore: ['anytls-server', 'anytls-client', '**/*.log'] },
+        { prefix: 'bin' },
+      );
     }
-
-    // Include src directory
-    const srcDir = path.join(projectRoot, 'src');
-    if (fs.existsSync(srcDir)) {
-      archive.directory(srcDir, 'src');
-    }
-
-    // Include public directory if exists
-    const publicDir = path.join(projectRoot, 'public');
-    if (fs.existsSync(publicDir)) {
-      archive.directory(publicDir, 'public');
-    }
-
-    // Include README.md
-    const readmePath = path.join(projectRoot, 'README.md');
-    if (fs.existsSync(readmePath)) {
-      archive.file(readmePath, { name: 'README.md' });
-    }
-
-    // Include standalone flag for standalone Ubuntu deployment
     archive.append('STANDALONE_PANEL=true\nVITE_STANDALONE=true\n', { name: '.env' });
-
     archive.finalize();
   });
 
-  // Get raw install.sh script for direct curl execution
-  app.get('/api/install.sh', (req: Request, res: Response) => {
+  app.get('/api/install.sh', requireAuth, (_req: Request, res: Response) => {
     const installScriptPath = path.join(process.cwd(), 'install.sh');
     if (fs.existsSync(installScriptPath)) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -1184,35 +2310,66 @@ async function startServer() {
     }
   });
 
-  // ----------------------------------------------------
-  // Vite Middleware (Development) / Static Files (Production)
-  // ----------------------------------------------------
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  // -------------------------------------------------- Frontend serving
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (err: any) {
+      console.warn(`[Panel] Vite dev middleware unavailable: ${err.message}`);
+    }
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const indexPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(indexPath);
+      });
+    } else {
+      app.get('*', (_req: Request, res: Response) => {
+        res.status(503).send('Panel frontend is not built yet. Run: npm run build');
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AnyTLS Manager Panel running on http://0.0.0.0:${PORT}`);
-    // Automatically launch anytls-server process for each active configuration
-    try {
-      syncAllAnyTlsProcesses();
-      startProcessWatchdog();
-    } catch (err) {
-      console.error('Failed to sync AnyTLS processes on startup:', err);
+  // JSON error handler (malformed bodies etc.)
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (err && err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON body' });
+      return;
     }
+    console.error(`[Panel] Unhandled error: ${err?.message || err}`);
+    if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
+  });
+
+  const server = app.listen(PORT, '0.0.0.0', async () => {
+    console.log(`TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://0.0.0.0:${PORT}`);
+    console.log(`[Panel] Data directory: ${DATA_DIR}`);
+    try {
+      await expireOverdueConfigs();
+      await syncAllAnyTlsProcesses();
+      startWatchdog();
+      syncTrafficCounters().catch(() => {});
+    } catch (err: any) {
+      console.error(`[Panel] Failed to sync AnyTLS processes on startup: ${err.message}`);
+    }
+  });
+  server.on('error', (err: any) => {
+    console.error(`[Panel] Failed to listen on port ${PORT}: ${err.message}`);
+    process.exit(1);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error(`[Panel] Failed to start server: ${err.message}`);
+  process.exit(1);
 });

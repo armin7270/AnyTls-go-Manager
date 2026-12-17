@@ -1,7 +1,37 @@
-import { AnyTlsConfig, ServerStatus, RenewOptions, ConfigProcessDetails } from '../types';
+import type {
+  AnyTlsConfig,
+  AuditEntry,
+  BulkAction,
+  BulkCreatePayload,
+  BulkCreateResponse,
+  ConfigPayload,
+  ConfigProcessDetails,
+  ConfigsResponse,
+  LoginResponse,
+  MeResponse,
+  RenewOptions,
+  RotateSubResponse,
+  ServerStatus,
+  SettingsUpdatePayload,
+  SettingsUpdateResponse,
+  SubInfo,
+  SystemInfo,
+  ToggleResponse,
+  UpdateCheckResponse,
+} from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
 const USERNAME_KEY = 'anytls_panel_username';
+
+/** Error carrying the HTTP status so the UI can react (e.g. 429 lockout). */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -21,37 +51,63 @@ export function getStoredUsername(): string {
   return localStorage.getItem(USERNAME_KEY) || 'admin';
 }
 
-async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
+function authHeaders(): Record<string, string> {
   const token = getStoredToken();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> || {}),
-  };
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+        ...((options.headers as Record<string, string>) || {}),
+      },
+    });
+  } catch {
+    throw new ApiError('network', 0);
   }
-
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
-
-  const data = await res.json().catch(() => ({}));
-
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    if (res.status === 401) {
-      removeStoredToken();
-    }
-    throw new Error(data.error || `Server communication error (${res.status})`);
+    if (res.status === 401) removeStoredToken();
+    const message =
+      (typeof data.error === 'string' && data.error) ||
+      (typeof data.message === 'string' && data.message) ||
+      `HTTP ${res.status}`;
+    throw new ApiError(message, res.status);
   }
-
   return data as T;
 }
 
+/** Download an authenticated endpoint as a file (ZIP, backup JSON, install.sh). */
+export async function downloadWithAuth(path: string, filename: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(path, { headers: authHeaders() });
+  } catch {
+    throw new ApiError('network', 0);
+  }
+  if (!res.ok) {
+    if (res.status === 401) removeStoredToken();
+    throw new ApiError(`HTTP ${res.status}`, res.status);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 export const api = {
-  async login(username: string, password: string): Promise<{ token: string; username: string }> {
-    const res = await apiRequest<{ success: boolean; token: string; username: string }>('/api/auth/login', {
+  async login(username: string, password: string): Promise<LoginResponse> {
+    const res = await apiRequest<LoginResponse>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     });
@@ -59,12 +115,8 @@ export const api = {
     return res;
   },
 
-  async checkAuth(): Promise<{ isLoggedIn: boolean; username?: string }> {
-    try {
-      return await apiRequest<{ isLoggedIn: boolean; username: string }>('/api/auth/me');
-    } catch {
-      return { isLoggedIn: false };
-    }
+  async me(): Promise<MeResponse> {
+    return apiRequest<MeResponse>('/api/auth/me');
   },
 
   async logout(): Promise<void> {
@@ -75,58 +127,63 @@ export const api = {
     }
   },
 
-  async changePassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; message: string }> {
-    return apiRequest<{ success: boolean; message: string }>('/api/auth/change-password', {
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    await apiRequest('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
   },
 
-  async updateSettings(payload: {
-    currentPassword?: string;
-    newPassword?: string;
-    newPort?: number;
-  }): Promise<{ success: boolean; message: string; portChanged?: boolean; newPort?: number }> {
-    return apiRequest<{ success: boolean; message: string; portChanged?: boolean; newPort?: number }>('/api/settings/update', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  async getConfigs(): Promise<ConfigsResponse> {
+    return apiRequest<ConfigsResponse>('/api/configs');
   },
 
-  async getConfigs(): Promise<{ configs: AnyTlsConfig[]; serverIp: string }> {
-    return apiRequest<{ configs: AnyTlsConfig[]; serverIp: string }>('/api/configs');
+  async createConfig(payload: ConfigPayload): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest('/api/configs', { method: 'POST', body: JSON.stringify(payload) });
   },
 
-  async createConfig(payload: Partial<AnyTlsConfig>): Promise<{ success: boolean; config: AnyTlsConfig }> {
-    return apiRequest<{ success: boolean; config: AnyTlsConfig }>('/api/configs', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  async updateConfig(id: string, payload: Partial<AnyTlsConfig>): Promise<{ success: boolean; config: AnyTlsConfig }> {
-    return apiRequest<{ success: boolean; config: AnyTlsConfig }>(`/api/configs/${id}`, {
+  async updateConfig(id: string, payload: ConfigPayload): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
   },
 
-  async toggleConfig(id: string): Promise<{ success: boolean; status: AnyTlsConfig['status'] }> {
-    return apiRequest<{ success: boolean; status: AnyTlsConfig['status'] }>(`/api/configs/${id}/toggle`, {
-      method: 'POST',
-    });
+  async deleteConfig(id: string): Promise<void> {
+    await apiRequest(`/api/configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
-  async renewConfig(id: string, options: RenewOptions): Promise<{ success: boolean; config: AnyTlsConfig }> {
-    return apiRequest<{ success: boolean; config: AnyTlsConfig }>(`/api/configs/${id}/renew`, {
+  async toggleConfig(id: string): Promise<ToggleResponse> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+  },
+
+  async renewConfig(id: string, options: RenewOptions): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/renew`, {
       method: 'POST',
       body: JSON.stringify(options),
     });
   },
 
-  async deleteConfig(id: string): Promise<{ success: boolean; message: string }> {
-    return apiRequest<{ success: boolean; message: string }>(`/api/configs/${id}`, {
-      method: 'DELETE',
+  async rotateSub(id: string): Promise<RotateSubResponse> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/rotate-sub`, { method: 'POST' });
+  },
+
+  async getConfigProcess(id: string): Promise<ConfigProcessDetails> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/process`);
+  },
+
+  async restartConfigProcess(id: string): Promise<void> {
+    await apiRequest(`/api/configs/${encodeURIComponent(id)}/restart-process`, { method: 'POST' });
+  },
+
+  async bulkCreate(payload: BulkCreatePayload): Promise<BulkCreateResponse> {
+    return apiRequest('/api/configs/bulk', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  async bulkAction(ids: string[], action: BulkAction, renew?: RenewOptions): Promise<void> {
+    await apiRequest('/api/configs/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action, ...(renew ? { renew } : {}) }),
     });
   },
 
@@ -134,23 +191,71 @@ export const api = {
     return apiRequest<ServerStatus>('/api/server/status');
   },
 
-  async getConfigProcess(id: string): Promise<ConfigProcessDetails> {
-    return apiRequest<ConfigProcessDetails>(`/api/configs/${id}/process`);
+  async updateSettings(payload: SettingsUpdatePayload): Promise<SettingsUpdateResponse> {
+    return apiRequest('/api/settings/update', { method: 'POST', body: JSON.stringify(payload) });
   },
 
-  async restartConfigProcess(id: string): Promise<{ success: boolean; status?: string }> {
-    return apiRequest<{ success: boolean; status?: string }>(`/api/configs/${id}/restart-process`, {
+  async exportBackup(): Promise<void> {
+    return downloadWithAuth('/api/backup/export', 'anytls-backup.json');
+  },
+
+  async importBackup(backup: unknown): Promise<void> {
+    await apiRequest('/api/backup/import', { method: 'POST', body: JSON.stringify({ backup }) });
+  },
+
+  async getAudit(): Promise<{ auditLog: AuditEntry[] }> {
+    return apiRequest('/api/audit');
+  },
+
+  async checkUpdate(): Promise<UpdateCheckResponse> {
+    return apiRequest('/api/update/check');
+  },
+
+  async applyUpdate(): Promise<void> {
+    await apiRequest('/api/update/apply', {
       method: 'POST',
+      body: JSON.stringify({ confirm: true }),
     });
   },
 
-  async getSystemInfo(): Promise<{ isStandalone: boolean; serverIp?: string }> {
+  async downloadZip(): Promise<void> {
+    return downloadWithAuth('/api/download-zip', 'anytls-panel.zip');
+  },
+
+  async getSystemInfo(): Promise<SystemInfo> {
     try {
       const res = await fetch('/api/system-info');
-      if (!res.ok) return { isStandalone: false };
-      return await res.json();
+      if (!res.ok) return { isStandalone: false, panelVersion: '' };
+      return (await res.json()) as SystemInfo;
     } catch {
-      return { isStandalone: false };
+      return { isStandalone: false, panelVersion: '' };
     }
+  },
+
+  // Public subscription endpoints (no auth).
+  async getSub(token: string): Promise<SubInfo> {
+    let res: Response;
+    try {
+      res = await fetch(`/api/sub/${encodeURIComponent(token)}`);
+    } catch {
+      throw new ApiError('network', 0);
+    }
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const message = typeof data.error === 'string' ? data.error : `HTTP ${res.status}`;
+      throw new ApiError(message, res.status);
+    }
+    return data as unknown as SubInfo;
+  },
+
+  async getSubFormat(token: string, format: 'anytls' | 'singbox' | 'clash'): Promise<string> {
+    let res: Response;
+    try {
+      res = await fetch(`/api/sub/${encodeURIComponent(token)}?format=${format}`);
+    } catch {
+      throw new ApiError('network', 0);
+    }
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+    return res.text();
   },
 };

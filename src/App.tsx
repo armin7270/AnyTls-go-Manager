@@ -1,503 +1,3061 @@
-import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Plus,
-  Search,
-  RefreshCw,
-  Filter,
-  Shield,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
+import QRCode from 'qrcode';
+import {
+  Activity,
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  Copy,
+  Cpu,
+  Dices,
   Download,
-  Terminal,
-  AlertCircle,
-  FolderArchive,
-  Layers,
-  Sparkles,
+  Eye,
+  EyeOff,
+  FileDown,
+  Gauge,
+  History,
+  Infinity as InfinityIcon,
+  LayoutGrid,
+  Link2,
+  List,
+  Loader2,
+  LogOut,
+  Moon,
+  Pencil,
+  Plus,
+  Power,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  ScrollText,
+  Search,
+  Server,
+  Settings,
+  Share2,
+  ShieldAlert,
+  ShieldCheck,
+  Sun,
+  Table,
+  Trash2,
+  Upload,
+  User,
+  Users,
+  X,
 } from 'lucide-react';
-import { AnyTlsConfig, ServerStatus, RenewOptions } from './types';
-import { api, getStoredToken } from './lib/api';
-import { Navbar } from './components/Navbar';
-import { StatsCards } from './components/StatsCards';
-import { ConfigCard } from './components/ConfigCard';
-import { CreateEditModal } from './components/CreateEditModal';
-import { QrCodeModal } from './components/QrCodeModal';
-import { RenewModal } from './components/RenewModal';
-import { InstallGuideModal } from './components/InstallGuideModal';
-import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { ProcessLogsModal } from './components/ProcessLogsModal';
-import { LoginView } from './components/LoginView';
+import type {
+  AnyTlsConfig,
+  AuditEntry,
+  ConfigPayload,
+  ConfigProcessDetails,
+  ProcessStatus,
+  RenewOptions,
+  ServerStatus,
+  SubInfo,
+  UpdateCheckResponse,
+} from './types';
+import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
+import {
+  daysRemaining,
+  formatBps,
+  formatBytes,
+  formatDate,
+  formatNumber,
+  formatUptime,
+  generateAnyTlsLink,
+  generateClashYaml,
+  generateRandomPassword,
+  generateSingBoxJson,
+  trafficPercent,
+} from './lib/formatters';
+import { makeT, type Lang, type TFunction } from './lib/i18n';
 
-export default function App() {
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
-  const [username, setUsername] = useState<string>('admin');
-  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
-  const [isStandalone, setIsStandalone] = useState<boolean>(
-    () => import.meta.env.VITE_STANDALONE === 'true'
+/* ------------------------------------------------------------------ */
+/* UI context: language, theme, toasts                                 */
+/* ------------------------------------------------------------------ */
+
+type Theme = 'dark' | 'light';
+type ToastType = 'success' | 'error' | 'info';
+interface ToastItem {
+  id: number;
+  message: string;
+  type: ToastType;
+}
+
+interface UiContextValue {
+  lang: Lang;
+  t: TFunction;
+  theme: Theme;
+  setLang: (lang: Lang) => void;
+  toggleTheme: () => void;
+  toast: (message: string, type?: ToastType) => void;
+  copyText: (text: string) => Promise<void>;
+}
+
+const UiContext = createContext<UiContextValue | null>(null);
+
+function useUi(): UiContextValue {
+  const ctx = useContext(UiContext);
+  if (!ctx) throw new Error('UiContext missing');
+  return ctx;
+}
+
+function initialLang(): Lang {
+  return localStorage.getItem('anytls_lang') === 'en' ? 'en' : 'fa';
+}
+function initialTheme(): Theme {
+  return localStorage.getItem('anytls_theme') === 'light' ? 'light' : 'dark';
+}
+
+function UiProvider({ children }: { children: ReactNode }) {
+  const [lang, setLangState] = useState<Lang>(initialLang);
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastId = useRef(0);
+
+  useEffect(() => {
+    const el = document.documentElement;
+    el.lang = lang;
+    el.dir = lang === 'fa' ? 'rtl' : 'ltr';
+    el.dataset.theme = theme;
+    localStorage.setItem('anytls_lang', lang);
+    localStorage.setItem('anytls_theme', theme);
+  }, [lang, theme]);
+
+  const t = useMemo(() => makeT(lang), [lang]);
+
+  const toast = useCallback((message: string, type: ToastType = 'success') => {
+    const id = ++toastId.current;
+    setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+    setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 3600);
+  }, []);
+
+  const copyText = useCallback(
+    async (text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(t('copied'));
+      } catch {
+        // Fallback for non-secure contexts (plain HTTP panel).
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          toast(t('copied'));
+        } catch {
+          toast(t('copyFailed'), 'error');
+        }
+      }
+    },
+    [t, toast],
   );
 
-  // App Data
-  const [configs, setConfigs] = useState<AnyTlsConfig[]>([]);
-  const [serverIp, setServerIp] = useState<string>('127.0.0.1');
-  const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-
-  // Search & Filter
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled' | 'expired'>('all');
-
-  // Modals
-  const [isCreateOpen, setIsCreateOpen] = useState(false);
-  const [editingConfig, setEditingConfig] = useState<AnyTlsConfig | null>(null);
-  const [qrModalConfig, setQrModalConfig] = useState<AnyTlsConfig | null>(null);
-  const [renewModalConfig, setRenewModalConfig] = useState<AnyTlsConfig | null>(null);
-  const [processLogsConfig, setProcessLogsConfig] = useState<AnyTlsConfig | null>(null);
-  const [isInstallGuideOpen, setIsInstallGuideOpen] = useState(false);
-  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
-  const [deleteConfirm, setDeleteConfirm] = useState<{ id: string; remark: string } | null>(null);
-
-  // Toast feedback
-  const [toastMessage, setToastMessage] = useState<string>('');
-
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(''), 3000);
+  const value: UiContextValue = {
+    lang,
+    t,
+    theme,
+    setLang: setLangState,
+    toggleTheme: () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')),
+    toast,
+    copyText,
   };
 
-  // Check system standalone mode
+  return (
+    <UiContext.Provider value={value}>
+      {children}
+      <div className="toast-stack" aria-live="polite">
+        {toasts.map((item) => (
+          <div key={item.id} className={`toast ${item.type === 'info' ? '' : item.type}`}>
+            {item.type === 'error' ? (
+              <AlertTriangle size={17} style={{ color: 'var(--error)' }} />
+            ) : (
+              <Check size={17} style={{ color: 'var(--connected)' }} />
+            )}
+            <span>{item.message}</span>
+          </div>
+        ))}
+      </div>
+    </UiContext.Provider>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Brand + small shared components                                     */
+/* ------------------------------------------------------------------ */
+
+/** Official TipsTopNetwork double-peak mark (geometry from brand assets). */
+function Logo({ size = 40 }: { size?: number }) {
+  const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
+  const small = `pkS${uid}`;
+  const big = `pkB${uid}`;
+  const glow = `pkGlow${uid}`;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 512 512"
+      role="img"
+      aria-label="TipsTopNetwork"
+      style={{ flex: 'none' }}
+    >
+      <defs>
+        <linearGradient id={small} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#9BE7FB" />
+          <stop offset="1" stopColor="#35B6E9" />
+        </linearGradient>
+        <linearGradient id={big} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#FFFFFF" />
+          <stop offset="1" stopColor="#C9EFFF" />
+        </linearGradient>
+        <filter id={glow} x="-60%" y="-60%" width="220%" height="220%">
+          <feGaussianBlur stdDeviation="27" result="b" />
+          <feFlood floodColor="#38BDF8" floodOpacity="0.75" />
+          <feComposite in2="b" operator="in" />
+          <feMerge>
+            <feMergeNode />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs>
+      <g filter={`url(#${glow})`}>
+        <polygon points="83.5,406 187,226 269.8,406" fill={`url(#${small})`} />
+        <polygon points="200.8,406 283.6,106 428.5,406" fill={`url(#${big})`} />
+      </g>
+    </svg>
+  );
+}
+
+function BrandLockup({ version }: { version?: string }) {
+  const { t } = useUi();
+  return (
+    <div className="flex items-center gap-3 min-w-0">
+      <span className="brand-tile">
+        <Logo size={34} />
+      </span>
+      <span className="min-w-0">
+        <span className="wordmark block truncate" dir="ltr" style={{ textAlign: 'start' }} aria-label="TipsTopNetwork">
+          T<span className="wm-i">ı</span>psTop<span className="wm-network">Network</span>
+        </span>
+        <span className="block text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+          {t('appTitle')}
+          {version ? (
+            <>
+              {' · '}
+              <span className="mono">{version}</span>
+            </>
+          ) : null}
+        </span>
+        <span className="brand-underline block mt-1.5" style={{ width: 132 }} aria-hidden="true" />
+      </span>
+    </div>
+  );
+}
+
+function LangThemeButtons() {
+  const { lang, setLang, theme, toggleTheme } = useUi();
+  return (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        className="icon-btn round-toggle"
+        onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}
+        aria-label={lang === 'fa' ? 'Switch to English' : 'تغییر به فارسی'}
+      >
+        {lang === 'fa' ? 'EN' : 'فا'}
+      </button>
+      <button
+        type="button"
+        className="icon-btn round-toggle"
+        onClick={toggleTheme}
+        aria-label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+      >
+        {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+      </button>
+    </div>
+  );
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+  wide,
+  dismissible = true,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  wide?: boolean;
+  dismissible?: boolean;
+}) {
+  const { t } = useUi();
   useEffect(() => {
-    api.getSystemInfo().then((info) => {
-      if (info.isStandalone) {
-        setIsStandalone(true);
+    if (!dismissible) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [dismissible, onClose]);
+
+  return (
+    <div
+      className="modal-overlay"
+      onMouseDown={(e) => {
+        if (dismissible && e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className={`modal-panel ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+        <div
+          className="flex items-center justify-between gap-3 px-6 py-5"
+          style={{ borderBottom: '1px solid var(--border)' }}
+        >
+          <h2 className="font-bold" style={{ fontSize: '1.05rem' }}>{title}</h2>
+          {dismissible && (
+            <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+              <X size={18} />
+            </button>
+          )}
+        </div>
+        <div className="px-6 py-5">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+interface ConfirmState {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void | Promise<void>;
+}
+
+function ConfirmDialog({ state, onClose }: { state: ConfirmState; onClose: () => void }) {
+  const { t } = useUi();
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal title={state.title} onClose={onClose}>
+      <p className="text-sm leading-7">{state.message}</p>
+      <div className="flex gap-2 mt-5">
+        <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>
+          {t('cancel')}
+        </button>
+        <button
+          type="button"
+          className={`btn flex-1 ${state.danger ? 'btn-danger' : 'btn-primary'}`}
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await state.onConfirm();
+              onClose();
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {busy && <Loader2 size={16} className="spin" />}
+          {state.confirmLabel}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function Field({
+  label,
+  error,
+  children,
+}: {
+  label: string;
+  error?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block">
+      <span className="field-label">{label}</span>
+      {children}
+      {error && <span className="field-error block">{error}</span>}
+    </label>
+  );
+}
+
+function Switch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  label: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-1">
+      <span className="text-sm font-semibold">{label}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        className="switch"
+        onClick={() => onChange(!checked)}
+      />
+    </div>
+  );
+}
+
+function StatusBadge({ status }: { status: AnyTlsConfig['status'] | string }) {
+  const { t } = useUi();
+  if (status === 'active')
+    return (
+      <span className="badge badge-green">
+        <span className="dot" />
+        {t('statusActive')}
+      </span>
+    );
+  if (status === 'expired')
+    return (
+      <span className="badge badge-red">
+        <span className="dot" />
+        {t('statusExpired')}
+      </span>
+    );
+  return (
+    <span className="badge">
+      <span className="dot" />
+      {t('statusDisabled')}
+    </span>
+  );
+}
+
+function ProcessBadge({
+  config,
+  onClick,
+}: {
+  config: AnyTlsConfig;
+  onClick?: () => void;
+}) {
+  const { t } = useUi();
+  const map: Record<ProcessStatus, { label: string; cls: string }> = {
+    running: { label: t('listening'), cls: 'badge-green' },
+    stopped: { label: t('standby'), cls: 'badge-amber' },
+    failed: { label: t('failed'), cls: 'badge-red' },
+    disabled: { label: t('procDisabled'), cls: '' },
+  };
+  const item = map[config.processStatus] ?? map.stopped;
+  const inner = (
+    <>
+      <span className="dot" />
+      <span dir="ltr">{item.label}</span>
+    </>
+  );
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        className={`badge ${item.cls}`}
+        onClick={onClick}
+        title={config.processError || t('viewLogs')}
+        aria-label={`${item.label} — ${t('viewLogs')}`}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return <span className={`badge ${item.cls}`}>{inner}</span>;
+}
+
+function TrafficBar({ usedBytes, limitGB }: { usedBytes: number; limitGB: number }) {
+  const { t, lang } = useUi();
+  const percent = trafficPercent(usedBytes, limitGB);
+  if (percent === null) {
+    return (
+      <div className="flex items-center gap-2 text-sm">
+        <InfinityIcon size={16} style={{ color: 'var(--accent)' }} />
+        <span className="mono" dir="ltr">
+          {formatBytes(usedBytes)}
+        </span>
+        <span style={{ color: 'var(--muted)' }}>{t('unlimited')}</span>
+      </div>
+    );
+  }
+  const tone = percent >= 90 ? 'danger' : percent >= 70 ? 'warn' : 'ok';
+  return (
+    <div>
+      <div className="flex items-center justify-between text-xs mb-1" style={{ color: 'var(--muted)' }}>
+        <span className="mono" dir="ltr">
+          {formatBytes(usedBytes)} / {formatBytes(limitGB * 1024 ** 3)}
+        </span>
+        <span className="font-bold" style={{ color: 'var(--text)' }}>
+          {formatNumber(Math.round(percent), lang)}٪
+        </span>
+      </div>
+      <div className="progress" role="progressbar" aria-valuenow={Math.round(percent)} aria-valuemin={0} aria-valuemax={100}>
+        <div className={tone} style={{ width: `${percent}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function ExpiryText({ expireAt }: { expireAt: string | null }) {
+  const { t, lang } = useUi();
+  const days = daysRemaining(expireAt);
+  if (days === null) return <span>{t('noExpiry')}</span>;
+  if (days <= 0)
+    return (
+      <span style={{ color: 'var(--error)', fontWeight: 700 }}>
+        {t('expiredAgo')} · {formatDate(expireAt, lang)}
+      </span>
+    );
+  return (
+    <span style={days <= 3 ? { color: 'var(--connecting)', fontWeight: 700 } : undefined}>
+      {t('daysLeft', { days: formatNumber(days, lang) })} · {formatDate(expireAt, lang)}
+    </span>
+  );
+}
+
+/** Tiny usage trend from trafficHistory (cumulative bytes over time). */
+function Sparkline({ config }: { config: AnyTlsConfig }) {
+  const { t } = useUi();
+  const points = (config.trafficHistory || []).filter((p) => Number.isFinite(p.usedBytes));
+  if (points.length < 2) return null;
+  const width = 120;
+  const height = 32;
+  const max = Math.max(...points.map((p) => p.usedBytes), 1);
+  const min = Math.min(...points.map((p) => p.usedBytes), 0);
+  const span = Math.max(max - min, 1);
+  const coords = points.map((p, i) => {
+    const x = (i / (points.length - 1)) * (width - 4) + 2;
+    const y = height - 3 - ((p.usedBytes - min) / span) * (height - 6);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      role="img"
+      aria-label={t('usageTrend')}
+      style={{ display: 'block', direction: 'ltr' }}
+    >
+      <polyline
+        points={coords.join(' ')}
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="2"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function errorMessage(err: unknown, t: TFunction): string {
+  if (err instanceof ApiError) {
+    if (err.status === 0) return t('networkError');
+    return err.message || t('genericError');
+  }
+  return t('genericError');
+}
+
+/* ------------------------------------------------------------------ */
+/* Auth views                                                          */
+/* ------------------------------------------------------------------ */
+
+function AuthShell({ children }: { children: ReactNode }) {
+  return (
+    <main className="auth-wrap">
+      <div className="w-full flex items-center justify-between" style={{ maxWidth: '27rem' }}>
+        <BrandLockup />
+        <LangThemeButtons />
+      </div>
+      <div className="dot-wave w-full" style={{ maxWidth: '27rem' }} aria-hidden="true" />
+      <div className="card auth-card">{children}</div>
+    </main>
+  );
+}
+
+function LoginView({
+  onLoggedIn,
+}: {
+  onLoggedIn: (username: string, mustChangePassword: boolean) => void;
+}) {
+  const { t } = useUi();
+  const [username, setUsername] = useState(getStoredUsername());
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.login(username.trim(), password);
+      onLoggedIn(res.username, res.mustChangePassword);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) setError(t('loginLocked'));
+      else if (err instanceof ApiError && err.status === 0) setError(t('networkError'));
+      else if (err instanceof ApiError && (err.status === 401 || err.status === 403))
+        setError(t('loginFailed'));
+      else setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <h1 className="text-xl font-bold">{t('loginTitle')}</h1>
+      <p className="text-sm mt-1 mb-5" style={{ color: 'var(--muted)' }}>
+        {t('loginSubtitle')}
+      </p>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <Field label={t('username')}>
+          <input
+            className="input mono"
+            dir="ltr"
+            autoComplete="username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+        </Field>
+        <Field label={t('password')}>
+          <span className="relative block">
+            <input
+              className="input mono"
+              dir="ltr"
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ position: 'absolute', insetInlineEnd: 4, top: '50%', transform: 'translateY(-50%)', width: '2rem', height: '2rem' }}
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? t('hidePassword') : t('showPassword')}
+            >
+              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+          </span>
+        </Field>
+        {error && (
+          <p className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--error)' }} role="alert">
+            <ShieldAlert size={16} />
+            {error}
+          </p>
+        )}
+        <button type="submit" className="btn btn-primary w-full" disabled={busy}>
+          {busy && <Loader2 size={16} className="spin" />}
+          {t('login')}
+        </button>
+      </form>
+    </AuthShell>
+  );
+}
+
+function ForcedPasswordChange({
+  onDone,
+  onLogout,
+}: {
+  onDone: () => void;
+  onLogout: () => void;
+}) {
+  const { t, toast } = useUi();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (next.length < 10) return setError(t('passwordMin'));
+    if (next !== confirm) return setError(t('passwordMismatch'));
+    setBusy(true);
+    try {
+      await api.changePassword(current, next);
+      toast(t('passwordChanged'));
+      onDone();
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <h1 className="text-xl font-bold flex items-center gap-2">
+        <ShieldAlert size={22} style={{ color: 'var(--connecting)' }} />
+        {t('mustChangeTitle')}
+      </h1>
+      <p className="text-sm mt-1 mb-5" style={{ color: 'var(--muted)' }}>
+        {t('mustChangeText')}
+      </p>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <Field label={t('currentPassword')}>
+          <input className="input mono" dir="ltr" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required />
+        </Field>
+        <Field label={t('newPassword')}>
+          <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} required />
+        </Field>
+        <Field label={t('confirmPassword')}>
+          <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required />
+        </Field>
+        {error && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="btn btn-primary w-full" disabled={busy}>
+          {busy && <Loader2 size={16} className="spin" />}
+          {t('changePassword')}
+        </button>
+        <button type="button" className="btn btn-ghost w-full" onClick={onLogout}>
+          <LogOut size={16} />
+          {t('logout')}
+        </button>
+      </form>
+    </AuthShell>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Config create / edit / bulk / renew                                 */
+/* ------------------------------------------------------------------ */
+
+function suggestFreePort(configs: AnyTlsConfig[]): number {
+  const used = new Set(configs.map((c) => c.port));
+  for (let i = 0; i < 200; i++) {
+    const candidate = 10000 + Math.floor(Math.random() * 50000);
+    if (!used.has(candidate)) return candidate;
+  }
+  let port = 20000;
+  while (used.has(port)) port++;
+  return port;
+}
+
+function parseTags(raw: string): string[] {
+  return raw
+    .split(/[,،]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+const HOSTNAME_RE = /^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/;
+
+function ConfigFormModal({
+  editing,
+  configs,
+  onClose,
+  onSaved,
+}: {
+  editing: AnyTlsConfig | null;
+  configs: AnyTlsConfig[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t, toast } = useUi();
+  const [remark, setRemark] = useState(editing?.remark ?? '');
+  const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
+  const [password, setPassword] = useState(editing?.password ?? generateRandomPassword());
+  const [sniEnabled, setSniEnabled] = useState(Boolean(editing?.sni));
+  const [sni, setSni] = useState(editing?.sni ?? '');
+  const [trafficGB, setTrafficGB] = useState(String(editing?.trafficLimitGB ?? 50));
+  const [days, setDays] = useState(String(editing?.expireDays ?? 30));
+  const [insecure, setInsecure] = useState(editing?.insecure ?? false);
+  const [tags, setTags] = useState((editing?.tags ?? []).join(', '));
+  const [notes, setNotes] = useState(editing?.notes ?? '');
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [serverError, setServerError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const applyTemplate = (d: number, gb: number) => {
+    setDays(String(d));
+    setTrafficGB(String(gb));
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const nextErrors: Record<string, string> = {};
+    const portNum = Number(port);
+    const trafficNum = Number(trafficGB);
+    const daysNum = Number(days);
+    if (!remark.trim()) nextErrors.remark = t('errRemark');
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
+    else if (configs.some((c) => c.port === portNum && c.id !== editing?.id))
+      nextErrors.port = t('errPortTaken');
+    if (!password) nextErrors.password = t('errPassword');
+    if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
+    if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
+    if (sniEnabled && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    setErrors(nextErrors);
+    if (Object.keys(nextErrors).length) return;
+
+    const payload: ConfigPayload = {
+      remark: remark.trim(),
+      port: portNum,
+      password,
+      sni: sniEnabled ? sni.trim() : '',
+      trafficLimitGB: trafficNum,
+      expireDays: daysNum,
+      insecure,
+      notes: notes.trim(),
+      tags: parseTags(tags),
+    };
+    setBusy(true);
+    setServerError('');
+    try {
+      if (editing) {
+        await api.updateConfig(editing.id, payload);
+        toast(t('updated'));
+      } else {
+        await api.createConfig(payload);
+        toast(t('created'));
       }
-      if (info.serverIp) {
-        setServerIp(info.serverIp);
-      }
+      await onSaved();
+      onClose();
+    } catch (err) {
+      setServerError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={editing ? t('editTitle') : t('createTitle')} onClose={onClose} wide>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="tab-btn" onClick={() => applyTemplate(30, 50)}>
+            {t('template30')}
+          </button>
+          <button type="button" className="tab-btn" onClick={() => applyTemplate(90, 150)}>
+            {t('template90')}
+          </button>
+          <button type="button" className="tab-btn" onClick={() => applyTemplate(0, 0)}>
+            {t('templateUnlimited')}
+          </button>
+        </div>
+
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('fieldRemark')} error={errors.remark}>
+            <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} />
+          </Field>
+          <Field label={t('fieldPort')} error={errors.port}>
+            <span className="flex gap-2">
+              <input className="input mono" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
+              <button type="button" className="btn btn-sm" onClick={() => setPort(String(suggestFreePort(configs)))}>
+                <Dices size={15} />
+                {t('suggestPort')}
+              </button>
+            </span>
+          </Field>
+          <Field label={t('fieldPassword')} error={errors.password}>
+            <span className="flex gap-2">
+              <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
+              <button type="button" className="btn btn-sm" onClick={() => setPassword(generateRandomPassword())}>
+                <Dices size={15} />
+                {t('generatePassword')}
+              </button>
+            </span>
+          </Field>
+          <div>
+            <Switch checked={sniEnabled} onChange={setSniEnabled} label={t('sniEnabled')} />
+            {sniEnabled && (
+              <Field label={t('fieldSni')} error={errors.sni}>
+                <input className="input mono" dir="ltr" placeholder="example.com" value={sni} onChange={(e) => setSni(e.target.value)} />
+              </Field>
+            )}
+          </div>
+          <Field label={t('fieldTraffic')} error={errors.traffic}>
+            <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDays')} error={errors.days}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+          </Field>
+          <Field label={t('fieldTags')}>
+            <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
+          </Field>
+          <Field label={t('fieldNotes')}>
+            <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
+          </Field>
+        </div>
+
+        <Switch checked={insecure} onChange={setInsecure} label={t('fieldInsecure')} />
+
+        {serverError && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+            {serverError}
+          </p>
+        )}
+        <div className="flex gap-2">
+          <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>
+            {t('cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {editing ? t('save') : t('create')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function BulkCreateModal({
+  onClose,
+  onSaved,
+}: {
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t, toast, lang } = useUi();
+  const [count, setCount] = useState('10');
+  const [prefix, setPrefix] = useState('user');
+  const [startPort, setStartPort] = useState('');
+  const [trafficGB, setTrafficGB] = useState('50');
+  const [days, setDays] = useState('30');
+  const [sniEnabled, setSniEnabled] = useState(false);
+  const [sni, setSni] = useState('');
+  const [insecure, setInsecure] = useState(false);
+  const [tags, setTags] = useState('');
+  const [notes, setNotes] = useState('');
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<string>('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setResult('');
+    const countNum = Number(count);
+    if (!Number.isInteger(countNum) || countNum < 1 || countNum > 500) return setError(t('errBulkCount'));
+    if (!prefix.trim()) return setError(t('errBulkPrefix'));
+    if (sniEnabled && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
+    const startPortNum = startPort.trim() ? Number(startPort) : undefined;
+    if (startPortNum !== undefined && (!Number.isInteger(startPortNum) || startPortNum < 1 || startPortNum > 65535))
+      return setError(t('errPort'));
+    setBusy(true);
+    try {
+      const res = await api.bulkCreate({
+        count: countNum,
+        remarkPrefix: prefix.trim(),
+        ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
+        trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
+        expireDays: Math.max(0, Math.floor(Number(days) || 0)),
+        sni: sniEnabled ? sni.trim() : '',
+        insecure,
+        tags: parseTags(tags),
+        notes: notes.trim(),
+      });
+      const created = Array.isArray(res.created) ? res.created.length : res.created;
+      const skipped = Array.isArray(res.skipped) ? res.skipped.length : res.skipped;
+      const message = t('bulkResult', {
+        created: formatNumber(created, lang),
+        skipped: formatNumber(skipped, lang),
+      });
+      setResult(message);
+      toast(message);
+      await onSaved();
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={t('bulkTitle')} onClose={onClose} wide>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="tab-btn" onClick={() => { setDays('30'); setTrafficGB('50'); }}>
+            {t('template30')}
+          </button>
+          <button type="button" className="tab-btn" onClick={() => { setDays('90'); setTrafficGB('150'); }}>
+            {t('template90')}
+          </button>
+          <button type="button" className="tab-btn" onClick={() => { setDays('0'); setTrafficGB('0'); }}>
+            {t('templateUnlimited')}
+          </button>
+        </div>
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('bulkCount')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} />
+          </Field>
+          <Field label={t('bulkPrefix')}>
+            <input className="input" value={prefix} onChange={(e) => setPrefix(e.target.value)} />
+          </Field>
+          <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
+          </Field>
+          <div>
+            <Switch checked={sniEnabled} onChange={setSniEnabled} label={t('sniEnabled')} />
+            {sniEnabled && (
+              <Field label={t('fieldSni')}>
+                <input className="input mono" dir="ltr" placeholder="example.com" value={sni} onChange={(e) => setSni(e.target.value)} />
+              </Field>
+            )}
+          </div>
+          <Field label={t('fieldTraffic')}>
+            <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDays')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+          </Field>
+          <Field label={t('fieldTags')}>
+            <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
+          </Field>
+          <Field label={t('fieldNotes')}>
+            <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
+          </Field>
+        </div>
+        <Switch checked={insecure} onChange={setInsecure} label={t('fieldInsecure')} />
+        {error && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+            {error}
+          </p>
+        )}
+        {result && (
+          <p className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--connected)' }}>
+            <Check size={16} />
+            {result}
+          </p>
+        )}
+        <div className="flex gap-2">
+          <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>
+            {t('close')}
+          </button>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {t('create')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function RenewModal({
+  title,
+  onClose,
+  onSubmit,
+}: {
+  title: string;
+  onClose: () => void;
+  onSubmit: (options: RenewOptions) => Promise<void>;
+}) {
+  const { t } = useUi();
+  const [addDays, setAddDays] = useState('30');
+  const [addTraffic, setAddTraffic] = useState('0');
+  const [resetTraffic, setResetTraffic] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await onSubmit({
+        addDays: Math.max(0, Math.floor(Number(addDays) || 0)),
+        addTrafficGB: Math.max(0, Number(addTraffic) || 0),
+        resetTraffic,
+      });
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={title} onClose={onClose}>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <div className="grid grid-cols-2 gap-4">
+          <Field label={t('addDays')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={addDays} onChange={(e) => setAddDays(e.target.value)} />
+          </Field>
+          <Field label={t('addTraffic')}>
+            <input className="input mono" dir="ltr" inputMode="decimal" value={addTraffic} onChange={(e) => setAddTraffic(e.target.value)} />
+          </Field>
+        </div>
+        <Switch checked={resetTraffic} onChange={setResetTraffic} label={t('resetTraffic')} />
+        {error && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+            {error}
+          </p>
+        )}
+        <div className="flex gap-2">
+          <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>
+            {t('cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {t('renew')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* QR / share / process logs                                           */
+/* ------------------------------------------------------------------ */
+
+function subUrlOf(config: AnyTlsConfig): string {
+  const path = config.subUrlPath || `/sub/${config.subToken}`;
+  return `${window.location.origin}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+function QrShareModal({
+  config,
+  host,
+  onClose,
+  onRotated,
+  askConfirm,
+}: {
+  config: AnyTlsConfig;
+  host: string;
+  onClose: () => void;
+  onRotated: () => Promise<void>;
+  askConfirm: (state: ConfirmState) => void;
+}) {
+  const { t, toast, copyText } = useUi();
+  const [tab, setTab] = useState<'anytls' | 'singbox' | 'clash'>('anytls');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const link = generateAnyTlsLink(config, host);
+  const contents: Record<typeof tab, string> = {
+    anytls: link,
+    singbox: generateSingBoxJson(config, host),
+    clash: generateClashYaml(config, host),
+  };
+
+  useEffect(() => {
+    let alive = true;
+    QRCode.toDataURL(link, { width: 512, margin: 2 })
+      .then((url) => {
+        if (alive) setQrDataUrl(url);
+      })
+      .catch(() => setQrDataUrl(''));
+    return () => {
+      alive = false;
+    };
+  }, [link]);
+
+  const rotate = () => {
+    askConfirm({
+      title: t('rotateConfirmTitle'),
+      message: t('rotateConfirmText', { remark: config.remark }),
+      confirmLabel: t('rotateSub'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.rotateSub(config.id);
+          toast(t('rotated'));
+          await onRotated();
+          onClose();
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
+        }
+      },
     });
+  };
+
+  return (
+    <Modal title={`${t('qrTitle')} — ${config.remark}`} onClose={onClose}>
+      <div className="flex flex-col items-center gap-4">
+        {qrDataUrl ? (
+          <img
+            src={qrDataUrl}
+            alt={`QR ${config.remark}`}
+            width={220}
+            height={220}
+            className="rounded-2xl"
+            style={{ background: '#fff', padding: 8 }}
+          />
+        ) : (
+          <div className="flex items-center justify-center" style={{ width: 220, height: 220 }}>
+            <Loader2 size={28} className="spin" />
+          </div>
+        )}
+        {qrDataUrl && (
+          <a className="btn btn-sm" href={qrDataUrl} download={`${config.remark}-anytls-qr.png`}>
+            <Download size={15} />
+            {t('downloadPng')}
+          </a>
+        )}
+
+        <div className="flex gap-2" role="tablist">
+          {(
+            [
+              ['anytls', 'AnyTLS'],
+              ['singbox', 'sing-box'],
+              ['clash', 'Clash'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={`tab-btn ${tab === key ? 'active' : ''}`}
+              onClick={() => setTab(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="w-full">
+          <pre
+            className="mono text-xs p-3 rounded-xl overflow-x-auto whitespace-pre-wrap break-all"
+            dir="ltr"
+            style={{ background: 'var(--surface2)', border: '1px solid var(--border)', maxHeight: 180, overflowY: 'auto' }}
+          >
+            {contents[tab]}
+          </pre>
+          <button type="button" className="btn btn-primary w-full mt-2" onClick={() => copyText(contents[tab])}>
+            <Copy size={16} />
+            {t('copy')}
+          </button>
+        </div>
+
+        <div className="w-full" style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
+          <span className="field-label">{t('subLink')}</span>
+          <div className="flex gap-2">
+            <input className="input mono text-xs" dir="ltr" readOnly value={subUrlOf(config)} />
+            <button type="button" className="btn btn-sm" onClick={() => copyText(subUrlOf(config))}>
+              <Copy size={15} />
+              {t('copy')}
+            </button>
+          </div>
+          <div className="flex gap-2 mt-3">
+            <a className="btn btn-sm flex-1" href={subUrlOf(config)} target="_blank" rel="noreferrer">
+              <Share2 size={15} />
+              {t('openSubPage')}
+            </a>
+            <button type="button" className="btn btn-sm btn-danger flex-1" onClick={rotate}>
+              <RotateCcw size={15} />
+              {t('rotateSub')}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function ProcessLogsModal({
+  config,
+  onClose,
+}: {
+  config: AnyTlsConfig;
+  onClose: () => void;
+}) {
+  const { t, toast, lang } = useUi();
+  const [details, setDetails] = useState<ConfigProcessDetails | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      setDetails(await api.getConfigProcess(config.id));
+    } catch (err) {
+      setError(errorMessage(err, t));
+    }
+  }, [config.id, t]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const restart = async () => {
+    setBusy(true);
+    try {
+      await api.restartConfigProcess(config.id);
+      toast(t('restarted'));
+      await load();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rows: Array<[string, ReactNode]> = details
+    ? [
+        [t('procStatus'), <span className="mono" dir="ltr" key="s">{details.status}</span>],
+        [t('pid'), <span className="mono" dir="ltr" key="p">{details.pid ?? '—'}</span>],
+        [t('port'), <span className="mono" dir="ltr" key="po">{details.port}</span>],
+        [
+          details.isListening ? t('listeningState') : t('notListening'),
+          <span key="l" style={{ color: details.isListening ? 'var(--connected)' : 'var(--error)', fontWeight: 700 }}>
+            {details.isListening ? t('yes') : t('no')}
+            {details.listenDetails ? (
+              <>
+                {' · '}
+                <span className="mono" dir="ltr">{details.listenDetails}</span>
+              </>
+            ) : null}
+          </span>,
+        ],
+        [t('binaryExists'), details.binaryExists ? t('yes') : t('no')],
+        [t('startedAt'), details.startedAt ? formatDate(details.startedAt, lang) : '—'],
+      ]
+    : [];
+
+  return (
+    <Modal title={t('logsTitle', { remark: config.remark })} onClose={onClose} wide>
+      {error && (
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+            {error}
+          </p>
+          <button type="button" className="btn btn-sm" onClick={() => void load()}>
+            <RefreshCw size={15} />
+            {t('retry')}
+          </button>
+        </div>
+      )}
+      {!details && !error && (
+        <div className="flex justify-center py-8">
+          <Loader2 size={26} className="spin" />
+        </div>
+      )}
+      {details && (
+        <>
+          <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm mb-4">
+            {rows.map(([label, value]) => (
+              <div key={label} className="rounded-xl p-3" style={{ background: 'var(--surface2)' }}>
+                <dt className="text-xs font-bold mb-1" style={{ color: 'var(--muted)' }}>
+                  {label}
+                </dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+          {details.error && (
+            <p className="text-sm font-semibold mb-3 mono" dir="ltr" style={{ color: 'var(--error)' }}>
+              {details.error}
+            </p>
+          )}
+          <pre
+            className="mono text-xs p-3 rounded-xl overflow-auto whitespace-pre-wrap break-all"
+            dir="ltr"
+            style={{ background: 'var(--surface2)', border: '1px solid var(--border)', maxHeight: 300 }}
+          >
+            {details.logs.length ? details.logs.join('\n') : t('noLogs')}
+          </pre>
+        </>
+      )}
+      <div className="flex gap-2 mt-4">
+        <button type="button" className="btn flex-1" onClick={() => void load()} disabled={busy}>
+          <RefreshCw size={16} />
+          {t('refresh')}
+        </button>
+        <button type="button" className="btn btn-primary flex-1" onClick={() => void restart()} disabled={busy}>
+          {busy ? <Loader2 size={16} className="spin" /> : <RotateCcw size={16} />}
+          {t('restartProcess')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings + install guide                                            */
+/* ------------------------------------------------------------------ */
+
+function SettingsModal({
+  status,
+  publicHost,
+  onClose,
+  onSaved,
+  askConfirm,
+}: {
+  status: ServerStatus | null;
+  publicHost: string;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+  askConfirm: (state: ConfirmState) => void;
+}) {
+  const { t, toast, lang } = useUi();
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [panelPort, setPanelPort] = useState(status ? String(status.panelPort) : '');
+  const [host, setHost] = useState(publicHost || status?.publicHost || '');
+  const [firewallAuto, setFirewallAuto] = useState(status?.settings?.firewallAuto ?? false);
+  const [accounting, setAccounting] = useState(status?.trafficAccounting.enabled ?? true);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [audit, setAudit] = useState<AuditEntry[] | null>(null);
+  const [update, setUpdate] = useState<UpdateCheckResponse | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    api
+      .getAudit()
+      .then((res) => setAudit(res.auditLog))
+      .catch(() => setAudit([]));
   }, []);
 
-  // Verify Auth on mount
-  useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      setIsCheckingAuth(false);
-      setIsLoggedIn(false);
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (newPassword && newPassword.length < 10) return setError(t('passwordMin'));
+    if (newPassword && newPassword !== confirmPassword) return setError(t('passwordMismatch'));
+    const portNum = panelPort.trim() ? Number(panelPort) : undefined;
+    if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535))
+      return setError(t('errPort'));
+    setBusy(true);
+    try {
+      const res = await api.updateSettings({
+        currentPassword,
+        ...(newPassword ? { newPassword } : {}),
+        ...(portNum !== undefined && portNum !== status?.panelPort ? { newPort: portNum } : {}),
+        publicHost: host.trim(),
+        firewallAuto,
+        trafficAccounting: accounting,
+      });
+      if (res.portChanged && res.newPort) {
+        toast(t('portChangedMsg', { port: res.newPort }), 'info');
+      } else {
+        toast(res.message || t('settingsSaved'));
+      }
+      await onSaved();
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportBackup = async () => {
+    try {
+      await api.exportBackup();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
+
+  const importFile = async (file: File) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      toast(t('importInvalid'), 'error');
       return;
     }
-
-    api
-      .checkAuth()
-      .then((res) => {
-        if (res.isLoggedIn) {
-          setIsLoggedIn(true);
-          if (res.username) setUsername(res.username);
-        } else {
-          setIsLoggedIn(false);
+    askConfirm({
+      title: t('importBackup'),
+      message: t('importConfirm'),
+      confirmLabel: t('confirm'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.importBackup(parsed);
+          toast(t('imported'));
+          await onSaved();
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
         }
-      })
-      .catch(() => {
-        setIsLoggedIn(false);
-      })
-      .finally(() => {
-        setIsCheckingAuth(false);
-      });
-  }, []);
+      },
+    });
+  };
 
-  // Fetch Data
-  const fetchData = useCallback(async () => {
-    if (!isLoggedIn) return;
-    setIsLoading(true);
+  const checkUpdate = async () => {
+    setUpdateBusy(true);
+    try {
+      setUpdate(await api.checkUpdate());
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const applyUpdate = () => {
+    askConfirm({
+      title: t('applyUpdate'),
+      message: t('updateConfirm'),
+      confirmLabel: t('applyUpdate'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.applyUpdate();
+          toast(t('updateStarted'), 'info');
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
+        }
+      },
+    });
+  };
+
+  const sectionTitle = (icon: ReactNode, label: string) => (
+    <h3 className="font-bold flex items-center gap-2 mt-6 mb-3 first:mt-0">
+      {icon}
+      {label}
+    </h3>
+  );
+
+  return (
+    <Modal title={t('settingsTitle')} onClose={onClose} wide>
+      <form onSubmit={save}>
+        {sectionTitle(<ShieldCheck size={18} />, t('secPassword'))}
+        <div className="grid sm:grid-cols-3 gap-4">
+          <Field label={t('currentPassword')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required />
+          </Field>
+          <Field label={`${t('newPassword')} (${t('optional')})`}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+          </Field>
+          <Field label={t('confirmPassword')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
+          </Field>
+        </div>
+        <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>
+          {t('sensitiveHint')}
+        </p>
+
+        {sectionTitle(<Server size={18} />, t('secPanel'))}
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('panelPort')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={panelPort} onChange={(e) => setPanelPort(e.target.value)} />
+          </Field>
+          <Field label={t('publicHost')}>
+            <input className="input mono" dir="ltr" placeholder="panel.example.com" value={host} onChange={(e) => setHost(e.target.value)} />
+          </Field>
+        </div>
+        <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>
+          {t('publicHostHint')}
+        </p>
+        <div className="mt-2">
+          <Switch checked={firewallAuto} onChange={setFirewallAuto} label={t('firewallAuto')} />
+          <Switch checked={accounting} onChange={setAccounting} label={t('trafficAccountingToggle')} />
+        </div>
+
+        {error && (
+          <p className="text-sm font-semibold mt-3" style={{ color: 'var(--error)' }} role="alert">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="btn btn-primary w-full mt-4" disabled={busy}>
+          {busy && <Loader2 size={16} className="spin" />}
+          {t('save')}
+        </button>
+      </form>
+
+      {sectionTitle(<FileDown size={18} />, t('secBackup'))}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn" onClick={() => void exportBackup()}>
+          <Download size={16} />
+          {t('exportBackup')}
+        </button>
+        <button type="button" className="btn" onClick={() => fileRef.current?.click()}>
+          <Upload size={16} />
+          {t('importBackup')}
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="application/json,.json"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void importFile(file);
+            e.target.value = '';
+          }}
+        />
+      </div>
+
+      {sectionTitle(<RefreshCw size={18} />, t('secUpdate'))}
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="badge badge-blue">
+          {t('panelVersion')}: <span className="mono" dir="ltr">{status?.panelVersion || update?.panelVersion || '—'}</span>
+        </span>
+        {(status?.anytlsVersion || update?.coreCurrent) && (
+          <span className="badge">
+            {t('coreVersion')}: <span className="mono" dir="ltr">{update?.coreCurrent || status?.anytlsVersion}</span>
+          </span>
+        )}
+        {update?.coreLatest && (
+          <span className="badge badge-amber">
+            {t('latestVersion')}: <span className="mono" dir="ltr">{update.coreLatest}</span>
+          </span>
+        )}
+        {update?.panelLatest && (
+          <span className="badge badge-amber">
+            {t('panelVersion')} / {t('latestVersion')}: <span className="mono" dir="ltr">{update.panelLatest}</span>
+          </span>
+        )}
+      </div>
+      {update?.error && (
+        <p className="text-sm mt-2" style={{ color: 'var(--connecting)' }}>
+          {update.error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2 mt-3">
+        <button type="button" className="btn" onClick={() => void checkUpdate()} disabled={updateBusy}>
+          {updateBusy ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />}
+          {t('checkUpdate')}
+        </button>
+        {status?.isStandalone ? (
+          <button type="button" className="btn btn-primary" onClick={applyUpdate}>
+            <Download size={16} />
+            {t('applyUpdate')}
+          </button>
+        ) : (
+          <p className="text-xs self-center" style={{ color: 'var(--muted)' }}>
+            {t('updateOnlyStandalone')}
+          </p>
+        )}
+      </div>
+
+      {sectionTitle(<ShieldCheck size={18} />, t('secHttps'))}
+      <p className="text-sm leading-7" style={{ color: 'var(--muted)' }}>
+        {t('httpsGuide')}
+      </p>
+
+      {sectionTitle(<History size={18} />, t('secAudit'))}
+      {audit === null ? (
+        <Loader2 size={18} className="spin" />
+      ) : audit.length === 0 ? (
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>
+          {t('auditEmpty')}
+        </p>
+      ) : (
+        <ul className="text-sm flex flex-col gap-2" style={{ maxHeight: 220, overflowY: 'auto' }}>
+          {audit.map((entry, i) => (
+            <li key={`${entry.t}-${i}`} className="flex flex-wrap gap-x-3 gap-y-1 rounded-xl px-3 py-2" style={{ background: 'var(--surface2)' }}>
+              <span style={{ color: 'var(--muted)' }}>{formatDate(entry.t, lang)}</span>
+              <span className="font-bold mono" dir="ltr">{entry.action}</span>
+              <span>{entry.detail}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Modal>
+  );
+}
+
+const INSTALL_COMMAND =
+  'curl -fsSL https://raw.githubusercontent.com/armin7270/AnyTls-go-Manager/main/install.sh | bash';
+const ZIP_STEPS = 'unzip anytls-panel.zip && cd anytls-panel && chmod +x install.sh && ./install.sh';
+
+function InstallGuideModal({ onClose }: { onClose: () => void }) {
+  const { t, toast, copyText } = useUi();
+  const downloadZip = async () => {
+    try {
+      await api.downloadZip();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
+  const commandBlock = (command: string) => (
+    <div className="flex gap-2 items-stretch">
+      <pre
+        className="mono text-xs p-3 rounded-xl overflow-x-auto flex-1"
+        dir="ltr"
+        style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+      >
+        {command}
+      </pre>
+      <button type="button" className="btn btn-sm self-center" onClick={() => copyText(command)}>
+        <Copy size={15} />
+        {t('copy')}
+      </button>
+    </div>
+  );
+
+  return (
+    <Modal title={t('installTitle')} onClose={onClose} wide>
+      <p className="text-sm leading-7 mb-4">{t('installIntro')}</p>
+      <h3 className="font-bold mb-2">{t('installCurlTitle')}</h3>
+      {commandBlock(INSTALL_COMMAND)}
+      <h3 className="font-bold mt-5 mb-2">{t('installZipTitle')}</h3>
+      <p className="text-sm mb-2" style={{ color: 'var(--muted)' }}>
+        {t('installZipSteps')}
+      </p>
+      {commandBlock(ZIP_STEPS)}
+      <button type="button" className="btn btn-primary w-full mt-4" onClick={() => void downloadZip()}>
+        <Download size={16} />
+        {t('downloadZip')}
+      </button>
+      <p className="text-sm mt-4 leading-7" style={{ color: 'var(--muted)' }}>
+        {t('installDone')}
+      </p>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Dashboard: stats, toolbar, config list                              */
+/* ------------------------------------------------------------------ */
+
+function coreBadge(status: ServerStatus, t: TFunction): { label: string; cls: string } {
+  const raw = (status.coreStatus || '').toLowerCase();
+  if (!status.anytlsInstalled || raw.includes('not-installed') || raw.includes('not_installed'))
+    return { label: t('coreNotInstalled'), cls: 'badge-red' };
+  if (raw.includes('running')) return { label: t('coreRunning'), cls: 'badge-green' };
+  if (raw.includes('partial')) return { label: t('corePartial'), cls: 'badge-amber' };
+  if (raw.includes('stopped')) return { label: t('coreStopped'), cls: 'badge-red' };
+  return { label: status.coreStatus || t('coreUnknown'), cls: '' };
+}
+
+function StatCard({
+  icon,
+  label,
+  children,
+}: {
+  icon: ReactNode;
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="card card-hover p-5 min-w-0">
+      <div className="flex items-center gap-2 text-xs font-bold mb-2" style={{ color: 'var(--muted)' }}>
+        <span style={{ color: 'var(--accent)' }}>{icon}</span>
+        {label}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function MeterBar({ percent }: { percent: number }) {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const tone = clamped >= 90 ? 'danger' : clamped >= 70 ? 'warn' : 'ok';
+  return (
+    <div className="progress mt-2" role="progressbar" aria-valuenow={Math.round(clamped)} aria-valuemin={0} aria-valuemax={100}>
+      <div className={tone} style={{ width: `${clamped}%` }} />
+    </div>
+  );
+}
+
+function StatsSection({
+  status,
+  configs,
+  binaryInstalled,
+}: {
+  status: ServerStatus | null;
+  configs: AnyTlsConfig[];
+  binaryInstalled: boolean;
+}) {
+  const { t, lang } = useUi();
+  const totalTraffic = configs.reduce((sum, c) => sum + (c.trafficUsedBytes || 0), 0);
+  const core = status ? coreBadge(status, t) : null;
+  const accounting = status?.trafficAccounting;
+
+  return (
+    <section className="stats-grid" aria-label={t('navDashboard')}>
+      <StatCard icon={<Users size={16} />} label={t('statUsers')}>
+        <p className="text-2xl font-bold">
+          {formatNumber(status?.activeConfigsCount ?? configs.filter((c) => c.status === 'active').length, lang)}
+          <span className="text-base" style={{ color: 'var(--muted)' }}>
+            {' / '}
+            {formatNumber(status?.totalConfigsCount ?? configs.length, lang)}
+          </span>
+        </p>
+        {status && (
+          <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
+            {t('uptime')}: <span className="mono" dir="ltr">{formatUptime(status.uptimeSeconds)}</span>
+            {status.osInfo ? (
+              <>
+                {' · '}
+                <span className="mono" dir="ltr">{status.osInfo}</span>
+              </>
+            ) : null}
+          </p>
+        )}
+      </StatCard>
+
+      <StatCard icon={<Gauge size={16} />} label={t('statTraffic')}>
+        <p className="text-2xl font-bold mono" dir="ltr" style={{ textAlign: 'start' }}>
+          {formatBytes(totalTraffic)}
+        </p>
+        {status && (
+          <p className="text-xs mt-1 mono" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
+            ↓ {formatBps(status.netRxBps)} · ↑ {formatBps(status.netTxBps)}
+          </p>
+        )}
+      </StatCard>
+
+      <StatCard icon={<Cpu size={16} />} label={`${t('statCpu')} / ${t('statRam')} / ${t('statDisk')}`}>
+        {status ? (
+          <div className="text-sm flex flex-col gap-1">
+            <span>
+              CPU:{' '}
+              {status.cpuReady ? (
+                <b className="mono" dir="ltr">{Math.round(status.cpuUsage)}%</b>
+              ) : (
+                <span style={{ color: 'var(--muted)' }}>{t('measuring')}</span>
+              )}
+            </span>
+            {status.cpuReady && <MeterBar percent={status.cpuUsage} />}
+            <span className="mono" dir="ltr" style={{ textAlign: 'start' }}>
+              RAM {formatBytes(status.memoryUsedMB * 1024 ** 2)} / {formatBytes(status.memoryTotalMB * 1024 ** 2)}
+            </span>
+            {status.memoryTotalMB > 0 && (
+              <MeterBar percent={(status.memoryUsedMB / status.memoryTotalMB) * 100} />
+            )}
+            <span className="mono" dir="ltr" style={{ textAlign: 'start' }}>
+              Disk {status.diskUsedGB.toFixed(1)} / {status.diskTotalGB.toFixed(1)} GB
+            </span>
+            {status.diskTotalGB > 0 && (
+              <MeterBar percent={(status.diskUsedGB / status.diskTotalGB) * 100} />
+            )}
+          </div>
+        ) : (
+          <Loader2 size={18} className="spin" />
+        )}
+      </StatCard>
+
+      <StatCard icon={<Activity size={16} />} label={`${t('statCore')} · ${t('statAccounting')}`}>
+        <div className="flex flex-wrap gap-2">
+          {core && (
+            <span className={`badge ${core.cls}`}>
+              <span className="dot" />
+              {core.label}
+              {status?.anytlsVersion ? (
+                <span className="mono" dir="ltr">{status.anytlsVersion}</span>
+              ) : null}
+            </span>
+          )}
+          {accounting && (
+            <span className={`badge ${accounting.enabled && accounting.method !== 'unavailable' ? 'badge-green' : 'badge-amber'}`}>
+              <span className="dot" />
+              {t('statAccounting')}: {accounting.enabled ? t('accountingOn') : t('accountingOff')}
+              {accounting.method ? (
+                <span className="mono" dir="ltr">({accounting.method})</span>
+              ) : null}
+            </span>
+          )}
+        </div>
+        {accounting?.error && (
+          <p className="text-xs mt-2" style={{ color: 'var(--connecting)' }}>
+            {accounting.error}
+          </p>
+        )}
+        {accounting?.lastSyncAt && (
+          <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
+            {t('lastSync')}: {formatDate(accounting.lastSyncAt, lang)}
+          </p>
+        )}
+        {!binaryInstalled && (
+          <p className="text-xs mt-2 flex items-start gap-1" style={{ color: 'var(--error)' }}>
+            <AlertTriangle size={14} style={{ flex: 'none', marginTop: 2 }} />
+            {t('binaryMissing')}
+          </p>
+        )}
+      </StatCard>
+    </section>
+  );
+}
+
+function WarningsBar({ status }: { status: ServerStatus | null }) {
+  const { t, lang } = useUi();
+  if (!status) return null;
+  const { expiringSoon, trafficHigh } = status.warnings || { expiringSoon: [], trafficHigh: [] };
+  if (!expiringSoon.length && !trafficHigh.length) return null;
+  return (
+    <section
+      className="card p-4 flex flex-col gap-2"
+      style={{ borderColor: 'var(--connecting)' }}
+      aria-label={`${t('warnExpiring')} / ${t('warnTraffic')}`}
+    >
+      {expiringSoon.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="badge badge-amber">
+            <CalendarClock size={13} />
+            {t('warnExpiring')}
+          </span>
+          {expiringSoon.map((w) => (
+            <span key={w.id} className="badge">
+              {t('warnExpiringItem', { remark: w.remark, days: formatNumber(w.daysRemaining, lang) })}
+            </span>
+          ))}
+        </div>
+      )}
+      {trafficHigh.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="badge badge-red">
+            <Gauge size={13} />
+            {t('warnTraffic')}
+          </span>
+          {trafficHigh.map((w) => (
+            <span key={w.id} className="badge">
+              {t('warnTrafficItem', { remark: w.remark, percent: formatNumber(Math.round(w.percent), lang) })}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+interface ConfigActions {
+  onCopyLink: (config: AnyTlsConfig) => void;
+  onQr: (config: AnyTlsConfig) => void;
+  onShare: (config: AnyTlsConfig) => void;
+  onRenew: (config: AnyTlsConfig) => void;
+  onEdit: (config: AnyTlsConfig) => void;
+  onLogs: (config: AnyTlsConfig) => void;
+  onToggle: (config: AnyTlsConfig) => void;
+  onDelete: (config: AnyTlsConfig) => void;
+}
+
+function ActionButtons({ config, actions }: { config: AnyTlsConfig; actions: ConfigActions }) {
+  const { t } = useUi();
+  const isOn = config.status === 'active';
+  const buttons: Array<{
+    key: string;
+    label: string;
+    icon: ReactNode;
+    onClick: () => void;
+    cls?: string;
+  }> = [
+    { key: 'copy', label: t('copyLink'), icon: <Link2 size={16} />, onClick: () => actions.onCopyLink(config) },
+    { key: 'qr', label: t('qrCode'), icon: <QrCode size={16} />, onClick: () => actions.onQr(config) },
+    { key: 'share', label: t('shareSub'), icon: <Share2 size={16} />, onClick: () => actions.onShare(config) },
+    { key: 'renew', label: t('renew'), icon: <CalendarClock size={16} />, onClick: () => actions.onRenew(config) },
+    { key: 'edit', label: t('edit'), icon: <Pencil size={16} />, onClick: () => actions.onEdit(config) },
+    { key: 'logs', label: t('viewLogs'), icon: <ScrollText size={16} />, onClick: () => actions.onLogs(config) },
+    {
+      key: 'toggle',
+      label: isOn ? t('disable') : t('enable'),
+      icon: <Power size={16} />,
+      onClick: () => actions.onToggle(config),
+      cls: isOn ? 'on' : '',
+    },
+    { key: 'delete', label: t('delete'), icon: <Trash2 size={16} />, onClick: () => actions.onDelete(config), cls: 'danger' },
+  ];
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {buttons.map((b) => (
+        <button
+          key={b.key}
+          type="button"
+          className={`icon-btn ${b.cls || ''}`}
+          style={{ width: '2.1rem', height: '2.1rem' }}
+          onClick={b.onClick}
+          title={b.label}
+          aria-label={`${b.label} — ${config.remark}`}
+        >
+          {b.icon}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function PasswordCell({ config }: { config: AnyTlsConfig }) {
+  const { t, copyText } = useUi();
+  const [visible, setVisible] = useState(false);
+  return (
+    <span className="inline-flex items-center gap-1">
+      <span className="mono text-xs" dir="ltr">
+        {visible ? config.password : '••••••••'}
+      </span>
+      <button
+        type="button"
+        className="icon-btn"
+        style={{ width: '1.7rem', height: '1.7rem', border: 'none', background: 'transparent' }}
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? t('hidePassword') : t('showPassword')}
+      >
+        {visible ? <EyeOff size={14} /> : <Eye size={14} />}
+      </button>
+      <button
+        type="button"
+        className="icon-btn"
+        style={{ width: '1.7rem', height: '1.7rem', border: 'none', background: 'transparent' }}
+        onClick={() => copyText(config.password)}
+        aria-label={t('copy')}
+      >
+        <Copy size={14} />
+      </button>
+    </span>
+  );
+}
+
+function ConfigCard({
+  config,
+  selected,
+  onSelect,
+  actions,
+}: {
+  config: AnyTlsConfig;
+  selected: boolean;
+  onSelect: (id: string, checked: boolean) => void;
+  actions: ConfigActions;
+}) {
+  const { t } = useUi();
+  return (
+    <article className={`card card-hover p-5 flex flex-col gap-4 ${selected ? 'card-selected' : ''}`}>
+      <div className="flex items-start gap-3">
+        <span className="icon-well" aria-hidden="true">
+          <ShieldCheck size={21} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>{config.remark}</h3>
+          <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
+            :{config.port}
+            {config.sni ? ` · ${config.sni}` : ''}
+          </p>
+          <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
+            <input
+              type="checkbox"
+              checked={selected}
+              onChange={(e) => onSelect(config.id, e.target.checked)}
+              aria-label={`${t('selectAll')} — ${config.remark}`}
+              style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+            />
+            <span className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>{t('selectItem')}</span>
+          </label>
+        </div>
+        <div className="flex flex-col items-end gap-1.5">
+          <StatusBadge status={config.status} />
+          <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
+        </div>
+      </div>
+
+      {config.processStatus === 'failed' && config.processError && (
+        <p className="text-xs mono break-all" dir="ltr" style={{ color: 'var(--error)', textAlign: 'start' }}>
+          {config.processError}
+        </p>
+      )}
+
+      {(config.tags?.length > 0 || config.notes) && (
+        <div className="flex flex-wrap gap-1.5 items-center">
+          {config.tags?.map((tag) => (
+            <span key={tag} className="badge badge-blue">
+              {tag}
+            </span>
+          ))}
+          {config.notes && (
+            <span className="text-xs" style={{ color: 'var(--muted)' }}>
+              {config.notes}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--muted)' }}>
+        <span>
+          {t('password')}: <PasswordCell config={config} />
+        </span>
+        <Sparkline config={config} />
+      </div>
+
+      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+
+      <p className="text-xs" style={{ color: 'var(--muted)' }}>
+        {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
+      </p>
+
+      <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.65rem' }}>
+        <ActionButtons config={config} actions={actions} />
+      </div>
+    </article>
+  );
+}
+
+type SortKey = 'newest' | 'name' | 'port' | 'expiry' | 'usage';
+type ModalState =
+  | { kind: 'create' }
+  | { kind: 'edit'; config: AnyTlsConfig }
+  | { kind: 'bulkCreate' }
+  | { kind: 'qr'; config: AnyTlsConfig }
+  | { kind: 'renew'; config: AnyTlsConfig }
+  | { kind: 'bulkRenew' }
+  | { kind: 'logs'; config: AnyTlsConfig }
+  | { kind: 'settings' }
+  | { kind: 'install' }
+  | null;
+
+function Dashboard({
+  username,
+  configs,
+  status,
+  serverIp,
+  publicHost,
+  binaryInstalled,
+  loading,
+  loadError,
+  onReload,
+  onLogout,
+}: {
+  username: string;
+  configs: AnyTlsConfig[];
+  status: ServerStatus | null;
+  serverIp: string;
+  publicHost: string;
+  binaryInstalled: boolean;
+  loading: boolean;
+  loadError: string;
+  onReload: () => Promise<void>;
+  onLogout: () => void;
+}) {
+  const { t, lang, toast, copyText } = useUi();
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'all' | AnyTlsConfig['status']>('all');
+  const [sort, setSort] = useState<SortKey>('newest');
+  const [view, setView] = useState<'cards' | 'table'>('cards');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [modal, setModal] = useState<ModalState>(null);
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs') => {
+    setNavSection(id);
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const host = (publicHost || status?.publicHost || serverIp || status?.serverIp || '').trim();
+  const panelVersion = status?.panelVersion
+    ? status.panelVersion.startsWith('v')
+      ? status.panelVersion
+      : `v${status.panelVersion}`
+    : 'v1.0.0';
+  const isStandalone = status?.isStandalone ?? false;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [menuOpen]);
+
+  // Drop selections for configs that no longer exist.
+  useEffect(() => {
+    setSelected((prev) => {
+      const ids = new Set(configs.map((c) => c.id));
+      const next = new Set([...prev].filter((id) => ids.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [configs]);
+
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = configs.filter((c) => {
+      if (filter !== 'all' && c.status !== filter) return false;
+      if (!q) return true;
+      return (
+        c.remark.toLowerCase().includes(q) ||
+        String(c.port).includes(q) ||
+        (c.tags || []).some((tag) => tag.toLowerCase().includes(q)) ||
+        (c.notes || '').toLowerCase().includes(q)
+      );
+    });
+    const sorted = [...filtered];
+    switch (sort) {
+      case 'name':
+        sorted.sort((a, b) => a.remark.localeCompare(b.remark));
+        break;
+      case 'port':
+        sorted.sort((a, b) => a.port - b.port);
+        break;
+      case 'expiry':
+        sorted.sort((a, b) => {
+          const da = daysRemaining(a.expireAt);
+          const db = daysRemaining(b.expireAt);
+          return (da ?? Number.MAX_SAFE_INTEGER) - (db ?? Number.MAX_SAFE_INTEGER);
+        });
+        break;
+      case 'usage':
+        sorted.sort((a, b) => b.trafficUsedBytes - a.trafficUsedBytes);
+        break;
+      default:
+        sorted.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    }
+    return sorted;
+  }, [configs, search, filter, sort]);
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await onReload();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const toggleSelect = (id: string, checked: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+
+  const allVisibleSelected = visible.length > 0 && visible.every((c) => selected.has(c.id));
+  const toggleSelectAll = () =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) visible.forEach((c) => next.delete(c.id));
+      else visible.forEach((c) => next.add(c.id));
+      return next;
+    });
+
+  const runBulk = async (action: 'enable' | 'disable' | 'delete', renew?: RenewOptions) => {
+    try {
+      await api.bulkAction([...selected], action, renew);
+      toast(t('bulkDone'));
+      setSelected(new Set());
+      await onReload();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
+
+  const actions: ConfigActions = {
+    onCopyLink: (config) => void copyText(generateAnyTlsLink(config, host)),
+    onQr: (config) => setModal({ kind: 'qr', config }),
+    onShare: (config) => setModal({ kind: 'qr', config }),
+    onRenew: (config) => setModal({ kind: 'renew', config }),
+    onEdit: (config) => setModal({ kind: 'edit', config }),
+    onLogs: (config) => setModal({ kind: 'logs', config }),
+    onToggle: async (config) => {
+      try {
+        const res = await api.toggleConfig(config.id);
+        toast(res.status === 'active' ? t('toggledOn') : t('toggledOff'));
+        if (res.processError) toast(res.processError, 'error');
+        await onReload();
+      } catch (err) {
+        toast(errorMessage(err, t), 'error');
+      }
+    },
+    onDelete: (config) =>
+      setConfirm({
+        title: t('deleteConfirmTitle'),
+        message: t('deleteConfirmText', { remark: config.remark }),
+        confirmLabel: t('delete'),
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await api.deleteConfig(config.id);
+            toast(t('deleted'));
+            await onReload();
+          } catch (err) {
+            toast(errorMessage(err, t), 'error');
+          }
+        },
+      }),
+  };
+
+  const downloadZip = async () => {
+    try {
+      await api.downloadZip();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar card" aria-label={t('menu')}>
+        <BrandLockup version={panelVersion} />
+        <div className="dot-wave" aria-hidden="true" />
+        <button type="button" className={`side-nav-item ${navSection === 'dashboard' ? 'active' : ''}`} onClick={() => goSection('dashboard')}>
+          <span className="nav-icon"><Gauge size={18} /></span>
+          {t('navDashboard')}
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'configs' ? 'active' : ''}`} onClick={() => goSection('configs')}>
+          <span className="nav-icon"><List size={18} /></span>
+          {t('navConfigs')}
+        </button>
+        <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
+          <span className="nav-icon"><Plus size={18} /></span>
+          {t('newConfig')}
+        </button>
+        <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'settings' })}>
+          <span className="nav-icon"><Settings size={18} /></span>
+          {t('settings')}
+        </button>
+        {!isStandalone && (
+          <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'install' })}>
+            <span className="nav-icon"><Download size={18} /></span>
+            {t('installGuide')}
+          </button>
+        )}
+        <div className="flex-1" />
+        {(serverIp || status?.serverIp) && (
+          <button type="button" className="btn btn-sm w-full" onClick={() => copyText(serverIp || status?.serverIp || '')} title={t('serverIp')}>
+            <Server size={15} />
+            <span className="mono" dir="ltr">{serverIp || status?.serverIp}</span>
+            <Copy size={13} />
+          </button>
+        )}
+        <p className="text-xs text-center mt-2" style={{ color: 'var(--muted)' }}>
+          {t('versionLabel')} <span className="mono" dir="ltr">{panelVersion}</span>
+          {' · '}
+          <span className="mono" dir="ltr">{username}</span>
+        </p>
+      </aside>
+
+      <div className="min-w-0">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <span className="brand-mobile">
+            <BrandLockup version={panelVersion} />
+          </span>
+          <div className="flex-1" />
+          {(serverIp || status?.serverIp) && (
+            <button
+              type="button"
+              className="btn btn-sm hidden sm:inline-flex"
+              onClick={() => copyText(serverIp || status?.serverIp || '')}
+              title={t('serverIp')}
+            >
+              <Server size={15} />
+              <span className="mono" dir="ltr">
+                {serverIp || status?.serverIp}
+              </span>
+              <Copy size={13} />
+            </button>
+          )}
+          <LangThemeButtons />
+          <div className="relative" ref={menuRef}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={t('menu')}
+            >
+              <User size={18} />
+            </button>
+            {menuOpen && (
+              <div className="menu-panel" role="menu">
+                <p className="px-3 py-2 text-xs font-bold mono" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
+                  {username}
+                </p>
+                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); setModal({ kind: 'settings' }); }}>
+                  <Settings size={16} />
+                  {t('settings')}
+                </button>
+                {!isStandalone && (
+                  <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); setModal({ kind: 'install' }); }}>
+                    <Download size={16} />
+                    {t('installGuide')}
+                  </button>
+                )}
+                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); void downloadZip(); }}>
+                  <FileDown size={16} />
+                  {t('downloadZip')}
+                </button>
+                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); onLogout(); }}>
+                  <LogOut size={16} />
+                  {t('logout')}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="page-wrap" id="dashboard">
+        <section className="card page-head">
+          <div className="min-w-0 flex-1">
+            <h1>{t('configsTitle')}</h1>
+            <p className="subtitle">{t('configsSubtitle')}</p>
+          </div>
+          <span className="badge badge-blue">
+            <span className="dot" />
+            <span className="mono" dir="ltr">{panelVersion}</span>
+          </span>
+          <button type="button" className="btn" onClick={() => setModal({ kind: 'bulkCreate' })}>
+            <Users size={16} />
+            {t('bulkCreate')}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => setModal({ kind: 'create' })}>
+            <Plus size={17} />
+            {t('newConfig')}
+          </button>
+        </section>
+        <div className="dot-wave" aria-hidden="true" />
+        {loadError && (
+          <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--error)' }} role="alert">
+            <AlertTriangle size={18} style={{ color: 'var(--error)' }} />
+            <p className="text-sm font-semibold flex-1">{loadError}</p>
+            <button type="button" className="btn btn-sm" onClick={() => void refresh()}>
+              <RefreshCw size={15} />
+              {t('retry')}
+            </button>
+          </div>
+        )}
+
+        <StatsSection status={status} configs={configs} binaryInstalled={binaryInstalled} />
+        <WarningsBar status={status} />
+
+        {/* Toolbar */}
+        <section className="card p-4 flex flex-wrap items-center gap-3" id="configs" style={{ scrollMarginTop: 96 }}>
+          <span className="relative flex-1" style={{ minWidth: 180 }}>
+            <Search
+              size={16}
+              style={{ position: 'absolute', insetInlineStart: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }}
+            />
+            <input
+              className="input"
+              style={{ paddingInlineStart: '2.2rem' }}
+              placeholder={t('searchPlaceholder')}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label={t('search')}
+            />
+          </span>
+          <select
+            className="input"
+            style={{ width: 'auto' }}
+            value={filter}
+            onChange={(e) => setFilter(e.target.value as typeof filter)}
+            aria-label={t('filterAll')}
+          >
+            <option value="all">{t('filterAll')}</option>
+            <option value="active">{t('statusActive')}</option>
+            <option value="disabled">{t('statusDisabled')}</option>
+            <option value="expired">{t('statusExpired')}</option>
+          </select>
+          <select
+            className="input"
+            style={{ width: 'auto' }}
+            value={sort}
+            onChange={(e) => setSort(e.target.value as SortKey)}
+            aria-label={t('sortNewest')}
+          >
+            <option value="newest">{t('sortNewest')}</option>
+            <option value="name">{t('sortName')}</option>
+            <option value="port">{t('sortPort')}</option>
+            <option value="expiry">{t('sortExpiry')}</option>
+            <option value="usage">{t('sortUsage')}</option>
+          </select>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              className={`icon-btn ${view === 'cards' ? 'on' : ''}`}
+              onClick={() => setView('cards')}
+              title={t('viewCards')}
+              aria-label={t('viewCards')}
+              aria-pressed={view === 'cards'}
+            >
+              <LayoutGrid size={17} />
+            </button>
+            <button
+              type="button"
+              className={`icon-btn ${view === 'table' ? 'on' : ''}`}
+              onClick={() => setView('table')}
+              title={t('viewTable')}
+              aria-label={t('viewTable')}
+              aria-pressed={view === 'table'}
+            >
+              <Table size={17} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => void refresh()}
+              title={t('refresh')}
+              aria-label={t('refresh')}
+              disabled={refreshing}
+            >
+              <RefreshCw size={17} className={refreshing ? 'spin' : ''} />
+            </button>
+          </div>
+        </section>
+
+        {/* Bulk action bar */}
+        {selected.size > 0 && (
+          <section
+            className="card p-3 flex flex-wrap items-center gap-2"
+            style={{ borderColor: 'var(--accent)' }}
+          >
+            <span className="text-sm font-bold">
+              {t('selectedCount', { count: formatNumber(selected.size, lang) })}
+            </span>
+            <div className="flex-1" />
+            <button type="button" className="btn btn-sm" onClick={() => void runBulk('enable')}>
+              <Power size={15} />
+              {t('bulkEnable')}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void runBulk('disable')}>
+              <Power size={15} />
+              {t('bulkDisable')}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => setModal({ kind: 'bulkRenew' })}>
+              <CalendarClock size={15} />
+              {t('bulkRenew')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={() =>
+                setConfirm({
+                  title: t('bulkDelete'),
+                  message: t('bulkDeleteConfirm', { count: formatNumber(selected.size, lang) }),
+                  confirmLabel: t('delete'),
+                  danger: true,
+                  onConfirm: () => runBulk('delete'),
+                })
+              }
+            >
+              <Trash2 size={15} />
+              {t('bulkDelete')}
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelected(new Set())}>
+              <X size={15} />
+              {t('clearSelection')}
+            </button>
+          </section>
+        )}
+
+        {/* List */}
+        {loading && configs.length === 0 ? (
+          <div className="card p-10 flex flex-col items-center gap-3" style={{ color: 'var(--muted)' }}>
+            <Loader2 size={28} className="spin" />
+            <p className="text-sm font-semibold">{t('loading')}</p>
+          </div>
+        ) : visible.length === 0 ? (
+          <div className="card p-10 flex flex-col items-center gap-2 text-center">
+            <List size={30} style={{ color: 'var(--muted)' }} />
+            <p className="font-bold">{configs.length === 0 ? t('emptyTitle') : t('emptySearch')}</p>
+            {configs.length === 0 && (
+              <>
+                <p className="text-sm" style={{ color: 'var(--muted)' }}>
+                  {t('emptyText')}
+                </p>
+                <button type="button" className="btn btn-primary mt-2" onClick={() => setModal({ kind: 'create' })}>
+                  <Plus size={16} />
+                  {t('newConfig')}
+                </button>
+              </>
+            )}
+          </div>
+        ) : view === 'cards' ? (
+          <>
+            <label className="flex items-center gap-2 text-sm font-semibold cursor-pointer w-fit">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                onChange={toggleSelectAll}
+                style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+              />
+              {t('selectAll')}
+            </label>
+            <section className="config-grid">
+              {visible.map((config) => (
+                <ConfigCard
+                  key={config.id}
+                  config={config}
+                  selected={selected.has(config.id)}
+                  onSelect={toggleSelect}
+                  actions={actions}
+                />
+              ))}
+            </section>
+          </>
+        ) : (
+          <section className="card overflow-x-auto">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAll}
+                      aria-label={t('selectAll')}
+                      style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                    />
+                  </th>
+                  <th>{t('colRemark')}</th>
+                  <th>{t('colStatus')}</th>
+                  <th>{t('colProcess')}</th>
+                  <th>{t('colPort')}</th>
+                  <th style={{ minWidth: 170 }}>{t('colTraffic')}</th>
+                  <th>{t('colExpiry')}</th>
+                  <th>{t('colActions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((config) => (
+                  <tr key={config.id}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(config.id)}
+                        onChange={(e) => toggleSelect(config.id, e.target.checked)}
+                        aria-label={`${t('selectAll')} — ${config.remark}`}
+                        style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                      />
+                    </td>
+                    <td>
+                      <span className="font-bold">{config.remark}</span>
+                      {config.tags?.length > 0 && (
+                        <span className="flex flex-wrap gap-1 mt-1">
+                          {config.tags.map((tag) => (
+                            <span key={tag} className="badge badge-blue">
+                              {tag}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <StatusBadge status={config.status} />
+                    </td>
+                    <td>
+                      <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
+                      {config.processStatus === 'failed' && config.processError && (
+                        <p className="text-xs mono break-all mt-1" dir="ltr" style={{ color: 'var(--error)', maxWidth: 220 }}>
+                          {config.processError}
+                        </p>
+                      )}
+                    </td>
+                    <td className="mono" dir="ltr">
+                      {config.port}
+                      {config.sni ? <span style={{ color: 'var(--muted)' }}> · {config.sni}</span> : null}
+                    </td>
+                    <td>
+                      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+                    </td>
+                    <td className="text-xs">
+                      <ExpiryText expireAt={config.expireAt} />
+                    </td>
+                    <td>
+                      <ActionButtons config={config} actions={actions} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        )}
+      </main>
+      </div>
+
+      <nav className="bottom-nav" aria-label={t('menu')}>
+        <button type="button" className={navSection === 'dashboard' ? 'active' : ''} onClick={() => goSection('dashboard')}>
+          <Gauge size={17} />
+          {t('navDashboard')}
+        </button>
+        <button type="button" className={navSection === 'configs' ? 'active' : ''} onClick={() => goSection('configs')}>
+          <List size={17} />
+          {t('navConfigs')}
+        </button>
+        <button type="button" onClick={() => setModal({ kind: 'create' })}>
+          <Plus size={17} />
+          {t('create')}
+        </button>
+        <button type="button" onClick={() => setModal({ kind: 'settings' })}>
+          <Settings size={17} />
+          {t('settings')}
+        </button>
+      </nav>
+
+      {/* Modals */}
+      {modal?.kind === 'create' && (
+        <ConfigFormModal editing={null} configs={configs} onClose={() => setModal(null)} onSaved={onReload} />
+      )}
+      {modal?.kind === 'edit' && (
+        <ConfigFormModal editing={modal.config} configs={configs} onClose={() => setModal(null)} onSaved={onReload} />
+      )}
+      {modal?.kind === 'bulkCreate' && (
+        <BulkCreateModal onClose={() => setModal(null)} onSaved={onReload} />
+      )}
+      {modal?.kind === 'qr' && (
+        <QrShareModal
+          config={configs.find((c) => c.id === modal.config.id) ?? modal.config}
+          host={host}
+          onClose={() => setModal(null)}
+          onRotated={onReload}
+          askConfirm={setConfirm}
+        />
+      )}
+      {modal?.kind === 'renew' && (
+        <RenewModal
+          title={t('renewTitle', { remark: modal.config.remark })}
+          onClose={() => setModal(null)}
+          onSubmit={async (options) => {
+            await api.renewConfig(modal.config.id, options);
+            toast(t('renewed'));
+            await onReload();
+          }}
+        />
+      )}
+      {modal?.kind === 'bulkRenew' && (
+        <RenewModal
+          title={t('renewBulkTitle', { count: formatNumber(selected.size, lang) })}
+          onClose={() => setModal(null)}
+          onSubmit={async (options) => {
+            await api.bulkAction([...selected], 'renew', options);
+            toast(t('renewed'));
+            setSelected(new Set());
+            await onReload();
+          }}
+        />
+      )}
+      {modal?.kind === 'logs' && (
+        <ProcessLogsModal config={modal.config} onClose={() => setModal(null)} />
+      )}
+      {modal?.kind === 'settings' && (
+        <SettingsModal
+          status={status}
+          publicHost={publicHost}
+          onClose={() => setModal(null)}
+          onSaved={onReload}
+          askConfirm={setConfirm}
+        />
+      )}
+      {modal?.kind === 'install' && <InstallGuideModal onClose={() => setModal(null)} />}
+      {confirm && <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Panel app: auth gate + data loading                                 */
+/* ------------------------------------------------------------------ */
+
+type AuthState = 'loading' | 'login' | 'mustChange' | 'ready';
+
+function PanelApp() {
+  const { t } = useUi();
+  const [auth, setAuth] = useState<AuthState>('loading');
+  const [username, setUsername] = useState(getStoredUsername());
+  const [configs, setConfigs] = useState<AnyTlsConfig[]>([]);
+  const [status, setStatus] = useState<ServerStatus | null>(null);
+  const [serverIp, setServerIp] = useState('');
+  const [publicHost, setPublicHost] = useState('');
+  const [binaryInstalled, setBinaryInstalled] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
     try {
       const [configsRes, statusRes] = await Promise.all([
         api.getConfigs(),
         api.getServerStatus().catch(() => null),
       ]);
       setConfigs(configsRes.configs || []);
-      if (configsRes.serverIp) setServerIp(configsRes.serverIp);
-      if (statusRes) {
-        setServerStatus(statusRes);
-        if (statusRes.isStandalone) {
-          setIsStandalone(true);
-        }
+      setServerIp(configsRes.serverIp || statusRes?.serverIp || '');
+      setPublicHost(configsRes.publicHost || statusRes?.publicHost || '');
+      setBinaryInstalled(configsRes.binaryInstalled ?? statusRes?.anytlsInstalled ?? true);
+      if (statusRes) setStatus(statusRes);
+      setLoadError('');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuth('login');
+      } else {
+        setLoadError(errorMessage(err, t));
       }
-    } catch (err: any) {
-      console.error('Failed to load configs:', err);
     } finally {
-      setIsLoading(false);
+      setLoading(false);
     }
-  }, [isLoggedIn]);
+  }, [t]);
+
+  // Initial auth check.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      if (!getStoredToken()) {
+        if (alive) setAuth('login');
+        return;
+      }
+      try {
+        const me = await api.me();
+        if (!alive) return;
+        if (!me.isLoggedIn) {
+          setAuth('login');
+          return;
+        }
+        setUsername(me.username || getStoredUsername());
+        setAuth(me.mustChangePassword ? 'mustChange' : 'ready');
+      } catch {
+        if (alive) setAuth('login');
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (isLoggedIn) {
-      fetchData();
-    }
-  }, [isLoggedIn, fetchData]);
+    if (auth === 'ready') void loadData();
+  }, [auth, loadData]);
 
-  // Handle Login
-  const handleLoginSuccess = (user: string) => {
-    setUsername(user);
-    setIsLoggedIn(true);
-  };
+  // Light polling: server status every 15s, configs every 45s.
+  useEffect(() => {
+    if (auth !== 'ready') return;
+    const statusTimer = setInterval(() => {
+      if (document.hidden) return;
+      api
+        .getServerStatus()
+        .then(setStatus)
+        .catch(() => undefined);
+    }, 15000);
+    const configsTimer = setInterval(() => {
+      if (document.hidden) return;
+      api
+        .getConfigs()
+        .then((res) => {
+          setConfigs(res.configs || []);
+          setServerIp(res.serverIp || '');
+          setPublicHost(res.publicHost || '');
+          setBinaryInstalled(res.binaryInstalled ?? true);
+        })
+        .catch(() => undefined);
+    }, 45000);
+    return () => {
+      clearInterval(statusTimer);
+      clearInterval(configsTimer);
+    };
+  }, [auth]);
 
-  // Handle Logout
-  const handleLogout = async () => {
-    await api.logout();
-    setIsLoggedIn(false);
-  };
+  const logout = useCallback(async () => {
+    await api.logout().catch(() => undefined);
+    setConfigs([]);
+    setStatus(null);
+    setAuth('login');
+  }, []);
 
-  // Create or Update Config
-  const handleSaveConfig = async (payload: Partial<AnyTlsConfig>) => {
-    if (editingConfig) {
-      const res = await api.updateConfig(editingConfig.id, payload);
-      setConfigs((prev) =>
-        prev.map((c) => (c.id === editingConfig.id ? res.config : c))
-      );
-      showToast('Configuration updated successfully');
-      setEditingConfig(null);
-    } else {
-      const res = await api.createConfig(payload);
-      setConfigs((prev) => [res.config, ...prev]);
-      showToast('New AnyTLS configuration created successfully');
-    }
-  };
-
-  // Toggle Active/Disabled
-  const handleToggleStatus = async (id: string) => {
-    try {
-      const res = await api.toggleConfig(id);
-      setConfigs((prev) =>
-        prev.map((c) => (c.id === id ? { ...c, status: res.status } : c))
-      );
-      showToast(res.status === 'active' ? 'Configuration activated' : 'Configuration disabled');
-    } catch (err: any) {
-      showToast(err.message || 'Error updating status');
-    }
-  };
-
-  // Renew Config
-  const handleRenew = async (id: string, options: RenewOptions) => {
-    const res = await api.renewConfig(id, options);
-    setConfigs((prev) => prev.map((c) => (c.id === id ? res.config : c)));
-    showToast('Configuration renewed successfully');
-  };
-
-  // Delete Config
-  const handleConfirmDelete = async () => {
-    if (!deleteConfirm) return;
-    try {
-      await api.deleteConfig(deleteConfirm.id);
-      setConfigs((prev) => prev.filter((c) => c.id !== deleteConfirm.id));
-      showToast('Configuration deleted successfully');
-    } catch (err: any) {
-      showToast(err.message || 'Error deleting configuration');
-    } finally {
-      setDeleteConfirm(null);
-    }
-  };
-
-  if (isCheckingAuth) {
+  if (auth === 'loading') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#090909] text-white/50">
-        <div className="flex items-center gap-3">
-          <RefreshCw className="h-5 w-5 animate-spin text-amber-500" />
-          <span>Loading AnyTLS Panel...</span>
-        </div>
-      </div>
+      <main className="min-h-dvh flex flex-col items-center justify-center gap-4">
+        <Logo size={72} />
+        <Loader2 size={26} className="spin" style={{ color: 'var(--accent)' }} />
+        <p className="text-sm font-semibold" style={{ color: 'var(--muted)' }}>
+          {t('loading')}
+        </p>
+      </main>
     );
   }
 
-  if (!isLoggedIn) {
+  if (auth === 'login') {
     return (
-      <>
-        <LoginView
-          onLoginSuccess={handleLoginSuccess}
-          onOpenInstallGuide={() => setIsInstallGuideOpen(true)}
-          isStandalone={isStandalone}
-        />
-        {!isStandalone && (
-          <InstallGuideModal
-            isOpen={isInstallGuideOpen}
-            onClose={() => setIsInstallGuideOpen(false)}
-            serverIp={serverIp}
-            panelPort={3000}
-          />
-        )}
-      </>
+      <LoginView
+        onLoggedIn={(name, mustChange) => {
+          setUsername(name);
+          setAuth(mustChange ? 'mustChange' : 'ready');
+        }}
+      />
     );
   }
 
-  // Filtered configs
-  const filteredConfigs = configs.filter((cfg) => {
-    const matchQuery =
-      cfg.remark.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      String(cfg.port).includes(searchQuery) ||
-      (cfg.notes && cfg.notes.toLowerCase().includes(searchQuery.toLowerCase()));
-
-    if (!matchQuery) return false;
-
-    if (statusFilter === 'all') return true;
-    return cfg.status === statusFilter;
-  });
-
-  const existingPorts = configs.map((c) => c.port);
+  if (auth === 'mustChange') {
+    return <ForcedPasswordChange onDone={() => setAuth('ready')} onLogout={() => void logout()} />;
+  }
 
   return (
-    <div className="min-h-screen bg-[#090909] text-[#e0e0e0] pb-16">
-      {/* Toast Notification */}
-      {toastMessage && (
-        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 rounded-xl border border-white/10 bg-[#151515] px-4 py-2.5 text-xs sm:text-sm font-medium text-amber-400 shadow-2xl backdrop-blur-md">
-          {toastMessage}
-        </div>
-      )}
+    <Dashboard
+      username={username}
+      configs={configs}
+      status={status}
+      serverIp={serverIp}
+      publicHost={publicHost}
+      binaryInstalled={binaryInstalled}
+      loading={loading}
+      loadError={loadError}
+      onReload={loadData}
+      onLogout={() => void logout()}
+    />
+  );
+}
 
-      {/* Top Navbar */}
-      <Navbar
-        serverStatus={serverStatus}
-        username={username}
-        isStandalone={isStandalone}
-        onOpenInstallGuide={() => setIsInstallGuideOpen(true)}
-        onOpenChangePassword={() => setIsChangePasswordOpen(true)}
-        onLogout={handleLogout}
-      />
+/* ------------------------------------------------------------------ */
+/* Public subscription page (/sub/:token)                              */
+/* ------------------------------------------------------------------ */
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 space-y-6">
-        {/* Quick Announcement / Setup Banner (Hidden on standalone Ubuntu deployment) */}
-        {!isStandalone && (
-          <div className="relative overflow-hidden rounded-2xl border border-white/5 bg-[#0d0d0d] p-4 sm:p-5">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/5 text-amber-500 border border-white/5 shadow-lg">
-                  <Terminal className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="font-medium text-white text-base flex items-center gap-2">
-                    <span>AnyTLS Server Management Panel & Auto-Deployer</span>
-                    <span className="rounded-full bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 text-[11px] font-mono text-amber-400">
-                      anytls-go v1.0
-                    </span>
-                  </h2>
-                  <p className="text-xs text-white/40 mt-1 leading-relaxed">
-                    Ready for one-click deployment on Ubuntu 22+ or download ZIP package directly.
-                  </p>
-                </div>
-              </div>
+function SubPage({ token }: { token: string }) {
+  const { t, lang, toast, copyText } = useUi();
+  const [info, setInfo] = useState<SubInfo | null>(null);
+  const [error, setError] = useState<'invalid' | 'network' | ''>('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
 
-              <div className="flex items-center gap-2.5 w-full sm:w-auto">
-                <button
-                  onClick={() => setIsInstallGuideOpen(true)}
-                  className="flex-1 sm:flex-none flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2 text-xs sm:text-sm font-bold text-black shadow-lg transition"
-                >
-                  <Terminal className="h-4 w-4" />
-                  <span>Ubuntu Install Guide</span>
-                </button>
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      setInfo(await api.getSub(token));
+    } catch (err) {
+      setError(err instanceof ApiError && err.status === 0 ? 'network' : 'invalid');
+    }
+  }, [token]);
 
-                <a
-                  href="/api/download-zip"
-                  download="anytls-panel-ubuntu.zip"
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/5 bg-white/5 px-3 py-2 text-xs sm:text-sm font-medium text-white/80 transition hover:bg-white/10 hover:text-white"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>Download ZIP</span>
-                </a>
-              </div>
-            </div>
-          </div>
-        )}
+  useEffect(() => {
+    void load();
+  }, [load]);
 
-        {/* Stats & Server Metrics */}
-        <StatsCards configs={configs} serverStatus={serverStatus} />
+  useEffect(() => {
+    if (!info?.link) return;
+    let alive = true;
+    QRCode.toDataURL(info.link, { width: 512, margin: 2 })
+      .then((url) => {
+        if (alive) setQrDataUrl(url);
+      })
+      .catch(() => setQrDataUrl(''));
+    return () => {
+      alive = false;
+    };
+  }, [info?.link]);
 
-        {/* Action Bar: Create, Search, Filter */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 rounded-2xl border border-white/5 bg-[#0d0d0d] p-3 sm:p-4">
-          {/* Create Button */}
-          <button
-            id="btn-create-config"
-            onClick={() => {
-              setEditingConfig(null);
-              setIsCreateOpen(true);
-            }}
-            className="flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs sm:text-sm font-bold text-black shadow-lg transition"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Create New Config</span>
-          </button>
+  const copyFormat = async (format: 'singbox' | 'clash') => {
+    try {
+      const text = await api.getSubFormat(token, format);
+      await copyText(text);
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
 
-          {/* Search & Filter Bar */}
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            {/* Search Input */}
-            <div className="relative flex-1 sm:w-64">
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by remark, port, or note..."
-                className="w-full rounded-xl border border-white/10 bg-[#090909] px-3 py-2 pr-9 text-xs text-white placeholder:text-white/30 focus:border-amber-500 focus:outline-none"
-              />
-              <Search className="absolute right-3 top-2.5 h-3.5 w-3.5 text-white/40" />
-            </div>
+  return (
+    <main className="auth-wrap" style={{ justifyContent: 'flex-start' }}>
+      <div className="w-full flex items-center justify-between" style={{ maxWidth: '27rem' }}>
+        <BrandLockup />
+        <LangThemeButtons />
+      </div>
+      <div className="dot-wave w-full" style={{ maxWidth: '27rem' }} aria-hidden="true" />
 
-            {/* Status Filter Tabs */}
-            <div className="flex items-center gap-1 rounded-xl bg-[#090909] p-1 border border-white/5 text-xs">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'active', label: 'Active' },
-                  { id: 'disabled', label: 'Disabled' },
-                  { id: 'expired', label: 'Expired' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                    statusFilter === tab.id
-                      ? 'bg-amber-500 text-black font-bold'
-                      : 'text-white/40 hover:text-white'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+      <div className="card auth-card flex flex-col items-center gap-4">
+        <h1 className="text-lg font-bold self-start">{t('subTitle')}</h1>
 
-            {/* Refresh Button */}
-            <button
-              onClick={fetchData}
-              disabled={isLoading}
-              title="Refresh data"
-              className="rounded-xl border border-white/5 bg-[#090909] p-2 text-white/40 hover:border-white/20 hover:text-white transition disabled:opacity-50"
-            >
-              <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin text-amber-500' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        {/* Configs List */}
-        {filteredConfigs.length > 0 ? (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {filteredConfigs.map((config) => (
-              <ConfigCard
-                key={config.id}
-                config={config}
-                serverIp={serverIp}
-                onOpenQr={(c) => setQrModalConfig(c)}
-                onOpenRenew={(c) => setRenewModalConfig(c)}
-                onOpenEdit={(c) => {
-                  setEditingConfig(c);
-                  setIsCreateOpen(true);
-                }}
-                onOpenProcessLogs={(c) => setProcessLogsConfig(c)}
-                onToggleStatus={handleToggleStatus}
-                onDelete={(id, remark) => setDeleteConfirm({ id, remark })}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-white/5 bg-[#0d0d0d] p-12 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/5 text-white/40 mb-4">
-              <Layers className="h-7 w-7" />
-            </div>
-            <h3 className="text-base font-medium text-white">No configurations found</h3>
-            <p className="text-xs text-white/40 mt-1 max-w-sm">
-              {searchQuery || statusFilter !== 'all'
-                ? 'No configurations matched the current filter or search query.'
-                : 'No configurations added yet. Click below to create your first AnyTLS configuration.'}
-            </p>
-            {!searchQuery && statusFilter === 'all' && (
-              <button
-                onClick={() => {
-                  setEditingConfig(null);
-                  setIsCreateOpen(true);
-                }}
-                className="mt-4 flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2 text-xs font-bold text-black transition"
-              >
-                <Plus className="h-4 w-4" />
-                <span>Create First Config</span>
+        {error && (
+          <div className="flex flex-col items-center gap-3 py-4 text-center">
+            <ShieldAlert size={32} style={{ color: 'var(--error)' }} />
+            <p className="font-semibold">{error === 'network' ? t('networkError') : t('subInvalid')}</p>
+            {error === 'network' && (
+              <button type="button" className="btn" onClick={() => void load()}>
+                <RefreshCw size={16} />
+                {t('retry')}
               </button>
             )}
           </div>
         )}
-      </main>
 
-      {/* Modals */}
-      <CreateEditModal
-        isOpen={isCreateOpen}
-        onClose={() => {
-          setIsCreateOpen(false);
-          setEditingConfig(null);
-        }}
-        onSubmit={handleSaveConfig}
-        editConfig={editingConfig}
-        existingPorts={existingPorts}
-      />
-
-      <QrCodeModal
-        isOpen={Boolean(qrModalConfig)}
-        onClose={() => setQrModalConfig(null)}
-        config={qrModalConfig}
-        serverIp={serverIp}
-      />
-
-      <RenewModal
-        isOpen={Boolean(renewModalConfig)}
-        onClose={() => setRenewModalConfig(null)}
-        config={renewModalConfig}
-        onRenew={handleRenew}
-      />
-
-      <ProcessLogsModal
-        isOpen={Boolean(processLogsConfig)}
-        onClose={() => setProcessLogsConfig(null)}
-        config={processLogsConfig}
-        serverIp={serverIp}
-      />
-
-      {!isStandalone && (
-        <InstallGuideModal
-          isOpen={isInstallGuideOpen}
-          onClose={() => setIsInstallGuideOpen(false)}
-          serverIp={serverIp}
-          panelPort={serverStatus?.panelPort || 3000}
-        />
-      )}
-
-      <ChangePasswordModal
-        isOpen={isChangePasswordOpen}
-        currentPort={serverStatus?.panelPort || 3000}
-        serverIp={serverIp || serverStatus?.serverIp || ''}
-        isStandalone={isStandalone}
-        onClose={() => setIsChangePasswordOpen(false)}
-        onSuccess={() => {
-          fetchData();
-          showToast('Panel settings updated');
-        }}
-      />
-
-      {/* Delete Confirmation Modal */}
-      {deleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#151515] p-6 shadow-2xl">
-            <div className="flex items-center gap-3 text-red-400 mb-3">
-              <AlertCircle className="h-6 w-6" />
-              <h3 className="font-medium text-white text-base">Confirm Delete Configuration</h3>
-            </div>
-            <p className="text-xs text-white/60 leading-relaxed">
-              Are you sure you want to delete configuration <strong className="text-white">"{deleteConfirm.remark}"</strong>? This action cannot be undone.
-            </p>
-            <div className="mt-5 flex items-center justify-end gap-2.5">
-              <button
-                onClick={() => setDeleteConfirm(null)}
-                className="rounded-xl border border-white/5 bg-white/5 px-4 py-2 text-xs font-medium text-white/70 hover:bg-white/10 hover:text-white transition"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleConfirmDelete}
-                className="rounded-xl bg-red-600 hover:bg-red-500 px-4 py-2 text-xs font-bold text-white transition"
-              >
-                Delete
-              </button>
-            </div>
+        {!info && !error && (
+          <div className="flex flex-col items-center gap-3 py-8" style={{ color: 'var(--muted)' }}>
+            <Loader2 size={28} className="spin" />
+            <p className="text-sm font-semibold">{t('loading')}</p>
           </div>
-        </div>
-      )}
-    </div>
+        )}
+
+        {info && (
+          <>
+            <div className="w-full flex items-center justify-between gap-2">
+              <span className="font-bold text-base truncate">{info.remark}</span>
+              <StatusBadge status={info.status} />
+            </div>
+
+            {qrDataUrl && (
+              <img
+                src={qrDataUrl}
+                alt={`QR ${info.remark}`}
+                width={210}
+                height={210}
+                className="rounded-2xl"
+                style={{ background: '#fff', padding: 8 }}
+              />
+            )}
+
+            <div className="w-full">
+              <span className="field-label">{t('subTraffic')}</span>
+              <TrafficBar usedBytes={info.trafficUsedBytes} limitGB={info.trafficLimitGB} />
+            </div>
+
+            <dl className="w-full grid grid-cols-2 gap-3 text-sm">
+              <div className="rounded-xl p-3" style={{ background: 'var(--surface2)' }}>
+                <dt className="text-xs font-bold mb-1" style={{ color: 'var(--muted)' }}>
+                  {t('subExpiry')}
+                </dt>
+                <dd>
+                  {info.daysRemaining === null || info.daysRemaining === undefined ? (
+                    t('noExpiry')
+                  ) : info.daysRemaining <= 0 ? (
+                    <span style={{ color: 'var(--error)', fontWeight: 700 }}>{t('expiredAgo')}</span>
+                  ) : (
+                    t('daysLeft', { days: formatNumber(info.daysRemaining, lang) })
+                  )}
+                  {info.expireAt && (
+                    <span className="block text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+                      {formatDate(info.expireAt, lang)}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              <div className="rounded-xl p-3" style={{ background: 'var(--surface2)' }}>
+                <dt className="text-xs font-bold mb-1" style={{ color: 'var(--muted)' }}>
+                  {t('subHost')}
+                </dt>
+                <dd className="mono text-xs break-all" dir="ltr" style={{ textAlign: 'start' }}>
+                  {info.host}:{info.port}
+                  {info.sni ? <span className="block" style={{ color: 'var(--muted)' }}>{info.sni}</span> : null}
+                </dd>
+              </div>
+            </dl>
+
+            <button type="button" className="btn btn-primary w-full" onClick={() => copyText(info.link)}>
+              <Link2 size={16} />
+              {t('subCopyLink')}
+            </button>
+            <div className="flex gap-2 w-full">
+              <button type="button" className="btn flex-1" onClick={() => void copyFormat('singbox')}>
+                <Copy size={15} />
+                {t('subCopySingBox')}
+              </button>
+              <button type="button" className="btn flex-1" onClick={() => void copyFormat('clash')}>
+                <Copy size={15} />
+                {t('subCopyClash')}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </main>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Root                                                                */
+/* ------------------------------------------------------------------ */
+
+export default function App() {
+  const subMatch = window.location.pathname.match(/^\/sub\/([^/]+)\/?$/);
+  return (
+    <UiProvider>
+      {subMatch ? <SubPage token={decodeURIComponent(subMatch[1])} /> : <PanelApp />}
+    </UiProvider>
   );
 }

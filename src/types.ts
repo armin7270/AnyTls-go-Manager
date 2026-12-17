@@ -1,3 +1,13 @@
+// Shared types mirroring the backend API contract.
+
+export type ConfigStatus = 'active' | 'disabled' | 'expired';
+export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
+
+export interface TrafficPoint {
+  t: string;
+  usedBytes: number;
+}
+
 export interface AnyTlsConfig {
   id: string;
   remark: string;
@@ -7,50 +17,183 @@ export interface AnyTlsConfig {
   trafficLimitGB: number; // 0 = unlimited
   trafficUsedBytes: number;
   expireDays: number; // 0 = unlimited
-  expireAt: string | null; // ISO date string or null
+  expireAt: string | null;
   createdAt: string;
-  status: 'active' | 'disabled' | 'expired';
+  status: ConfigStatus;
   insecure: boolean;
-  notes?: string;
-  processRunning?: boolean;
-  processPid?: number;
+  notes: string;
+  tags: string[];
+  subToken: string;
+  subUrlPath: string;
+  processRunning: boolean;
+  processPid: number | null;
+  processStatus: ProcessStatus;
+  processError: string | null;
+  trafficHistory: TrafficPoint[];
 }
 
-export interface ConfigProcessDetails {
-  binaryPath: string | null;
-  binaryExists: boolean;
-  status: 'running' | 'stopped' | 'failed';
-  pid?: number;
-  port: number;
-  isListening?: boolean;
-  listenDetails?: string;
-  startedAt?: string;
-  logs: string[];
-}
-
-export interface ServerStatus {
-  cpuUsage: number;
-  memoryUsedMB: number;
-  memoryTotalMB: number;
-  uptimeSeconds: number;
+export interface ConfigsResponse {
+  configs: AnyTlsConfig[];
   serverIp: string;
-  panelPort: number;
-  anytlsInstalled: boolean;
-  anytlsVersion: string;
-  activeConfigsCount: number;
-  totalConfigsCount: number;
-  osInfo: string;
-  isStandalone?: boolean;
+  publicHost: string;
+  binaryInstalled: boolean;
 }
 
-export interface AdminUser {
-  username: string;
-  isLoggedIn: boolean;
-  token?: string;
+export interface ConfigPayload {
+  remark: string;
+  port: number;
+  password: string;
+  sni: string;
+  trafficLimitGB: number;
+  expireDays: number;
+  insecure: boolean;
+  notes: string;
+  tags: string[];
+}
+
+export interface ToggleResponse {
+  status: ConfigStatus;
+  processStatus: ProcessStatus;
+  processError: string | null;
 }
 
 export interface RenewOptions {
   addDays: number;
   addTrafficGB: number;
   resetTraffic: boolean;
+}
+
+export interface RotateSubResponse {
+  subToken: string;
+  subUrlPath: string;
+}
+
+export interface BulkCreatePayload {
+  count: number;
+  remarkPrefix: string;
+  startPort?: number;
+  trafficLimitGB: number;
+  expireDays: number;
+  sni: string;
+  insecure: boolean;
+  tags: string[];
+  notes: string;
+}
+
+export interface BulkCreateResponse {
+  created: number | AnyTlsConfig[];
+  skipped: number | Array<{ remark?: string; port?: number; reason?: string }>;
+}
+
+export type BulkAction = 'enable' | 'disable' | 'delete' | 'renew';
+
+export interface ConfigProcessDetails {
+  binaryExists: boolean;
+  status: ProcessStatus | string;
+  pid: number | null;
+  port: number;
+  isListening: boolean;
+  listenDetails: string;
+  startedAt: string | null;
+  logs: string[];
+  error: string | null;
+}
+
+export interface TrafficAccounting {
+  enabled: boolean;
+  method: string;
+  lastSyncAt: string | null;
+  error: string | null;
+}
+
+export interface ServerWarnings {
+  expiringSoon: Array<{ id: string; remark: string; daysRemaining: number }>;
+  trafficHigh: Array<{ id: string; remark: string; percent: number }>;
+}
+
+export interface ServerStatus {
+  cpuUsage: number;
+  cpuReady: boolean;
+  memoryUsedMB: number;
+  memoryTotalMB: number;
+  diskUsedGB: number;
+  diskTotalGB: number;
+  netRxBps: number;
+  netTxBps: number;
+  uptimeSeconds: number;
+  serverIp: string;
+  publicHost: string;
+  panelPort: number;
+  anytlsInstalled: boolean;
+  anytlsVersion: string;
+  coreStatus: string;
+  activeConfigsCount: number;
+  totalConfigsCount: number;
+  osInfo: string;
+  isStandalone: boolean;
+  trafficAccounting: TrafficAccounting;
+  panelVersion: string;
+  settings?: { firewallAuto: boolean; trafficAccounting: boolean };
+  warnings: ServerWarnings;
+}
+
+export interface LoginResponse {
+  token: string;
+  username: string;
+  mustChangePassword: boolean;
+}
+
+export interface MeResponse {
+  isLoggedIn: boolean;
+  username: string;
+  panelPort: number;
+  mustChangePassword: boolean;
+}
+
+export interface SettingsUpdatePayload {
+  currentPassword: string;
+  newPassword?: string;
+  newPort?: number;
+  publicHost?: string;
+  firewallAuto?: boolean;
+  trafficAccounting?: boolean;
+}
+
+export interface SettingsUpdateResponse {
+  success: boolean;
+  portChanged: boolean;
+  newPort: number | null;
+  message: string;
+}
+
+export interface AuditEntry {
+  t: string;
+  action: string;
+  detail: string;
+}
+
+export interface UpdateCheckResponse {
+  panelVersion: string;
+  coreLatest?: string;
+  coreCurrent?: string;
+  panelLatest?: string;
+  error?: string;
+}
+
+export interface SystemInfo {
+  isStandalone: boolean;
+  panelVersion: string;
+}
+
+export interface SubInfo {
+  remark: string;
+  status: ConfigStatus | string;
+  trafficUsedBytes: number;
+  trafficLimitGB: number;
+  expireAt: string | null;
+  daysRemaining: number | null;
+  host: string;
+  port: number;
+  sni: string;
+  link: string;
 }

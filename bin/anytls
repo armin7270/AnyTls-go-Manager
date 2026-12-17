@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AnyTLS Manager CLI - Terminal Management Utility
+# TipsTopNetwork AnyTLS Panel - Terminal Management Utility
 # Usage: anytls
+# Panel fork: https://github.com/armin7270/AnyTls-go-Manager
 # ==============================================================================
 
 set -e
@@ -17,6 +18,8 @@ NC='\033[0m'
 PANEL_DIR="/opt/anytls-panel"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="anytls-panel"
+GITHUB_FORK="armin7270/AnyTls-go-Manager"
+BACKUP_ROOT="/opt/anytls-panel-backups"
 
 # Check root privilege
 if [ "$(id -u)" != "0" ]; then
@@ -25,29 +28,29 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 get_server_ip() {
-    local ip
+    local ip=""
     if [ -f "$CONFIG_FILE" ]; then
-        ip=$(grep -o '"serverIp": *"[^"]*"' "$CONFIG_FILE" | cut -d'"' -f4)
+        ip=$(grep -o '"serverIp": *"[^"]*"' "$CONFIG_FILE" | head -n 1 | cut -d'"' -f4 || true)
     fi
     if [ -z "$ip" ] || [ "$ip" = "127.0.0.1" ]; then
-        ip=$(curl -s -4 https://api.ipify.org 2>/dev/null || curl -s -4 https://icanhazip.com 2>/dev/null || hostname -I | awk '{print $1}')
+        ip=$(curl -s -4 --max-time 10 https://api.ipify.org 2>/dev/null || curl -s -4 --max-time 10 https://icanhazip.com 2>/dev/null || hostname -I | awk '{print $1}')
     fi
     echo "${ip:-127.0.0.1}"
 }
 
 get_panel_port() {
-    local port
+    local port=""
     if [ -f "$CONFIG_FILE" ]; then
-        port=$(grep -o '"panelPort": *[0-9]*' "$CONFIG_FILE" | awk '{print $2}')
+        port=$(grep -o '"panelPort": *[0-9]*' "$CONFIG_FILE" | head -n 1 | awk '{print $2}' || true)
     fi
     echo "${port:-3000}"
 }
 
 show_header() {
-    clear
+    clear || true
     echo -e "${CYAN}${BOLD}"
     echo "  ╔═══════════════════════════════════════════════════════════════╗"
-    echo "  ║                🚀 AnyTLS Management Console                   ║"
+    echo "  ║              TipsTopNetwork AnyTLS Panel                      ║"
     echo "  ║          Fast, Resilient AnyTLS Web Panel & Tunnels           ║"
     echo "  ╚═══════════════════════════════════════════════════════════════╝"
     echo -e "${NC}"
@@ -59,23 +62,23 @@ show_status() {
     local port=$(get_panel_port)
     local is_active=$(systemctl is-active ${SERVICE_NAME} 2>/dev/null || echo "inactive")
 
-    echo -e "${BOLD}📌 System Information:${NC}"
-    echo -e " • Service Status   : $([ "$is_active" = "active" ] && echo -e "${GREEN}● Active (Running)${NC}" || echo -e "${RED}● Inactive (Stopped)${NC}")"
-    echo -e " • Web Panel URL    : ${CYAN}http://${ip}:${port}${NC}"
-    echo -e " • Panel Directory  : ${PANEL_DIR}"
-    echo -e " • Binary Path      : $(which anytls-server 2>/dev/null || echo -e "${YELLOW}Not in PATH${NC}")"
+    echo -e "${BOLD}System Information:${NC}"
+    echo -e " - Service Status   : $([ "$is_active" = "active" ] && echo -e "${GREEN}● Active (Running)${NC}" || echo -e "${RED}● Inactive (Stopped)${NC}")"
+    echo -e " - Web Panel URL    : ${CYAN}http://${ip}:${port}${NC}"
+    echo -e " - Panel Directory  : ${PANEL_DIR}"
+    echo -e " - Binary Path      : $(command -v anytls-server 2>/dev/null || echo -e "${YELLOW}Not in PATH${NC}")"
 
     if [ -f "$CONFIG_FILE" ]; then
-        local user=$(grep -o '"username": *"[^"]*"' "$CONFIG_FILE" | head -n 1 | cut -d'"' -f4)
+        local user=$(grep -o '"username": *"[^"]*"' "$CONFIG_FILE" | head -n 1 | cut -d'"' -f4 || true)
         local cfg_count=$(grep -o '"id":' "$CONFIG_FILE" 2>/dev/null | wc -l || echo "0")
-        echo -e " • Admin Username   : ${YELLOW}${user:-admin}${NC}"
-        echo -e " • Total Configs    : ${BOLD}${cfg_count}${NC}"
+        echo -e " - Admin Username   : ${YELLOW}${user:-admin}${NC}"
+        echo -e " - Total Configs    : ${BOLD}${cfg_count}${NC}"
     fi
 
     echo ""
-    echo -e "${BOLD}🔍 Active AnyTLS Tunnels & Listening Ports:${NC}"
+    echo -e "${BOLD}Active AnyTLS Tunnels & Listening Ports:${NC}"
     echo -e "${DIM}---------------------------------------------------------------${NC}"
-    local listening=$(ss -lntp 2>/dev/null | grep -E "anytls|${port}" || true)
+    local listening=$(ss -lntp 2>/dev/null | grep -E "anytls|:${port} " || true)
     if [ -n "$listening" ]; then
         echo -e "${GREEN}${listening}${NC}"
     else
@@ -84,100 +87,119 @@ show_status() {
     echo -e "${DIM}---------------------------------------------------------------${NC}"
 
     echo ""
-    echo -e "${BOLD}⚙️  Running Processes:${NC}"
-    ps aux 2>/dev/null | grep -E "anytls-server|dist/server.cjs" | grep -v grep || echo -e "${YELLOW}No AnyTLS processes running.${NC}"
+    echo -e "${BOLD}Running Processes:${NC}"
+    # Mask config passwords: anytls-go receives them via -p in argv.
+    ps aux 2>/dev/null | grep -E "anytls-server|dist/server.cjs" | grep -v grep \
+        | sed -E 's/(-p )[^ ]+/\1******/g' || echo -e "${YELLOW}No AnyTLS processes running.${NC}"
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
 }
 
 restart_panel() {
     echo ""
-    echo -e "${CYAN}🔄 Restarting AnyTLS Panel and re-syncing all tunnel processes...${NC}"
+    echo -e "${CYAN}Restarting AnyTLS Panel and re-syncing all tunnel processes...${NC}"
     systemctl restart ${SERVICE_NAME}
     sleep 2
     if systemctl is-active --quiet ${SERVICE_NAME}; then
-        echo -e "${GREEN}✓ Panel restarted successfully!${NC}"
+        echo -e "${GREEN}Panel restarted successfully!${NC}"
         local port=$(get_panel_port)
         local ip=$(get_server_ip)
-        echo -e "🌐 Accessible at: ${CYAN}http://${ip}:${port}${NC}"
+        echo -e "Accessible at: ${CYAN}http://${ip}:${port}${NC}"
     else
-        echo -e "${RED}⚠️ Failed to start service. Checking logs...${NC}"
-        journalctl -u ${SERVICE_NAME} -n 15 --no-pager
+        echo -e "${RED}Failed to start service. Checking logs...${NC}"
+        journalctl -u ${SERVICE_NAME} -n 15 --no-pager || true
     fi
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
+}
+
+# Ask before killing anytls-server processes the panel may not own.
+confirm_kill_anytls_servers() {
+    if pgrep -x anytls-server >/dev/null 2>&1; then
+        echo -e "${YELLOW}Some anytls-server processes are still running.${NC}"
+        echo -e "They may belong to this panel or to something else on this server."
+        read -p "Kill ALL anytls-server processes? [y/N]: " KILL_CONFIRM || true
+        if [ "$KILL_CONFIRM" = "y" ] || [ "$KILL_CONFIRM" = "Y" ]; then
+            pkill -TERM -x anytls-server 2>/dev/null || true
+            sleep 1
+            pkill -9 -x anytls-server 2>/dev/null || true
+            echo -e "${GREEN}All anytls-server processes terminated.${NC}"
+        else
+            echo -e "${YELLOW}Left running anytls-server processes untouched.${NC}"
+        fi
+    fi
 }
 
 stop_panel() {
     echo ""
-    echo -e "${YELLOW}🛑 Stopping AnyTLS Panel and terminating all active tunnels...${NC}"
+    echo -e "${YELLOW}Stopping AnyTLS Panel service...${NC}"
     systemctl stop ${SERVICE_NAME} || true
-    pkill -9 anytls-server 2>/dev/null || true
-    echo -e "${GREEN}✓ Panel and all AnyTLS processes stopped.${NC}"
+    confirm_kill_anytls_servers
+    echo -e "${GREEN}Panel service stopped.${NC}"
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
 }
 
 start_panel() {
     echo ""
-    echo -e "${CYAN}▶️  Starting AnyTLS Panel...${NC}"
+    echo -e "${CYAN}Starting AnyTLS Panel...${NC}"
     systemctl start ${SERVICE_NAME}
     sleep 2
     if systemctl is-active --quiet ${SERVICE_NAME}; then
-        echo -e "${GREEN}✓ Panel is now running!${NC}"
+        echo -e "${GREEN}Panel is now running!${NC}"
         local port=$(get_panel_port)
         local ip=$(get_server_ip)
-        echo -e "🌐 Accessible at: ${CYAN}http://${ip}:${port}${NC}"
+        echo -e "Accessible at: ${CYAN}http://${ip}:${port}${NC}"
     else
-        echo -e "${RED}⚠️ Failed to start. Check logs for details.${NC}"
+        echo -e "${RED}Failed to start. Check logs for details.${NC}"
     fi
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
 }
 
 view_logs() {
     echo ""
-    echo -e "${CYAN}📋 Showing live AnyTLS Panel and process logs (Press Ctrl+C to exit)...${NC}"
+    echo -e "${CYAN}Showing live AnyTLS Panel and process logs (Press Ctrl+C to exit)...${NC}"
     sleep 1
     journalctl -u ${SERVICE_NAME} -f -n 50
 }
 
 change_credentials() {
     show_header
-    echo -e "${BOLD}🔑 Change Admin Password or Panel Port${NC}"
+    echo -e "${BOLD}Change Admin Password or Panel Port${NC}"
     echo -e "${DIM}---------------------------------------------------------------${NC}"
     local port=$(get_panel_port)
     local ip=$(get_server_ip)
     echo -e "Current Panel Port: ${YELLOW}${port}${NC}"
-    read -p "Enter new Panel Port (1-65535, press Enter to keep ${port}): " NEW_PORT
+    read -p "Enter new Panel Port (1-65535, press Enter to keep ${port}): " NEW_PORT || true
     NEW_PORT=${NEW_PORT:-$port}
 
-    # Validate port is a number
     if ! [[ "$NEW_PORT" =~ ^[0-9]+$ ]] || [ "$NEW_PORT" -lt 1 ] || [ "$NEW_PORT" -gt 65535 ]; then
         echo -e "${RED}[Error] Invalid port number: ${NEW_PORT}. Must be between 1 and 65535.${NC}"
         echo ""
-        read -p "Press Enter to return..."
+        read -p "Press Enter to return..." || true
         return
     fi
 
     echo ""
-    read -p "Enter new Admin Password (at least 6 characters, or press Enter to keep current): " NEW_PASS
+    read -s -p "Enter new Admin Password (at least 10 characters, or press Enter to keep current): " NEW_PASS || true
+    echo ""
 
-    if [ -n "$NEW_PASS" ] && [ "${#NEW_PASS}" -lt 6 ]; then
-        echo -e "${RED}[Error] Password must be at least 6 characters long.${NC}"
+    if [ -n "$NEW_PASS" ] && [ "${#NEW_PASS}" -lt 10 ]; then
+        echo -e "${RED}[Error] Password must be at least 10 characters long.${NC}"
         echo ""
-        read -p "Press Enter to return..."
+        read -p "Press Enter to return..." || true
         return
     fi
 
     if [ -n "$NEW_PASS" ] || [ "$NEW_PORT" != "$port" ]; then
-        cd "${PANEL_DIR}"
-        node -e '
+        # scrypt hashing identical to server/core.ts; password via env, not argv.
+        NEW_PORT="$NEW_PORT" NEW_PASS="$NEW_PASS" node -e '
         const fs = require("fs");
         const crypto = require("crypto");
         const file = process.argv[1];
-        const newPort = parseInt(process.argv[2], 10);
-        const newPass = process.argv[3];
+        const newPort = parseInt(process.env.NEW_PORT, 10);
+        const newPass = process.env.NEW_PASS || "";
 
         if (!fs.existsSync(file)) {
             console.error("Config file not found: " + file);
@@ -190,20 +212,29 @@ change_credentials() {
             data.panelPort = newPort;
         }
 
-        if (newPass && newPass.length >= 6) {
-            const salt = crypto.randomBytes(16).toString("hex");
-            // Must use pbkdf2Sync matching server.ts hashPassword!
-            const hash = crypto.pbkdf2Sync(newPass, salt, 10000, 64, "sha512").toString("hex");
-            data.admin.passwordHash = hash;
-            data.admin.salt = salt;
+        if (newPass) {
+            if (newPass.length < 10) {
+                console.error("Password must be at least 10 characters");
+                process.exit(1);
+            }
+            const salt = crypto.randomBytes(16);
+            const hash = crypto.scryptSync(newPass, salt, 64, {
+                N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024,
+            });
+            data.admin.passwordHash = hash.toString("hex");
+            data.admin.salt = salt.toString("hex");
+            data.admin.passwordAlgo = "scrypt";
+            data.admin.mustChangePassword = false;
             delete data.admin.password;
         }
 
-        fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
+        const tmp = file + ".tmp-" + process.pid;
+        fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
+        fs.renameSync(tmp, file);
+        fs.chmodSync(file, 0o600);
         console.log("Config updated successfully");
-        ' "$CONFIG_FILE" "$NEW_PORT" "$NEW_PASS"
+        ' "$CONFIG_FILE"
 
-        # If port changed, update systemd service file and UFW firewall
         if [ "$NEW_PORT" != "$port" ]; then
             local SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
             if [ -f "$SERVICE_FILE" ]; then
@@ -221,46 +252,76 @@ change_credentials() {
         fi
 
         echo ""
-        echo -e "${GREEN}✓ Credentials and settings updated successfully!${NC}"
+        echo -e "${GREEN}Credentials and settings updated successfully!${NC}"
         echo -e "${CYAN}Restarting AnyTLS Panel service on port ${NEW_PORT}...${NC}"
         systemctl restart ${SERVICE_NAME}
         sleep 2
 
         if systemctl is-active --quiet ${SERVICE_NAME}; then
-            echo -e "${GREEN}✓ Panel restarted and running!${NC}"
-            echo -e "${BOLD}🌐 Web Panel URL:${NC} ${CYAN}${BOLD}http://${ip}:${NEW_PORT}${NC}"
+            echo -e "${GREEN}Panel restarted and running!${NC}"
+            echo -e "${BOLD}Web Panel URL:${NC} ${CYAN}${BOLD}http://${ip}:${NEW_PORT}${NC}"
         else
-            echo -e "${YELLOW}⚠️ Panel service restarting. Checking logs...${NC}"
-            journalctl -u ${SERVICE_NAME} -n 10 --no-pager
+            echo -e "${YELLOW}Panel service restarting. Checking logs...${NC}"
+            journalctl -u ${SERVICE_NAME} -n 10 --no-pager || true
         fi
     else
         echo "No changes made."
     fi
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
+}
+
+# Full backup of data + code into $BACKUP_ROOT/<timestamp>. Echoes the path.
+create_backup() {
+    local stamp=$(date +%Y%m%d%H%M%S)
+    local dest="${BACKUP_ROOT}/${stamp}"
+    mkdir -p "$dest"
+    chmod 700 "$BACKUP_ROOT" "$dest" 2>/dev/null || true
+    if [ -d "${PANEL_DIR}/data" ]; then
+        cp -a "${PANEL_DIR}/data" "${dest}/data"
+        chmod 700 "${dest}/data" 2>/dev/null || true
+        [ -f "${dest}/data/config.json" ] && chmod 600 "${dest}/data/config.json" || true
+    fi
+    if [ -d "${PANEL_DIR}" ]; then
+        (cd "${PANEL_DIR}" && tar --exclude=node_modules --exclude=dist --exclude=data --exclude=.git -czf "${dest}/code.tar.gz" .)
+        chmod 600 "${dest}/code.tar.gz" 2>/dev/null || true
+    fi
+    echo "$dest"
+}
+
+backup_data() {
+    show_header
+    echo -e "${CYAN}Creating backup of panel data and code...${NC}"
+    local dest=$(create_backup)
+    echo -e "${GREEN}Backup created:${NC} ${BOLD}${dest}${NC}"
+    echo -e " - Data: ${dest}/data (config.json mode 600)"
+    echo -e " - Code: ${dest}/code.tar.gz"
+    echo ""
+    read -p "Press Enter to return to menu..." || true
 }
 
 update_panel() {
     show_header
-    echo -e "${CYAN}🚀 Updating AnyTLS Panel to the latest release...${NC}"
+    echo -e "${CYAN}Updating TipsTopNetwork AnyTLS Panel from https://github.com/${GITHUB_FORK} ...${NC}"
+
+    local backup_dir=$(create_backup)
+    echo -e "${GREEN}Pre-update backup:${NC} ${backup_dir}"
+    echo -e "${DIM}Rollback later with menu option [9] if anything goes wrong.${NC}"
 
     cd "${PANEL_DIR}"
     if [ -d "${PANEL_DIR}/.git" ]; then
-        echo "Pulling latest changes from git..."
-        git fetch --all
-        git reset --hard origin/main || git pull origin main || true
+        echo "Pulling latest changes from the fork..."
+        git remote set-url origin "https://github.com/${GITHUB_FORK}.git" 2>/dev/null \
+            || git remote add origin "https://github.com/${GITHUB_FORK}.git"
+        git fetch origin main
+        git reset --hard origin/main
     else
-        echo -e "Enter your GitHub repository (or leave empty to skip git pull):"
-        read -p "GitHub Repo: " REPO_INPUT
-        if [ -n "$REPO_INPUT" ]; then
-            CLEAN_REPO=$(echo "$REPO_INPUT" | sed -E 's#^https?://github.com/##' | sed -E 's#\.git$##')
-            rm -rf /tmp/anytls-up
-            if git clone --depth 1 "https://github.com/${CLEAN_REPO}.git" /tmp/anytls-up; then
-                cp -r /tmp/anytls-up/* "${PANEL_DIR}/" 2>/dev/null || true
-                cp /tmp/anytls-up/.env* "${PANEL_DIR}/" 2>/dev/null || true
-                rm -rf /tmp/anytls-up
-            fi
-        fi
+        echo "No .git directory; cloning the fork and copying files (data preserved)..."
+        rm -rf /tmp/anytls-up
+        git clone --depth 1 "https://github.com/${GITHUB_FORK}.git" /tmp/anytls-up
+        (cd /tmp/anytls-up && tar --exclude=./data --exclude=./node_modules --exclude=./dist --exclude=./.git -cf - .) \
+            | (cd "${PANEL_DIR}" && tar -xf -)
+        rm -rf /tmp/anytls-up
     fi
 
     # Refresh CLI tool
@@ -269,8 +330,12 @@ update_panel() {
         chmod +x /usr/local/bin/anytls
     fi
 
-    echo "Installing any new dependencies..."
-    npm install
+    echo "Installing dependencies..."
+    if [ -f package-lock.json ]; then
+        npm ci
+    else
+        npm install
+    fi
 
     echo "Compiling latest production build..."
     npm run build
@@ -278,21 +343,109 @@ update_panel() {
     echo "Restarting service..."
     systemctl restart ${SERVICE_NAME}
     sleep 2
-    echo -e "${GREEN}✓ AnyTLS Panel updated successfully!${NC}"
+    if systemctl is-active --quiet ${SERVICE_NAME}; then
+        echo -e "${GREEN}AnyTLS Panel updated successfully!${NC}"
+    else
+        echo -e "${RED}Panel did not start after update. Roll back with option [9] (backup: ${backup_dir}).${NC}"
+        journalctl -u ${SERVICE_NAME} -n 15 --no-pager || true
+    fi
     echo ""
-    read -p "Press Enter to return to menu..."
+    read -p "Press Enter to return to menu..." || true
+}
+
+rollback_panel() {
+    show_header
+    echo -e "${BOLD}Rollback Panel to a Previous Backup${NC}"
+    echo -e "${DIM}---------------------------------------------------------------${NC}"
+    if [ ! -d "$BACKUP_ROOT" ] || [ -z "$(ls -A "$BACKUP_ROOT" 2>/dev/null)" ]; then
+        echo -e "${YELLOW}No backups found in ${BACKUP_ROOT}.${NC}"
+        echo ""
+        read -p "Press Enter to return..." || true
+        return
+    fi
+
+    echo "Available backups (newest last):"
+    ls -1 "$BACKUP_ROOT" | sed 's/^/ - /'
+    echo ""
+    local latest=$(ls -1 "$BACKUP_ROOT" | tail -n 1)
+    read -p "Backup to restore [default: ${latest}]: " CHOICE || true
+    CHOICE=${CHOICE:-$latest}
+    local src="${BACKUP_ROOT}/${CHOICE}"
+    if [ ! -d "$src" ]; then
+        echo -e "${RED}[Error] Backup not found: ${src}${NC}"
+        echo ""
+        read -p "Press Enter to return..." || true
+        return
+    fi
+
+    read -p "Restore code from ${CHOICE}? Data is kept unless you choose otherwise. [y/N]: " CONFIRM || true
+    if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
+        echo "Rollback cancelled."
+        echo ""
+        read -p "Press Enter to return..." || true
+        return
+    fi
+
+    # Safety backup of the current state first.
+    local safety=$(create_backup)
+    echo -e "${GREEN}Current state backed up to:${NC} ${safety}"
+
+    systemctl stop ${SERVICE_NAME} || true
+
+    if [ -f "${src}/code.tar.gz" ]; then
+        echo "Restoring code..."
+        tar -xzf "${src}/code.tar.gz" -C "${PANEL_DIR}"
+    fi
+
+    if [ -d "${src}/data" ]; then
+        read -p "Also restore DATA (configs/credentials) from this backup? [y/N]: " DATA_CONFIRM || true
+        if [ "$DATA_CONFIRM" = "y" ] || [ "$DATA_CONFIRM" = "Y" ]; then
+            echo "Restoring data..."
+            rm -rf "${PANEL_DIR}/data"
+            cp -a "${src}/data" "${PANEL_DIR}/data"
+            chmod 700 "${PANEL_DIR}/data"
+            [ -f "${PANEL_DIR}/data/config.json" ] && chmod 600 "${PANEL_DIR}/data/config.json" || true
+        else
+            echo "Data kept as-is."
+        fi
+    fi
+
+    cd "${PANEL_DIR}"
+    echo "Installing dependencies and rebuilding..."
+    if [ -f package-lock.json ]; then
+        npm ci
+    else
+        npm install
+    fi
+    npm run build
+
+    if [ -f "${PANEL_DIR}/bin/anytls" ]; then
+        cp "${PANEL_DIR}/bin/anytls" /usr/local/bin/anytls
+        chmod +x /usr/local/bin/anytls
+    fi
+
+    systemctl restart ${SERVICE_NAME}
+    sleep 2
+    if systemctl is-active --quiet ${SERVICE_NAME}; then
+        echo -e "${GREEN}Rollback complete. Panel is running.${NC}"
+    else
+        echo -e "${RED}Panel did not start after rollback. Check logs.${NC}"
+        journalctl -u ${SERVICE_NAME} -n 15 --no-pager || true
+    fi
+    echo ""
+    read -p "Press Enter to return to menu..." || true
 }
 
 uninstall_panel() {
     show_header
-    echo -e "${RED}${BOLD}⚠️  WARNING: UNINSTALL ANYTLS PANEL & ALL TUNNELS${NC}"
+    echo -e "${RED}${BOLD}WARNING: UNINSTALL ANYTLS PANEL & ALL TUNNELS${NC}"
     echo -e "This will permanently:"
     echo -e " 1. Stop and disable the anytls-panel systemd service"
-    echo -e " 2. Terminate all active anytls-server processes"
-    echo -e " 3. Delete the panel directory: ${PANEL_DIR}"
-    echo -e " 4. Remove /usr/local/bin/anytls-server, /usr/local/bin/anytls-client and /usr/local/bin/anytls"
+    echo -e " 2. Delete the panel directory: ${PANEL_DIR}"
+    echo -e " 3. Remove /usr/local/bin/anytls-server, /usr/local/bin/anytls-client and /usr/local/bin/anytls"
+    echo -e "Backups in ${BACKUP_ROOT} are kept."
     echo ""
-    read -p "Are you ABSOLUTELY sure you want to uninstall? (type 'yes' to confirm): " CONFIRM
+    read -p "Are you ABSOLUTELY sure you want to uninstall? (type 'yes' to confirm): " CONFIRM || true
 
     if [ "$CONFIRM" = "yes" ] || [ "$CONFIRM" = "YES" ]; then
         echo ""
@@ -302,15 +455,14 @@ uninstall_panel() {
         rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
         systemctl daemon-reload
 
-        echo -e "${CYAN}Terminating any lingering AnyTLS processes...${NC}"
-        pkill -9 anytls-server 2>/dev/null || true
+        confirm_kill_anytls_servers
 
         echo -e "${CYAN}Removing panel files and binaries...${NC}"
         rm -rf "${PANEL_DIR}"
         rm -f /usr/local/bin/anytls-server /usr/local/bin/anytls-client /usr/local/bin/anytls
 
         echo -e "${GREEN}${BOLD}================================================================${NC}"
-        echo -e "${GREEN}${BOLD}  ✓ AnyTLS Panel and all related binaries uninstalled cleanly.  ${NC}"
+        echo -e "${GREEN}${BOLD}  AnyTLS Panel and all related binaries uninstalled cleanly.   ${NC}"
         echo -e "${GREEN}${BOLD}================================================================${NC}"
         exit 0
     else
@@ -328,17 +480,19 @@ main_menu() {
 
         echo -e " Panel URL: ${CYAN}http://${ip}:${port}${NC} | Status: $([ "$is_active" = "active" ] && echo -e "${GREEN}Running${NC}" || echo -e "${RED}Stopped${NC}")"
         echo -e "${DIM}─────────────────────────────────────────────────────────────────${NC}"
-        echo -e "  ${BOLD}[1]${NC} 🔍 Status & Live AnyTLS Port Monitoring"
-        echo -e "  ${BOLD}[2]${NC} 🔄 Restart Panel & Re-sync All AnyTLS Processes"
-        echo -e "  ${BOLD}[3]${NC} 🛑 Stop Panel & All AnyTLS Processes"
-        echo -e "  ${BOLD}[4]${NC} ▶️  Start Panel"
-        echo -e "  ${BOLD}[5]${NC} 📋 View Live Logs (Panel & AnyTLS Tunnels)"
-        echo -e "  ${BOLD}[6]${NC} 🔑 View / Change Admin Password & Port"
-        echo -e "  ${BOLD}[7]${NC} 🚀 Update Panel to Latest Version"
-        echo -e "  ${BOLD}[8]${NC} 🗑️  Uninstall / Completely Remove AnyTLS & Panel"
-        echo -e "  ${BOLD}[0]${NC} 🚪 Exit"
+        echo -e "  ${BOLD}[1]${NC} Status & Live AnyTLS Port Monitoring"
+        echo -e "  ${BOLD}[2]${NC} Restart Panel & Re-sync All AnyTLS Processes"
+        echo -e "  ${BOLD}[3]${NC} Stop Panel"
+        echo -e "  ${BOLD}[4]${NC} Start Panel"
+        echo -e "  ${BOLD}[5]${NC} View Live Logs (Panel & AnyTLS Tunnels)"
+        echo -e "  ${BOLD}[6]${NC} Change Admin Password & Port"
+        echo -e "  ${BOLD}[7]${NC} Update Panel (with backup)"
+        echo -e "  ${BOLD}[8]${NC} Backup Data & Code"
+        echo -e "  ${BOLD}[9]${NC} Rollback to a Previous Backup"
+        echo -e "  ${BOLD}[10]${NC} Uninstall / Completely Remove AnyTLS & Panel"
+        echo -e "  ${BOLD}[0]${NC} Exit"
         echo -e "${DIM}─────────────────────────────────────────────────────────────────${NC}"
-        read -p "Select an option [0-8]: " choice
+        read -p "Select an option [0-10]: " choice || exit 0
 
         case "$choice" in
             1) show_status ;;
@@ -348,8 +502,10 @@ main_menu() {
             5) view_logs ;;
             6) change_credentials ;;
             7) update_panel ;;
-            8) uninstall_panel ;;
-            0) clear; exit 0 ;;
+            8) backup_data ;;
+            9) rollback_panel ;;
+            10) uninstall_panel ;;
+            0) clear || true; exit 0 ;;
             *) echo -e "${RED}Invalid choice!${NC}"; sleep 1 ;;
         esac
     done
