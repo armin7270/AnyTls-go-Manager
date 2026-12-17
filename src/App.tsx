@@ -1115,6 +1115,65 @@ function PanelCertField({ ssl }: { ssl?: SslState }) {
   );
 }
 
+function Hy2OptionsField({
+  obfsEnabled, setObfsEnabled, obfsPassword, setObfsPassword,
+  portHopping, setPortHopping, portRangeEnd, setPortRangeEnd,
+  hopInterval, setHopInterval, basePort, simple,
+}: {
+  obfsEnabled: boolean; setObfsEnabled: (v: boolean) => void;
+  obfsPassword: string; setObfsPassword: (v: string) => void;
+  portHopping: boolean; setPortHopping: (v: boolean) => void;
+  portRangeEnd: string; setPortRangeEnd: (v: string) => void;
+  hopInterval: string; setHopInterval: (v: string) => void;
+  basePort: string;
+  simple?: boolean;
+}) {
+  const { t } = useUi();
+  const toggle = (checked: boolean, onChange: (v: boolean) => void, label: string, hint: string) => (
+    <div className="rounded-xl p-3 flex flex-col gap-2" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
+      <label className="flex items-center gap-2 cursor-pointer w-fit">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)}
+          style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
+        <span className="font-bold text-sm">{label}</span>
+      </label>
+      <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{hint}</span>
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-3">
+      {toggle(obfsEnabled, setObfsEnabled, t('obfsSalamander'), t('obfsHint'))}
+      {obfsEnabled && !simple && (
+        <Field label={t('obfsPasswordField')}>
+          <span className="flex gap-2">
+            <input className="input mono" dir="ltr" value={obfsPassword} onChange={(e) => setObfsPassword(e.target.value)} />
+            <button type="button" className="btn btn-sm" onClick={() => setObfsPassword(generateRandomPassword(24))}>
+              <Dices size={15} />
+              {t('generatePassword')}
+            </button>
+          </span>
+        </Field>
+      )}
+      {toggle(portHopping, (v) => {
+        setPortHopping(v);
+        if (v && !portRangeEnd) {
+          const base = Number(basePort);
+          if (Number.isInteger(base) && base > 0) setPortRangeEnd(String(Math.min(base + 99, 65535)));
+        }
+      }, t('portHopping'), t('portHoppingHint'))}
+      {portHopping && !simple && (
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('portRangeEndField')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={portRangeEnd} onChange={(e) => setPortRangeEnd(e.target.value)} />
+          </Field>
+          <Field label={t('hopIntervalField')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={hopInterval} onChange={(e) => setHopInterval(e.target.value)} />
+          </Field>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ConfigFormModal({
   editing,
   configs,
@@ -1146,6 +1205,15 @@ function ConfigFormModal({
   const [serverError, setServerError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmConvert, setConfirmConvert] = useState(false);
+  const [obfsEnabled, setObfsEnabled] = useState(editing ? Boolean(editing.obfsPassword) : true);
+  const [obfsPassword, setObfsPassword] = useState(editing?.obfsPassword ?? generateRandomPassword(24));
+  const [portHopping, setPortHopping] = useState(editing ? Boolean(editing.portRangeEnd) : true);
+  const [portRangeEnd, setPortRangeEnd] = useState(
+    editing?.portRangeEnd
+      ? String(editing.portRangeEnd)
+      : String(Math.min((editing?.port ?? Number(port) ?? 20000) + 99, 65535)),
+  );
+  const [hopInterval, setHopInterval] = useState(String(editing?.hopIntervalSec ?? 30));
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
 
   const applyTemplate = (d: number, gb: number) => {
@@ -1188,6 +1256,14 @@ function ConfigFormModal({
       notes: notes.trim(),
       tags: parseTags(tags),
       confirmProtocolChange: converting ? confirmConvert : undefined,
+      obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
+      obfsPassword: protocol === 'hysteria2' && obfsEnabled ? obfsPassword : undefined,
+      portHopping: protocol === 'hysteria2' ? portHopping : undefined,
+      portRangeEnd:
+        protocol === 'hysteria2' && portHopping
+          ? Number(portRangeEnd) || Math.min(portNum + 99, 65535)
+          : undefined,
+      hopIntervalSec: protocol === 'hysteria2' ? Number(hopInterval) || 30 : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1297,6 +1373,16 @@ function ConfigFormModal({
           </Field>
         </div>
 
+        {protocol === 'hysteria2' && (
+          <Hy2OptionsField
+            obfsEnabled={obfsEnabled} setObfsEnabled={setObfsEnabled}
+            obfsPassword={obfsPassword} setObfsPassword={setObfsPassword}
+            portHopping={portHopping} setPortHopping={setPortHopping}
+            portRangeEnd={portRangeEnd} setPortRangeEnd={setPortRangeEnd}
+            hopInterval={hopInterval} setHopInterval={setHopInterval}
+            basePort={port}
+          />
+        )}
         <InsecureField insecure={insecure} setInsecure={setInsecure} />
 
         {serverError && (
@@ -1337,6 +1423,8 @@ function BulkCreateModal({
   const [sni, setSni] = useState(DEFAULT_SNI);
   const [sniList, setSniList] = useState<string[]>([DEFAULT_SNI]);
   const [insecure, setInsecure] = useState(true);
+  const [obfsEnabled, setObfsEnabled] = useState(true);
+  const [portHopping, setPortHopping] = useState(true);
   const [tags, setTags] = useState('');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
@@ -1369,6 +1457,9 @@ function BulkCreateModal({
             ? []
             : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
         insecure,
+        obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
+        portHopping: protocol === 'hysteria2' ? portHopping : undefined,
+        hopIntervalSec: protocol === 'hysteria2' ? 30 : undefined,
         tags: parseTags(tags),
         notes: notes.trim(),
       });
@@ -1431,6 +1522,17 @@ function BulkCreateModal({
             <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
         </div>
+        {protocol === 'hysteria2' && (
+          <Hy2OptionsField
+            obfsEnabled={obfsEnabled} setObfsEnabled={setObfsEnabled}
+            obfsPassword="" setObfsPassword={() => {}}
+            portHopping={portHopping} setPortHopping={setPortHopping}
+            portRangeEnd="" setPortRangeEnd={() => {}}
+            hopInterval="30" setHopInterval={() => {}}
+            basePort={startPort || '8443'}
+            simple
+          />
+        )}
         <InsecureField insecure={insecure} setInsecure={setInsecure} />
         {error && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
@@ -3575,7 +3677,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.3';
+    : 'v1.1.4';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
