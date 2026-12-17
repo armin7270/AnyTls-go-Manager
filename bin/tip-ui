@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.2.0"
+TIP_UI_VERSION="1.2.1"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -68,7 +68,7 @@ EN=(
  [reset_settings]="Reset panel settings" [set_port]="Change panel port"
  [view_settings]="View current settings & panel link"
  [start]="Start panel" [stop]="Stop panel" [restart]="Restart panel & processes"
- [restart_tunnels]="Restart tunnel processes only (AnyTLS/Hysteria2/SSH)" [status]="Panel & process status"
+ [restart_tunnels]="Restart tunnel processes only (AnyTLS/Hysteria2/TUIC/SSH)" [status]="Panel & process status"
  [logs]="Logs management" [enable]="Enable autostart" [disable]="Disable autostart"
  [ssl]="SSL & domain management (HTTPS)" [ssl_cf]="SSL certificate via Cloudflare DNS"
  [iplimit]="IP limit & Fail2ban" [firewall]="Firewall management (ufw)"
@@ -120,7 +120,8 @@ if (op === "getNested") {
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
 if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && ["ssh","vless","vless-ws","vless-grpc","vmess","trojan","ss2022"].includes(c.protocol) && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
 if (op === "sshusers") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "ssh").map(c => (c.sshUsername || "-") + " :" + c.port + " " + c.status).join("\n")); process.exit(0); }
-if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
+if (op === "hy2ports" || op === "udpports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && (c.protocol === "hysteria2" || c.protocol === "tuic") && Number.isInteger(c.port)).map(c => c.protocol === "hysteria2" && c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
+if (op === "tuicports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "tuic" && Number.isInteger(c.port)).map(c => c.port + "/udp " + (c.tuicCongestion || "bbr") + " " + c.status).join("\n")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
 if (op === "setPort") data.panelPort = parseInt(process.env.TIP_VALUE, 10);
 else if (op === "setBasePath") data.panelBasePath = process.env.TIP_VALUE || "";
@@ -593,12 +594,13 @@ show_status() {
   echo " - sing-box core: $(sing-box version 2>/dev/null | head -1 || echo missing)"
   echo " - SSH engine (sshd): $([ -x /usr/sbin/sshd ] && /usr/sbin/sshd -V 2>&1 | head -1 || echo missing)"
   echo " - SSH tunnel accounts (no shell):"; cfg_node sshusers 2>/dev/null | sed 's/^/   /' || true
+  echo " - TUIC configs (UDP/QUIC, sing-box):"; cfg_node tuicports 2>/dev/null | sed 's/^/   /' || true
   echo ""
   systemctl status "$SERVICE_NAME" --no-pager -l 2>/dev/null | head -20 || true
   echo ""
   echo -e "${BOLD}$(fa_en "پورت‌های در حال گوش‌دادن" "Listening ports"):${NC}"
   ss -lntp 2>/dev/null | grep -E "anytls|sshd|xray|sing-box|node|:$(panel_port) " || true
-  ss -lnup 2>/dev/null | grep -E "hysteria" || echo "-"
+  ss -lnup 2>/dev/null | grep -E "hysteria|sing-box" || echo "-"
   echo ""
   echo -e "${BOLD}$(fa_en "پروسس‌ها (رمز ماسک شده)" "Processes (passwords masked)"):${NC}"
   ps aux 2>/dev/null | grep -E "anytls-server|hysteria|sshd|xray|sing-box|dist/server.cjs" | grep -v grep \
@@ -1061,7 +1063,7 @@ firewall_menu() {
     echo "  5. $(fa_en "فعال‌کردن فایروال" "Enable firewall")"
     echo "  6. $(fa_en "غیرفعال‌کردن فایروال" "Disable firewall")"
     echo "  7. $(fa_en "وضعیت فایروال" "Firewall status")"
-    echo "  8. $(fa_en "بازکردن پورت‌های UDP کانفیگ‌های Hysteria2" "Open UDP ports of Hysteria2 configs")"
+    echo "  8. $(fa_en "بازکردن پورت‌های UDP کانفیگ‌های Hysteria2 و TUIC" "Open UDP ports of Hysteria2/TUIC configs")"
     echo "  9. $(fa_en "بازکردن پورت‌های TCP کانفیگ‌های SSH" "Open TCP ports of SSH/Xray configs")"
     echo "  0. $(fa_en "برگشت" "Back")"
     local c="" ports="" num=""
@@ -1091,8 +1093,8 @@ firewall_menu() {
       6) confirm "$(fa_en "فایروال غیرفعال شود؟" "Disable firewall?") [y/N]" && ufw disable || true; pause ;;
       7) ufw status verbose 2>/dev/null || echo "-"; pause ;;
       8)
-        ports="$(cfg_node hy2ports 2>/dev/null || true)"
-        if [ -z "$ports" ]; then echo -e "${YELLOW}$(fa_en "کانفیگ Hysteria2 پیدا نشد." "No Hysteria2 configs found.")${NC}"; pause
+        ports="$(cfg_node udpports 2>/dev/null || true)"
+        if [ -z "$ports" ]; then echo -e "${YELLOW}$(fa_en "کانفیگ Hysteria2 یا TUIC پیدا نشد." "No Hysteria2/TUIC configs found.")${NC}"; pause
         elif confirm "$(fa_en "پورت‌های UDP باز شوند؟" "Open UDP ports?") ${ports} [y/N]"; then
           for p in $ports; do ufw allow "${p}/udp"; done
           echo -e "${YELLOW}$(fa_en "در فایروال پنل ارائه‌دهنده هم همین پورت‌های UDP را باز کنید." "Also open these UDP ports in the provider firewall.")${NC}"

@@ -6,11 +6,11 @@
 
 import type { AnyTlsConfig, ConfigProtocol, ConfigStatus } from '../types';
 
-export const ALL_PROTOCOLS: ConfigProtocol[] = ['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2'];
+export const ALL_PROTOCOLS: ConfigProtocol[] = ['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2', 'tuic'];
 
 /** Display order inside a profile: TCP first (AnyTLS default), then UDP. */
 export function protocolRank(p: ConfigProtocol | undefined): number {
-  return p === 'vless' ? 1 : p === 'vless-ws' ? 2 : p === 'vless-grpc' ? 3 : p === 'vmess' ? 4 : p === 'trojan' ? 5 : p === 'ss2022' ? 6 : p === 'ssh' ? 7 : p === 'hysteria2' ? 8 : 0;
+  return p === 'vless' ? 1 : p === 'vless-ws' ? 2 : p === 'vless-grpc' ? 3 : p === 'vmess' ? 4 : p === 'trojan' ? 5 : p === 'ss2022' ? 6 : p === 'ssh' ? 7 : p === 'hysteria2' ? 8 : p === 'tuic' ? 9 : 0;
 }
 
 export function protocolOf(c: Pick<AnyTlsConfig, 'protocol'>): ConfigProtocol {

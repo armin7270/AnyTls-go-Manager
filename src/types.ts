@@ -2,7 +2,8 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic';
+export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';
 
@@ -88,6 +89,8 @@ export interface AnyTlsConfig {
   realityShortId?: string;
   wsPath?: string;
   grpcServiceName?: string;
+  tuicUuid?: string;
+  tuicCongestion?: TuicCongestion;
 }
 
 export interface SslState {
@@ -168,6 +171,8 @@ export interface ConfigPayload {
   portHopping?: boolean;
   portRangeEnd?: number;
   hopIntervalSec?: number;
+  tuicUuid?: string;
+  tuicCongestion?: TuicCongestion;
 }
 
 export interface ToggleResponse {
@@ -203,6 +208,7 @@ export interface BulkCreatePayload {
   portHopping?: boolean;
   hopIntervalSec?: number;
   tlsSource?: TlsSource;
+  tuicCongestion?: TuicCongestion;
 }
 
 export interface BulkCreateResponse {
@@ -371,6 +377,7 @@ export interface SubInfo {
     sni: string;
     certMode?: string;
     tlsSource?: TlsSource;
+    tuicCongestion?: TuicCongestion;
   }>;
 }
 

@@ -194,6 +194,16 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     const userinfo = btoa(`2022-blake3-aes-128-gcm:${config.password}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     return `ss://${userinfo}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
   }
+  if (config.protocol === 'tuic') {
+    const q = new URLSearchParams({ alpn: 'h3', congestion_control: config.tuicCongestion || 'bbr', udp_relay_mode: 'native' });
+    if (config.sni) q.set('sni', config.sni);
+    if (effectiveCertPin(config)) {
+      q.set('pinSHA256', effectiveCertPin(config) as string);
+      q.set('insecure', '1');
+      q.set('allow_insecure', '1');
+    }
+    return `tuic://${encodeURIComponent(config.tuicUuid || '')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
     if (config.sni) query.set('sni', config.sni);
@@ -283,6 +293,24 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
               utls: { enabled: true, fingerprint: 'chrome' },
               reality: { enabled: true, public_key: config.realityPublicKey || '', short_id: config.realityShortId || '' } },
             domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'tuic') {
+        return [
+          {
+            type: 'tuic', tag: 'proxy', server: cleanHost, server_port: config.port,
+            uuid: config.tuicUuid || '', password: config.password,
+            congestion_control: config.tuicCongestion || 'bbr',
+            udp_relay_mode: 'native', zero_rtt_handshake: false, heartbeat: '10s',
+            tls: {
+              enabled: true,
+              ...(config.sni ? { server_name: config.sni } : {}),
+              alpn: ['h3'],
+              insecure: config.tlsSource === 'panel' ? false : Boolean(effectiveCertPin(config)),
+            },
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+          },
           { type: 'direct', tag: 'direct' },
         ];
       }
@@ -420,9 +448,10 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     'proxies:',
   ];
   const isHy2 = config.protocol === 'hysteria2';
+  const isTuic = config.protocol === 'tuic';
   const isVless = config.protocol === 'vless';
   const isSsh = config.protocol === 'ssh';
-  const sniList = isHy2 || isVless || isSsh ? [config.sni || ''] : effectiveSniList(config);
+  const sniList = isHy2 || isTuic || isVless || isSsh ? [config.sni || ''] : effectiveSniList(config);
   const proxyNames = sniList.map((sni) => (sniList.length === 1 ? config.remark : `${config.remark} · ${sni}`));
   if (isHy2) {
     lines.push(
@@ -442,6 +471,20 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
         : []),
       '    alpn: [h3]',
       '    udp: true',
+    );
+  }
+  if (isTuic) {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: tuic',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      `    uuid: ${yamlQuote(config.tuicUuid || '')}`,
+      `    password: ${yamlQuote(config.password)}`,
+      ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
+      '    alpn: [h3]',
+      `    skip-cert-verify: ${config.tlsSource !== 'panel' && effectiveCertPin(config) ? 'true' : 'false'}`,
+      ...(effectiveCertPin(config) ? [`    fingerprint: ${yamlQuote(effectiveCertPin(config) as string)}`] : []),
+      `    congestion-controller: ${config.tuicCongestion || 'bbr'}`,
+      '    udp-relay-mode: native', '    reduce-rtt: false', '    udp: true',
     );
   }
   if (isVless) {
@@ -464,7 +507,7 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       `    password: ${yamlQuote(config.password)}`, '    udp: false',
     );
   }
-  (isHy2 || isVless || isSsh ? [] : sniList).forEach((sni, i) => {
+  (isHy2 || isTuic || isVless || isSsh ? [] : sniList).forEach((sni, i) => {
     lines.push(
       `  - name: ${yamlQuote(proxyNames[i])}`,
       '    type: anytls',

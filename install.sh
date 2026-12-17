@@ -389,7 +389,7 @@ else
     fi
 fi
 
-# sing-box core (1.1.9, Trojan + Shadowsocks 2022): official
+# sing-box core (1.1.9 Trojan + Shadowsocks 2022, 1.2.1 TUIC): official
 # SagerNet/sing-box release tarball, pinned + checksum-verified.
 SINGBOX_TAG="v1.14.9"
 SINGBOX_ASSET="sing-box-1.14.9-linux-${ARCH}.tar.gz"
@@ -417,7 +417,7 @@ else
     if [ -x /usr/local/bin/sing-box ]; then
         echo -e "${YELLOW}[Warning] sing-box download failed; keeping the existing /usr/local/bin/sing-box.${NC}"
     else
-        echo -e "${YELLOW}[Warning] sing-box download failed; Trojan/SS2022 configs need the binary. Re-run the update to retry.${NC}"
+        echo -e "${YELLOW}[Warning] sing-box download failed; Trojan/SS2022/TUIC configs need the binary. Re-run the update to retry.${NC}"
     fi
 fi
 

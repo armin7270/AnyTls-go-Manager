@@ -41,6 +41,8 @@ import {
   buildXrayServerConfig,
   isXrayProtocol,
   isSingBoxProtocol,
+  isUdpProtocol,
+  normalizeTuicCongestion,
   buildSingBoxServerConfig,
   generateSs2022Key,
   isValidSs2022Key,
@@ -455,6 +457,11 @@ function normalizeData(data: AppData): boolean {
       if (!cfg.sshUsername) { cfg.sshUsername = 'tip-' + cfg.id.replace(/^cfg-/, '').slice(0, 12); changed = true; }
       if (cfg.sni) { cfg.sni = ''; cfg.sniList = []; changed = true; }
     }
+    if (cfg.protocol === 'tuic') {
+      if (!isValidUuid(cfg.tuicUuid)) { cfg.tuicUuid = crypto.randomUUID(); changed = true; }
+      const cc = normalizeTuicCongestion(cfg.tuicCongestion);
+      if (cfg.tuicCongestion !== cc) { cfg.tuicCongestion = cc; changed = true; }
+    }
     if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
       cfg.trafficUsedBytes = 0;
       changed = true;
@@ -620,6 +627,7 @@ function knownSecrets(): string[] {
     if (cfg.password) secrets.push(cfg.password);
     if (cfg.subToken) secrets.push(cfg.subToken);
     if (cfg.obfsPassword) secrets.push(cfg.obfsPassword);
+    if (cfg.tuicUuid) secrets.push(cfg.tuicUuid);
     if (cfg.realityPrivateKey) secrets.push(cfg.realityPrivateKey);
   }
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
@@ -941,7 +949,7 @@ function checkPortListening(
   port: number,
   protocol: ConfigProtocol = 'anytls',
 ): Promise<{ isListening: boolean; details: string }> {
-  if (protocol === 'hysteria2') {
+  if (isUdpProtocol(protocol)) {
     // UDP has no connect handshake; the panel-owned process state is the
     // honest signal (checked by callers via processStatusFor).
     return isUdpPortOccupied(port).then((occupied) => ({
@@ -999,8 +1007,8 @@ function commandExists(cmd: string): boolean {
 
 async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   if (os.platform() !== 'linux' || !commandExists('ufw')) return;
-  if (!appData.settings.firewallAuto && protocol !== 'hysteria2' && protocol !== 'ss2022') return;
-  const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
+  if (!appData.settings.firewallAuto && !isUdpProtocol(protocol) && protocol !== 'ss2022') return;
+  const proto = isUdpProtocol(protocol) ? 'udp' : 'tcp';
   const spec = portRangeEnd && portRangeEnd > port ? `${port}:${portRangeEnd}/${proto}` : `${port}/${proto}`;
   try {
     const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
@@ -1013,8 +1021,8 @@ async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portR
 }
 
 async function ufwDelete(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
-  if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
-  const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
+  if ((!appData.settings.firewallAuto && !isUdpProtocol(protocol)) || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  const proto = isUdpProtocol(protocol) ? 'udp' : 'tcp';
   try {
     await execFileAsync('ufw', ['delete', 'allow', `${port}/${proto}`], 10000);
   } catch (err: any) {
@@ -1066,7 +1074,7 @@ async function waitPortFree(
   timeoutMs = 2500,
   protocol: ConfigProtocol = 'anytls',
 ): Promise<boolean> {
-  const occupied = () => (protocol === 'hysteria2' ? isUdpPortOccupied(port) : isPortOccupied(port));
+  const occupied = () => (isUdpProtocol(protocol) ? isUdpPortOccupied(port) : isPortOccupied(port));
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (!(await occupied())) return true;
@@ -1121,7 +1129,7 @@ async function ensureHysteria2SelfSigned(
   const cert = path.join(dir, 'cert.pem');
   const key = path.join(dir, 'key.pem');
   const serverName =
-    config.sni && /^[a-z0-9.-]+$/i.test(config.sni) ? config.sni : 'hysteria2.local';
+    config.sni && /^[a-z0-9.-]+$/i.test(config.sni) ? config.sni : normalizeProtocol(config.protocol) === 'tuic' ? 'tuic.local' : normalizeProtocol(config.protocol) === 'trojan' ? 'trojan.local' : 'hysteria2.local';
   // TLS center (1.2.0): if the user picked a different self-signed name,
   // the old certificate no longer matches it — regenerate so the pin and
   // server_name in the subscription describe the real certificate.
@@ -1183,7 +1191,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
   if (existing && restartCount > 0) {
     addProcessLog(
       config.id,
-      `Restart #${restartCount}${reason ? ` (${reason})` : ''}: ${normalizeProtocol(config.protocol)} on ${config.port}/${normalizeProtocol(config.protocol) === 'hysteria2' ? 'udp' : 'tcp'}`,
+      `Restart #${restartCount}${reason ? ` (${reason})` : ''}: ${normalizeProtocol(config.protocol)} on ${config.port}/${isUdpProtocol(config.protocol) ? 'udp' : 'tcp'}`,
     );
   }
 
@@ -1213,13 +1221,13 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
 
   // Never kill a foreign occupant: report and back off instead.
   const occupied =
-    protocol === 'hysteria2' ? await isUdpPortOccupied(config.port) : await isPortOccupied(config.port);
+    isUdpProtocol(protocol) ? await isUdpPortOccupied(config.port) : await isPortOccupied(config.port);
   if (occupied) {
     info.status = 'failed';
     info.error =
       config.port === 443 && (appData.ssl?.domain || detectManagedProxyDomain())
         ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in Hiddify. The panel did not kill any process.'
-        : `Port ${config.port}/${protocol === 'hysteria2' ? 'udp' : 'tcp'} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
+        : `Port ${config.port}/${isUdpProtocol(protocol) ? 'udp' : 'tcp'} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
@@ -1320,7 +1328,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false, env: { ...process.env, XRAY_LOCATION_ASSET: assetDir } });
     } else if (isSingBoxProtocol(protocol)) {
       let certFile = ''; let keyFile = ''; let serverName = '';
-      if (protocol === 'trojan') {
+      if (protocol === 'trojan' || protocol === 'tuic') {
         // TLS center (1.2.0) source choice, same rules as Hysteria2.
         const tlsSource = normalizeTlsSource(config.tlsSource);
         const domainCert = tlsSource === 'self-signed' ? null : findDomainCert();
@@ -1337,7 +1345,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
           addProcessLog(config.id, `Using panel domain certificate for ${domainCert.domain}`);
         } else {
           if (!config.sni || config.sni === (appData.ssl?.domain || '').trim().toLowerCase()) {
-            config.sni = 'trojan.local'; config.sniList = [config.sni];
+            config.sni = protocol === 'tuic' ? 'tuic.local' : 'trojan.local'; config.sniList = [config.sni];
           }
           const selfSigned = await ensureHysteria2SelfSigned(config);
           certFile = selfSigned.cert; keyFile = selfSigned.key; serverName = config.sni;
@@ -1348,14 +1356,18 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       if (protocol === 'ss2022' && !isValidSs2022Key(config.password)) {
         config.password = generateSs2022Key(); saveData(appData);
       }
+      if (protocol === 'tuic' && !isValidUuid(config.tuicUuid)) {
+        config.tuicUuid = crypto.randomUUID(); saveData(appData);
+      }
       const dir = path.join(DATA_DIR, 'sing-box');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const cfgPath = path.join(dir, `${config.id}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildSingBoxServerConfig({
         protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
+        uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion),
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
-      addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : ' tcp+udp'}`);
+      addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : protocol === 'tuic' ? `/udp sni=${serverName} alpn=h3 congestion=${normalizeTuicCongestion(config.tuicCongestion)}` : ' tcp+udp'}`);
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
     } else {
       addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
@@ -1372,7 +1384,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     info.error = '';
     info.startedAt = new Date().toISOString();
     info.keepAlive = true;
-    addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on ${protocol === 'hysteria2' ? 'UDP' : '0.0.0.0'}:${config.port}`);
+    addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on ${isUdpProtocol(protocol) ? 'UDP' : '0.0.0.0'}:${config.port}`);
     setConfigProcessError(config.id, '');
 
     setTimeout(async () => {
@@ -1389,7 +1401,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     // "Listening" info lines never show up as errors in diagnostics.
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
-        const msg = maskSecret(maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || ''), config.realityPrivateKey || '');
+        const msg = maskSecret(maskSecret(maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || ''), config.realityPrivateKey || ''), config.tuicUuid || '');
         if (!msg) continue;
         if (protocol === 'anytls') {
           const seenVersion = parseCoreVersion(msg);
@@ -1615,7 +1627,7 @@ async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytl
   if (!appData.settings.trafficAccounting) return;
   const existing = await nftExistingCounterKeys();
   const prefix = nftCounterPrefix(protocol);
-  const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
+  const l4 = isUdpProtocol(protocol) ? 'udp' : 'tcp';
   try {
     if (!existing.has(`${protocol}:${port}`)) {
       await nftExec(['add', 'counter', 'inet', 'anytls_panel', `${prefix}_in_${port}`]);
@@ -1872,21 +1884,21 @@ function portConflict(
   portRangeEnd?: number,
 ): string | null {
   const end = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port ? portRangeEnd : port;
-  const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
-  if (protocol !== 'hysteria2' && port === appData.panelPort) {
+  const l4 = isUdpProtocol(protocol) ? 'udp' : 'tcp';
+  if (!isUdpProtocol(protocol) && port === appData.panelPort) {
     return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
   }
   // Domain HTTPS owns 80/443 (and its panel HTTPS port). Caddy also serves
   // HTTP/3 on UDP 443, so Hysteria2 cannot take 443 while SSL is active.
   const sslActive = appData.ssl?.status === 'active' || appData.ssl?.status === 'pending';
   if (sslActive) {
-    const reserved = protocol === 'hysteria2' ? [443] : sslReservedPorts(appData.ssl?.httpsPort);
+    const reserved = isUdpProtocol(protocol) ? [443] : sslReservedPorts(appData.ssl?.httpsPort);
     if (reserved.some((r) => r >= port && r <= end)) {
       return `Port ${port}/${l4} is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page. Choose a free port such as 8443.`;
     }
   }
   const other = appData.configs.find((c) => {
-    const cL4 = normalizeProtocol(c.protocol) === 'hysteria2' ? 'udp' : 'tcp';
+    const cL4 = isUdpProtocol(c.protocol) ? 'udp' : 'tcp';
     if (c.id === excludeId || cL4 !== l4) return false;
     const cEnd = normalizeProtocol(c.protocol) === 'hysteria2' && c.portRangeEnd ? c.portRangeEnd : c.port;
     return port <= cEnd && c.port <= end;
@@ -1934,6 +1946,8 @@ function createStoredConfig(
     hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
     tlsSource: isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined,
     ...(v.protocol === 'vless' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
+    tuicUuid: v.protocol === 'tuic' ? v.tuicUuid || crypto.randomUUID() : undefined,
+    tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     lastCounterBytes: null,
@@ -3544,9 +3558,9 @@ async function startServer() {
     }
     const body = req.body || {};
     const existingProtocols = new Set(groupMembers(appData.configs, base).map((m) => normalizeProtocol(m.protocol)));
-    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
+    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2', 'tuic'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(body.protocol) ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic'].includes(body.protocol) ? body.protocol : other;
     // Reality rotation: top the profile up to at least 3 dests.
     if (protocol === 'vless' && body.rotation === true) {
       const members = groupMembers(appData.configs, base);
@@ -3576,7 +3590,7 @@ async function startServer() {
       remark: base.remark,
       protocol,
       port,
-      password: isUuidProtocol(protocol) || protocol === 'ss2022' ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
+      password: isUuidProtocol(protocol) || protocol === 'ss2022' || protocol === 'tuic' ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
       sni:
         protocol === 'anytls'
           ? normalizeTlsCenter(appData.tlsCenter, appData.configs).anytlsSnis[0] || DEFAULT_SNI
@@ -3601,6 +3615,8 @@ async function startServer() {
       portHopping: protocol === 'hysteria2',
       portRangeEnd: protocol === 'hysteria2' ? port + 99 : undefined,
       hopIntervalSec: 30,
+      tuicUuid: typeof body.tuicUuid === 'string' ? body.tuicUuid : undefined,
+      tuicCongestion: body.tuicCongestion,
     });
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
@@ -3662,6 +3678,7 @@ async function startServer() {
       portHopping: body.portHopping,
       hopIntervalSec: body.hopIntervalSec,
       tlsSource: body.tlsSource,
+      tuicCongestion: body.tuicCongestion,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -3680,7 +3697,7 @@ async function startServer() {
       }
       const index = created.length + 1;
       const remark = `${remarkPrefix.trim()}-${String(index).padStart(2, '0')}`.slice(0, 64);
-      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined, obfsPassword: undefined, portRangeEnd: shared.value.portHopping ? port + 99 : undefined });
+      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined, obfsPassword: undefined, tuicUuid: undefined, portRangeEnd: shared.value.portHopping ? port + 99 : undefined });
       if (!validated.ok) {
         skipped.push({ port, reason: validated.error });
         port++;
@@ -3786,6 +3803,8 @@ async function startServer() {
       portRangeEnd: body.portRangeEnd !== undefined ? body.portRangeEnd : cfg.portRangeEnd,
       hopIntervalSec: body.hopIntervalSec !== undefined ? body.hopIntervalSec : cfg.hopIntervalSec,
       tlsSource: body.tlsSource !== undefined ? body.tlsSource : cfg.tlsSource,
+      tuicUuid: body.tuicUuid !== undefined ? body.tuicUuid : cfg.tuicUuid,
+      tuicCongestion: body.tuicCongestion !== undefined ? body.tuicCongestion : cfg.tuicCongestion,
     };
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
@@ -3859,6 +3878,9 @@ async function startServer() {
     cfg.portRangeEnd = v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined;
     cfg.hopIntervalSec = v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined;
     cfg.tlsSource = isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined;
+    const tuicChanged = v.protocol === 'tuic' && (v.tuicUuid !== cfg.tuicUuid || v.tuicCongestion !== normalizeTuicCongestion(cfg.tuicCongestion));
+    cfg.tuicUuid = v.protocol === 'tuic' ? v.tuicUuid || cfg.tuicUuid || crypto.randomUUID() : undefined;
+    cfg.tuicCongestion = v.protocol === 'tuic' ? v.tuicCongestion : undefined;
     if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
     if (expireDaysProvided) {
       cfg.expireDays = v.expireDays;
@@ -3889,7 +3911,7 @@ async function startServer() {
     if (cfg.status === 'active') {
       if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running') {
+      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running') {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
@@ -4165,6 +4187,8 @@ async function startServer() {
       realityShortId: m.realityShortId,
       wsPath: m.wsPath,
       grpcServiceName: m.grpcServiceName,
+      uuid: m.tuicUuid,
+      congestionControl: normalizeTuicCongestion(m.tuicCongestion),
       certDomain: tls ? tls.certDomain : undefined,
       };
     };
@@ -4196,7 +4220,7 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'direct'].includes(format)) {
+    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'direct'].includes(format)) {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
@@ -4224,7 +4248,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hysteria2', 'ssh', 'vless', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -4268,12 +4292,14 @@ async function startServer() {
           tlsSource: isTlsSourceProtocol(m.protocol)
             ? normalizeTlsSource(m.tlsSource)
             : undefined,
+          tuicCongestion: normalizeProtocol(m.protocol) === 'tuic' ? normalizeTuicCongestion(m.tuicCongestion) : undefined,
         };
       }),
       formats: {
         hiddify: `/api/sub/${cfg.subToken}/hiddify`,
         anytls: `/api/sub/${cfg.subToken}/anytls`,
         hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
+        tuic: `/api/sub/${cfg.subToken}/tuic`,
         ssh: `/api/sub/${cfg.subToken}/ssh`,
         vless: `/api/sub/${cfg.subToken}/vless`,
         direct: `/api/sub/${cfg.subToken}/direct`,
@@ -4619,8 +4645,9 @@ async function startServer() {
         obfs: c.obfsPassword ? 'salamander' : undefined,
         sshUsername: normalizeProtocol(c.protocol) === 'ssh' ? c.sshUsername : undefined,
         portRangeEnd: c.portRangeEnd,
+        tuicCongestion: normalizeProtocol(c.protocol) === 'tuic' ? normalizeTuicCongestion(c.tuicCongestion) : undefined,
         udpFirewall:
-          normalizeProtocol(c.protocol) === 'hysteria2'
+          isUdpProtocol(c.protocol)
             ? udpFirewallFor(c.port, processChecks[i].isListening)
             : undefined,
         error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),

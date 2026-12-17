@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.0';
+export const PANEL_VERSION = '1.2.1';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -100,7 +100,7 @@ export function normalizeTlsSource(value: unknown): TlsSource {
 /** Protocols whose certificate source can be chosen in the TLS center. */
 export function isTlsSourceProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' || v === 'trojan';
+  return v === 'hysteria2' || v === 'trojan' || v === 'tuic';
 }
 
 /** Central, user-editable catalogs shown in the TLS center. */
@@ -254,7 +254,7 @@ export function resolveTlsLinkParams(
   const sslDomain = typeof ssl?.domain === 'string' ? ssl.domain.trim().toLowerCase() : '';
   const sslActive = ssl?.status === 'active' && isValidHostname(sslDomain);
   const storedSni = typeof cfg.sni === 'string' ? cfg.sni.trim().toLowerCase() : '';
-  const localName = proto === 'trojan' ? 'trojan.local' : 'hysteria2.local';
+  const localName = proto === 'trojan' ? 'trojan.local' : proto === 'tuic' ? 'tuic.local' : 'hysteria2.local';
   if (tlsSource === 'self-signed') {
     const serverName =
       storedSni && isValidHostname(storedSni) && storedSni !== sslDomain ? storedSni : localName;
@@ -317,7 +317,7 @@ export function buildTlsCenterView(input: {
       })
       .map((c) => ({ remark: c.remark, protocol: proto, port: c.port }));
   const selections: TlsSelection[] = configs
-    .filter((c) => ['anytls', 'vless', 'hysteria2', 'trojan'].includes(normalizeProtocol(c.protocol)))
+    .filter((c) => ['anytls', 'vless', 'hysteria2', 'trojan', 'tuic'].includes(normalizeProtocol(c.protocol)))
     .map((c) => {
       const proto = normalizeProtocol(c.protocol);
       if (isTlsSourceProtocol(proto)) {
@@ -448,11 +448,19 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic';
+/** TUIC congestion control (1.2.1); bbr is the sensible default. */
+export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
+export const TUIC_CONGESTIONS: TuicCongestion[] = ['bbr', 'cubic', 'new_reno'];
+export function normalizeTuicCongestion(v: unknown): TuicCongestion {
+  return v === 'cubic' || v === 'new_reno' ? v : 'bbr';
+}
+/** TUIC ALPN is fixed to h3 (QUIC); other values break the handshake. */
+export const TUIC_ALPN = ['h3'] as const;
 export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
     value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess' ||
-    value === 'trojan' || value === 'ss2022'
+    value === 'trojan' || value === 'ss2022' || value === 'tuic'
     ? value
     : 'anytls';
 }
@@ -464,7 +472,12 @@ export function isXrayProtocol(p: unknown): boolean {
 /** sing-box server protocols (1.1.9 Trojan + Shadowsocks 2022). */
 export function isSingBoxProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'trojan' || v === 'ss2022';
+  return v === 'trojan' || v === 'ss2022' || v === 'tuic';
+}
+/** UDP-only protocols (own UDP port, nft/ufw UDP rules): Hysteria2 + TUIC. */
+export function isUdpProtocol(p: unknown): boolean {
+  const v = normalizeProtocol(p);
+  return v === 'hysteria2' || v === 'tuic';
 }
 /** UUID-credential protocols (client UUID stored in password). */
 export function isUuidProtocol(p: unknown): boolean {
@@ -473,11 +486,11 @@ export function isUuidProtocol(p: unknown): boolean {
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'ssh' ? 7 : 8;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'ssh' ? 7 : v === 'hysteria2' ? 8 : 9;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -555,6 +568,10 @@ export interface StoredConfig {
   wsPath?: string;
   /** VLESS gRPC service name (1.1.8). */
   grpcServiceName?: string;
+  /** TUIC (1.2.1): client UUID; the TUIC password stays in password. */
+  tuicUuid?: string;
+  /** TUIC congestion control; missing = bbr. */
+  tuicCongestion?: TuicCongestion;
 }
 
 export interface AuditEntry {
@@ -1459,8 +1476,12 @@ export interface NormalizedConfigInput {
   portHopping: boolean;
   portRangeEnd?: number;
   hopIntervalSec: number;
-  /** TLS center (1.2.0) certificate source; Hysteria2/Trojan only. */
+  /** TLS center (1.2.0) certificate source; Hysteria2/Trojan/TUIC only. */
   tlsSource: TlsSource;
+  /** TUIC (1.2.1) client UUID; undefined = generate/keep. */
+  tuicUuid?: string;
+  /** TUIC congestion control (default bbr). */
+  tuicCongestion: TuicCongestion;
 }
 
 export function validateConfigInput(
@@ -1480,8 +1501,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(input.protocol as string)) {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan' or 'ss2022'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic'].includes(input.protocol as string)) {
+      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022' or 'tuic'", 'protocol');
     }
     protocol = input.protocol as ConfigProtocol;
   }
@@ -1513,6 +1534,19 @@ export function validateConfigInput(
   if (isUuidProtocol(protocol) && password !== undefined && !isValidUuid(password)) {
     return fail('VLESS/VMess password must be a UUID (leave empty to generate one)', 'password');
   }
+  // TUIC (1.2.1): separate UUID + password; congestion selectable, bbr default.
+  let tuicUuid: string | undefined;
+  if (protocol === 'tuic' && input.tuicUuid !== undefined && input.tuicUuid !== null && input.tuicUuid !== '') {
+    if (!isValidUuid(input.tuicUuid)) return fail('tuicUuid must be a UUID (leave empty to generate one)', 'tuicUuid');
+    tuicUuid = input.tuicUuid;
+  }
+  let tuicCongestion: TuicCongestion = 'bbr';
+  if (input.tuicCongestion !== undefined && input.tuicCongestion !== null && input.tuicCongestion !== '') {
+    if (!TUIC_CONGESTIONS.includes(input.tuicCongestion as TuicCongestion)) {
+      return fail("tuicCongestion must be 'bbr', 'cubic' or 'new_reno'", 'tuicCongestion');
+    }
+    tuicCongestion = input.tuicCongestion as TuicCongestion;
+  }
 
   // sni — required since 1.0.2. AnyTLS serves a self-signed certificate;
   // without a clean camouflage SNI the client TLS handshake is rejected
@@ -1529,7 +1563,7 @@ export function validateConfigInput(
   }
 
   let sni = '';
-  if (protocol === 'hysteria2' || protocol === 'trojan') {
+  if (protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic') {
     // With an explicit self-signed source the user may pick the
     // certificate name from the TLS center; panel/auto keep the
     // historical rule (panel domain wins, supplied SNI ignored).
@@ -1547,7 +1581,7 @@ export function validateConfigInput(
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless') {
@@ -1679,7 +1713,7 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1898,6 +1932,10 @@ export interface LinkParams {
   realityShortId?: string;
   wsPath?: string;
   grpcServiceName?: string;
+  /** TUIC client UUID (password field carries the TUIC password). */
+  uuid?: string;
+  /** TUIC congestion control; missing = bbr. */
+  congestionControl?: TuicCongestion;
 }
 
 /**
@@ -2190,13 +2228,51 @@ export function generateSs2022Link(params: LinkParams): string {
   return `ss://${userinfo}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
 }
 
-/** sing-box server JSON for one Trojan/SS2022 user (written mode 600). */
+/** TUIC link (1.2.1): tuic://uuid:password@host:port?sni=&alpn=h3&congestion_control=bbr#remark.
+ *  Self-signed certs carry insecure/allow_insecure + pinSHA256 like Hysteria2. */
+export function generateTuicLink(params: LinkParams): string {
+  const query = new URLSearchParams();
+  const serverName = effectiveHysteriaServerName(params);
+  if (serverName) query.set('sni', serverName);
+  query.set('alpn', 'h3');
+  query.set('congestion_control', normalizeTuicCongestion(params.congestionControl));
+  query.set('udp_relay_mode', 'native');
+  const pin = effectiveCertPin(params);
+  if (pin) {
+    query.set('pinSHA256', pin);
+    query.set('insecure', '1');
+    query.set('allow_insecure', '1');
+  }
+  return (
+    `tuic://${encodeURIComponent(params.uuid || '')}:${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}` +
+    `?${query.toString()}#${encodeURIComponent(params.remark)}`
+  );
+}
+
+/** sing-box server JSON for one Trojan/SS2022/TUIC user (written mode 600). */
 export function buildSingBoxServerConfig(opts: {
   protocol: ConfigProtocol; port: number; password: string;
   certFile?: string; keyFile?: string; serverName?: string;
+  uuid?: string; congestionControl?: TuicCongestion;
 }): Record<string, unknown> {
   const inbound: Record<string, unknown> =
-    opts.protocol === 'ss2022'
+    opts.protocol === 'tuic'
+      ? {
+          type: 'tuic', tag: 'tuic-in', listen: '::', listen_port: opts.port,
+          users: [{ name: 'user', uuid: opts.uuid || '', password: opts.password }],
+          congestion_control: normalizeTuicCongestion(opts.congestionControl),
+          auth_timeout: '3s',
+          zero_rtt_handshake: false,
+          heartbeat: '10s',
+          tls: {
+            enabled: true,
+            ...(opts.serverName ? { server_name: opts.serverName } : {}),
+            alpn: ['h3'],
+            certificate_path: opts.certFile || '',
+            key_path: opts.keyFile || '',
+          },
+        }
+      : opts.protocol === 'ss2022'
       ? {
           type: 'shadowsocks', tag: 'ss2022-in', listen: '::', listen_port: opts.port,
           network: ['tcp', 'udp'], method: SS2022_METHOD, password: opts.password,
@@ -2229,6 +2305,7 @@ export function generateDirectLink(params: LinkParams): string {
     : p === 'vmess' ? generateVmessLink(params)
     : p === 'trojan' ? generateTrojanLink(params)
     : p === 'ss2022' ? generateSs2022Link(params)
+    : p === 'tuic' ? generateTuicLink(params)
     : generateAnyTlsLink(params);
 }
 
@@ -2420,6 +2497,27 @@ export function singBoxOutbounds(
       {
         type: 'shadowsocks', tag: tagBase, server: params.host, server_port: params.port,
         method: SS2022_METHOD, password: params.password, network: 'tcp',
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (normalizeProtocol(params.protocol) === 'tuic') {
+    const serverName = effectiveHysteriaServerName(params);
+    return [
+      {
+        type: 'tuic', tag: tagBase, server: params.host, server_port: params.port,
+        uuid: params.uuid || '', password: params.password,
+        congestion_control: normalizeTuicCongestion(params.congestionControl),
+        udp_relay_mode: 'native',
+        zero_rtt_handshake: false,
+        heartbeat: '10s',
+        tls: {
+          enabled: true,
+          ...(serverName ? { server_name: serverName } : {}),
+          alpn: ['h3'],
+          insecure: Boolean(effectiveCertPin(params)),
+        },
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -2779,6 +2877,24 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `    skip-cert-verify: ${effectiveCertPin(item) ? 'true' : 'false'}`,
         '    udp: true',
       );
+    } else if (proto === 'tuic') {
+      const serverName = effectiveHysteriaServerName(item);
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: tuic',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    uuid: ${yamlString(item.uuid || '')}`,
+        `    password: ${yamlString(item.password)}`,
+        ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
+        '    alpn: [h3]',
+        `    skip-cert-verify: ${effectiveCertPin(item) ? 'true' : 'false'}`,
+        ...(effectiveCertPin(item) ? [`    fingerprint: ${yamlString(effectiveCertPin(item) as string)}`] : []),
+        `    congestion-controller: ${normalizeTuicCongestion(item.congestionControl)}`,
+        '    udp-relay-mode: native',
+        '    reduce-rtt: false',
+        '    udp: true',
+      );
     } else if (proto === 'ss2022') {
       lines.push(
         `  - name: ${yamlString(names[0])}`,
@@ -2883,7 +2999,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
   const totals: Record<string, number> = {};
   const add = (name: unknown, bytes: unknown) => {
     if (typeof name !== 'string') return;
-    const m = /^(anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
+    const m = /^(anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022|tuic)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
     if (!m) return;
     const proto = m[1] === 'hy2' ? 'hysteria2' : m[1] === 'vws' ? 'vless-ws' : m[1] === 'vgrpc' ? 'vless-grpc' : m[1];
     const key = `${proto}:${Number(m[2])}`;
@@ -2907,7 +3023,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
     return totals;
   }
   if (typeof input === 'string') {
-    const re = /counter\s+((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
+    const re = /counter\s+((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022|tuic)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(input)) !== null) add(m[1], Number(m[2]));
   }
@@ -2966,6 +3082,8 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       portRangeEnd: raw.portRangeEnd,
       hopIntervalSec: raw.hopIntervalSec,
       tlsSource: raw.tlsSource,
+      tuicUuid: raw.tuicUuid,
+      tuicCongestion: raw.tuicCongestion,
     },
     { passwordRequired: true, allowEmptySni: true },
   );
@@ -3045,6 +3163,8 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       realityShortId: v.protocol === 'vless' && typeof raw.realityShortId === 'string' && /^[0-9a-fA-F]{2,16}$/.test(raw.realityShortId) ? raw.realityShortId : undefined,
       wsPath: v.protocol === 'vless-ws' && typeof raw.wsPath === 'string' && /^\/[A-Za-z0-9._~-]{1,64}$/.test(raw.wsPath) ? raw.wsPath : undefined,
       grpcServiceName: v.protocol === 'vless-grpc' && typeof raw.grpcServiceName === 'string' && /^[A-Za-z0-9._~-]{1,64}$/.test(raw.grpcServiceName) ? raw.grpcServiceName : undefined,
+      tuicUuid: v.protocol === 'tuic' ? v.tuicUuid : undefined,
+      tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
       groupId:
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId
@@ -3101,17 +3221,17 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
   if (!Array.isArray((data as any).configs)) return fail('Backup configs must be an array');
   const configs: StoredConfig[] = [];
   const seenIds = new Set<string>();
-  const seenPorts = new Set<number>();
+  const seenPorts = new Set<string>();
   for (const rawCfg of (data as any).configs) {
     const normalized = normalizeStoredConfig(rawCfg);
     if (!normalized.ok) return fail(normalized.error || 'Invalid config in backup', normalized.field);
     const cfg = normalized.value;
     if (seenIds.has(cfg.id)) return fail(`Duplicate config id in backup: ${cfg.id}`);
-    const portKey = `${normalizeProtocol(cfg.protocol)}:${cfg.port}`;
-    if (seenPorts.has(portKey as any)) return fail(`Duplicate config port in backup: ${cfg.port}`);
-    if (cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
+    const portKey = `${isUdpProtocol(cfg.protocol) ? 'udp' : 'tcp'}:${cfg.port}`;
+    if (seenPorts.has(portKey)) return fail(`Duplicate config port in backup: ${cfg.port}`);
+    if (!isUdpProtocol(cfg.protocol) && cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
     seenIds.add(cfg.id);
-    seenPorts.add(portKey as any);
+    seenPorts.add(portKey);
     configs.push(cfg);
   }
 
@@ -3191,7 +3311,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     if (encoded !== secret) out = out.split(encoded).join('******');
   }
 
-  out = out.replace(/(anytls|hysteria2|hy2|vless|vmess|trojan|ss):\/\/[^@\s/]+@/gi, '$1://******@');
+  out = out.replace(/(anytls|hysteria2|hy2|vless|vmess|trojan|ss|tuic):\/\/[^@\s/]+@/gi, '$1://******@');
   out = out.replace(/(ssh:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1******@');
   out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
@@ -3350,6 +3470,9 @@ export interface DiagnosticProcess {
   obfs?: string;
   portRangeEnd?: number;
   sshUsername?: string;
+  /** TUIC congestion control (never the UUID/password). */
+  tuicCongestion?: string;
+  tlsSource?: string;
 }
 
 export interface DiagnosticUdpFirewall {
@@ -3492,7 +3615,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     trafficOn: fa ? 'روشن' : 'enabled',
     trafficOff: fa ? 'خاموش' : 'disabled',
     lastSync: fa ? 'آخرین همگام‌سازی' : 'last sync',
-    processes: fa ? 'پروسس‌های تونل (AnyTLS/VLESS/VMess/Hysteria2/SSH)' : 'Tunnel processes (AnyTLS/VLESS/VMess/Hysteria2/SSH)',
+    processes: fa ? 'پروسس‌های تونل (AnyTLS/VLESS/VMess/Hysteria2/TUIC/SSH)' : 'Tunnel processes (AnyTLS/VLESS/VMess/Hysteria2/TUIC/SSH)',
     noConfigs: fa ? 'کانفیگی وجود ندارد' : 'no configs',
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
@@ -3600,14 +3723,16 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
                       ? `transport=tcp alterId=0`
                       : p.protocol === 'trojan'
                         ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none}`
-                        : p.protocol === 'ss2022'
-                          ? `method=${SS2022_METHOD} network=tcp+udp`
+                        : p.protocol === 'tuic'
+                          ? `transport=udp/quic alpn=h3 congestion=${p.tuicCongestion || 'bbr'} cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none}`
+                          : p.protocol === 'ss2022'
+                            ? `method=${SS2022_METHOD} network=tcp+udp`
                       : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,
       );
-      if (p.protocol === 'hysteria2' && p.udpFirewall) {
+      if ((p.protocol === 'hysteria2' || p.protocol === 'tuic') && p.udpFirewall) {
         const fw = p.udpFirewall;
         lines.push(
           `  ${L.udpFirewall}: ${p.port}/udp local_ss=${fw.localListening === null ? 'unknown' : fw.localListening ? 'listening' : 'not-listening'} ` +

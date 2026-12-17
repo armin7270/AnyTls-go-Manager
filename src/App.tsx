@@ -71,6 +71,7 @@ import type {
   TlsCenter,
   TlsCenterView,
   TlsSource,
+  TuicCongestion,
   SubInfo,
   UpdateCheckResponse,
   PanelUpdateState,
@@ -1168,6 +1169,15 @@ function ProtocolField({
           >
             {t('protocolSs2022')}
           </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'tuic'}
+            className={`tab-btn flex-1 ${protocol === 'tuic' ? 'active' : ''}`}
+            onClick={() => setProtocol('tuic')}
+          >
+            {t('protocolTuic')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1187,6 +1197,9 @@ function ProtocolField({
       )}
       {protocol === 'ss2022' && (
         <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolSs2022Note')}</p>
+      )}
+      {protocol === 'tuic' && (
+        <p className="text-xs leading-6" style={{ color: 'var(--connecting)' }}>{t('protocolTuicNote')}</p>
       )}
     </div>
   );
@@ -1336,6 +1349,41 @@ function Hy2OptionsField({
   );
 }
 
+function TuicOptionsField({
+  congestion, setCongestion, uuid, setUuid,
+}: {
+  congestion: TuicCongestion; setCongestion: (v: TuicCongestion) => void;
+  uuid?: string; setUuid?: (v: string) => void;
+}) {
+  const { t } = useUi();
+  return (
+    <div className="rounded-xl p-3 flex flex-col gap-2 min-w-0" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
+      <span className="text-xs font-bold">{t('tuicCongestion')}</span>
+      <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={t('tuicCongestion')}>
+        {(['bbr', 'cubic', 'new_reno'] as TuicCongestion[]).map((c) => (
+          <button key={c} type="button" role="radio" aria-checked={congestion === c}
+            className={`tab-btn mono ${congestion === c ? 'active' : ''}`} dir="ltr"
+            onClick={() => setCongestion(c)}>
+            {c}
+          </button>
+        ))}
+      </div>
+      <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('tuicCongestionHint')}</span>
+      {setUuid && (
+        <Field label={t('tuicUuid')}>
+          <span className="flex gap-2 min-w-0">
+            <input className="input mono min-w-0" dir="ltr" value={uuid || ''} onChange={(e) => setUuid(e.target.value)} />
+            <button type="button" className="btn btn-sm shrink-0" onClick={() => setUuid(crypto.randomUUID())}>
+              <Dices size={15} />
+              {t('generatePassword')}
+            </button>
+          </span>
+        </Field>
+      )}
+    </div>
+  );
+}
+
 function SshField({ username }: { username?: string }) {
   const { t } = useUi();
   return (
@@ -1391,6 +1439,8 @@ function ConfigFormModal({
   const [selfSignedName, setSelfSignedName] = useState(
     editing?.tlsSource === 'self-signed' && editing?.sni ? editing.sni : '',
   );
+  const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? crypto.randomUUID());
+  const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
 
   const applyTemplate = (d: number, gb: number) => {
@@ -1406,14 +1456,14 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (configs.some((c) => c.port === portNum && ((c.protocol ?? 'anytls') === 'hysteria2') === (protocol === 'hysteria2') && c.id !== editing?.id))
+    else if (configs.some((c) => c.port === portNum && (['hysteria2', 'tuic'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic'].includes(protocol)) && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if ((protocol === 'anytls' || protocol === 'vless') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
     if (
-      (protocol === 'hysteria2' || protocol === 'trojan') &&
+      (protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic') &&
       tlsSource === 'self-signed' &&
       selfSignedName.trim() &&
       !HOSTNAME_RE.test(selfSignedName.trim())
@@ -1432,11 +1482,13 @@ function ConfigFormModal({
       sni:
         protocol === 'anytls' || protocol === 'vless'
           ? sni.trim().toLowerCase()
-          : (protocol === 'hysteria2' || protocol === 'trojan') && tlsSource === 'self-signed'
+          : (protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic') && tlsSource === 'self-signed'
             ? selfSignedName.trim().toLowerCase()
             : '',
       tlsSource:
-        protocol === 'hysteria2' || protocol === 'trojan' ? tlsSource : undefined,
+        protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? tlsSource : undefined,
+      tuicUuid: protocol === 'tuic' ? tuicUuid.trim() : undefined,
+      tuicCongestion: protocol === 'tuic' ? tuicCongestion : undefined,
       sniList:
         protocol === 'anytls' || (protocol === 'vless' && !editing)
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1496,7 +1548,8 @@ function ConfigFormModal({
             setProtocol(p);
             // AnyTLS camouflage SNI is never a Hysteria2 server_name: clear
             // it on switch (also when editing) so the domain cert is used.
-            if (p === 'hysteria2' && (editing?.protocol ?? 'anytls') !== 'hysteria2') setSni('');
+            if ((p === 'hysteria2' || p === 'tuic') && !['hysteria2', 'tuic'].includes(editing?.protocol ?? 'anytls')) setSni('');
+            if (p === 'tuic' && !/^[0-9a-fA-F-]{36}$/.test(tuicUuid)) setTuicUuid(crypto.randomUUID());
             if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
             if (p === 'vless') {
               if (!sni || sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI);
@@ -1563,7 +1616,7 @@ function ConfigFormModal({
               </button>
             </span>
           </Field>
-          {protocol === 'hysteria2' || protocol === 'trojan' ? (
+          {protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? (
             <TlsSourceField
               ssl={ssl}
               tlsSource={tlsSource}
@@ -1617,6 +1670,9 @@ function ConfigFormModal({
             basePort={port}
           />
         )}
+        {protocol === 'tuic' && (
+          <TuicOptionsField congestion={tuicCongestion} setCongestion={setTuicCongestion} uuid={tuicUuid} setUuid={setTuicUuid} />
+        )}
         <InsecureField insecure={insecure} setInsecure={setInsecure} />
 
         {serverError && (
@@ -1665,6 +1721,7 @@ function BulkCreateModal({
   const [notes, setNotes] = useState('');
   const [tlsSource, setTlsSource] = useState<TlsSource>('auto');
   const [selfSignedName, setSelfSignedName] = useState('');
+  const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>('bbr');
   const [error, setError] = useState('');
   const [result, setResult] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -1692,11 +1749,12 @@ function BulkCreateModal({
         sni:
           protocol === 'anytls' || protocol === 'vless'
             ? sni.trim().toLowerCase()
-            : (protocol === 'hysteria2' || protocol === 'trojan') && tlsSource === 'self-signed'
+            : (protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic') && tlsSource === 'self-signed'
               ? selfSignedName.trim().toLowerCase()
               : '',
         tlsSource:
-          protocol === 'hysteria2' || protocol === 'trojan' ? tlsSource : undefined,
+          protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? tlsSource : undefined,
+        tuicCongestion: protocol === 'tuic' ? tuicCongestion : undefined,
         sniList:
           protocol === 'anytls'
             ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1749,7 +1807,7 @@ function BulkCreateModal({
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
-          {protocol === 'hysteria2' || protocol === 'trojan' ? (
+          {protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? (
             <TlsSourceField
               ssl={ssl}
               tlsSource={tlsSource}
@@ -1801,6 +1859,9 @@ function BulkCreateModal({
             basePort={startPort || '8443'}
             simple
           />
+        )}
+        {protocol === 'tuic' && (
+          <TuicOptionsField congestion={tuicCongestion} setCongestion={setTuicCongestion} />
         )}
         <InsecureField insecure={insecure} setInsecure={setInsecure} />
         {error && (
@@ -1991,7 +2052,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -3535,6 +3596,7 @@ const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   vmess: 'VMess',
   trojan: 'Trojan',
   ss2022: 'Shadowsocks 2022',
+  tuic: 'TUIC',
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
 };
@@ -3549,6 +3611,7 @@ function protocolDetail(config: AnyTlsConfig): string {
   if (config.protocol === 'vmess') return 'TCP · VMess AEAD';
   if (config.protocol === 'trojan') return `TCP · TLS · ${config.sni || ''}`;
   if (config.protocol === 'ss2022') return 'TCP+UDP · 2022-blake3-aes-128-gcm';
+  if (config.protocol === 'tuic') return `UDP/QUIC · h3 · ${config.tuicCongestion || 'bbr'}${config.sni ? ` · ${config.sni}` : ''}`;
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -3567,6 +3630,8 @@ function addProtocolLabelKey(proto: ConfigProtocol) {
               ? 'addTrojanProtocol'
               : proto === 'ss2022'
                 ? 'addSs2022Protocol'
+                : proto === 'tuic'
+                  ? 'addTuicProtocol'
             : proto === 'hysteria2'
               ? 'addHysteriaProtocol'
               : 'addAnytlsProtocol';
@@ -4421,7 +4486,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.0';
+    : 'v1.2.1';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -5517,9 +5582,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : m.protocol === 'tuic' ? 'TUIC/UDP' : m.protocol === 'trojan' ? 'Trojan/TCP' : m.protocol === 'ss2022' ? 'SS2022/TCP+UDP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : info.protocol === 'tuic' ? 'TUIC · UDP' : info.protocol === 'trojan' ? 'Trojan · TCP' : info.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -5568,7 +5633,7 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : m.protocol === 'tuic' ? 'TUIC · UDP' : m.protocol === 'trojan' ? 'Trojan · TCP' : m.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}
@@ -5581,6 +5646,9 @@ function SubPage({ token }: { token: string }) {
                   ))}
                 </div>
                 <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>{t('groupSubNote')}</p>
+                {info.members.some((m) => m.protocol === 'tuic') && (
+                  <p className="text-xs mt-2 leading-6" style={{ color: 'var(--connecting)' }}>{t('protocolTuicNote')}</p>
+                )}
               </div>
             )}
             <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>

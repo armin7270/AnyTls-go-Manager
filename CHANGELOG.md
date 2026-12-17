@@ -1,5 +1,26 @@
 # Changelog — تغییرات
 
+## 1.2.1 — 2026-12-18
+
+- **TUIC engine on the sing-box core**, under the same single user
+  profile: selectable in create/edit/bulk forms and "add protocol to
+  this user"; each user gets their own sing-box process and UDP port
+  with their own UUID and password. TLS comes from the TLS center
+  (Auto / Panel certificate / Self-signed with pin, same rules as
+  Hysteria2 and Trojan), ALPN is fixed to `h3`, and congestion control
+  is selectable with `bbr` as the default (`cubic`, `new_reno`).
+- nftables UDP accounting, traffic cap with cut-off at the cap, and
+  expiry work like every other protocol. Outputs: `tuic://` link, the
+  grouped one-profile Hiddify subscription beside the other protocols
+  (AnyTLS stays the selector default), sing-box and Mihomo/Clash
+  configs, and the user subscription page.
+- Honest UI note: TUIC runs over UDP/QUIC — if the operator or the
+  provider firewall blocks UDP, TUIC will not connect at all. The UDP
+  port must be open in the server and provider firewalls; `tip-ui`
+  status/firewall covers TUIC UDP ports and the diagnostic report
+  stays secret-free. Panel name stays TipUI with the TipsTopNetwork
+  identity; FA/EN, dark/light, zero mobile horizontal overflow.
+
 ## 1.2.0 — 2026-12-18
 
 - **TLS & Certificate Center (مرکز TLS)**: a dedicated panel section

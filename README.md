@@ -1,11 +1,11 @@
 # TipsTopNetwork TipUI
 
-پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
-Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, SSH and
-Hysteria2 under one user profile and one subscription. The AnyTLS core
+Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, SSH
+and Hysteria2 under one user profile and one subscription. The AnyTLS core
 is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
@@ -204,7 +204,7 @@ x-ui فقط سرویس پنل را ری‌استارت می‌کند و به ه�
   فهرست مرکزی مقصدها و SNIهای Reality و فهرست مرکزی SNIهای AnyTLS و
   انتخاب فعلی هر کانفیگ را یک جا نشان می‌دهد. فهرست‌ها قابل ویرایش‌اند
   و حذف یک گزینه کانفیگ‌های موجود را خراب نمی‌کند. در فرم ساخت/ویرایش/
-  گروهی، Hysteria2 و Trojan منبع TLS را از مرکز انتخاب می‌کنند:
+  گروهی، Hysteria2 و Trojan و TUIC منبع TLS را از مرکز انتخاب می‌کنند:
   **خودکار** (همان رفتار قبلی: گواهی پنل اگر SSL فعال باشد، وگرنه
   خودامضا با pin)، **گواهی پنل** (فقط گواهی دامنه؛ بدون SSL فعال صادقانه
   خطا می‌دهد) یا **خودامضا با pin** (همیشه خودامضا، با نام قابل انتخاب
@@ -219,7 +219,7 @@ method, certificate domains), the central editable Reality
 destination/SNI catalog and AnyTLS SNI catalog, and every config's
 current TLS/SNI selection in one place. Removing a catalog entry never
 breaks existing configs. In the create/edit/bulk forms, Hysteria2 and
-Trojan choose their TLS source from the center — **Auto** (the previous
+Trojan and TUIC choose their TLS source from the center — **Auto** (the previous
 behaviour), **Panel certificate** only (honest failure without active
 SSL), or **Self-signed with pin** (name pickable from the central
 catalog) — and Reality destinations / AnyTLS SNIs come from the central
@@ -343,6 +343,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.1
+
+موتور **TUIC** روی همان هسته sing-box آمد: در فرم ساخت/ویرایش/ساخت گروهی و «افزودن پروتکل به همین کاربر» انتخاب می‌شود؛ هر کاربر پروسس sing-box و پورت UDP جدا با UUID و رمز خودش دارد، TLS از مرکز TLS (خودکار/گواهی پنل/خودامضا با pin مثل Hysteria2 و Trojan)، ALPN ثابت `h3` و congestion control قابل انتخاب با پیش‌فرض `bbr` (گزینه‌های `cubic` و `new_reno`). شمارش nftables روی UDP، سقف حجم و قطع هنگام سقف و انقضا مثل بقیه؛ خروجی‌ها لینک `tuic://`، اشتراک گروهی یک پروفایل واحد Hiddify کنار بقیه (AnyTLS پیش‌فرض selector می‌ماند)، sing-box و Mihomo/Clash و صفحه اشتراک کاربر. صادقانه در UI: TUIC روی UDP/QUIC است و اگر UDP اپراتور یا فایروال ارائه‌دهنده بسته باشد کار نمی‌کند؛ پورت UDP باید در فایروال سرور و ارائه‌دهنده باز باشد (`tip-ui` وضعیت و فایروال پورت UDP را نشان می‌دهد) و گزارش تشخیصی بدون راز می‌ماند.
 
 ## نسخه 1.2.0
 
