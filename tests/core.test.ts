@@ -21,6 +21,11 @@ import {
   redactLogText,
   filterLogEntries,
   buildDiagnosticReport,
+  DEFAULT_SNI,
+  SNI_PRESETS,
+  effectiveSni,
+  parseCoreVersion,
+  classifyLogLevel,
   type LogEntry,
 } from '../server/core';
 
@@ -37,11 +42,11 @@ const validInput = {
 };
 
 test('validateConfigInput accepts a valid config and applies defaults', () => {
-  const r = validateConfigInput({ remark: '  A  ', port: 9000 });
+  const r = validateConfigInput({ remark: '  A  ', port: 9000, sni: 'Cloudflare.COM' });
   assert.equal(r.ok, true);
   if (r.ok) {
     assert.equal(r.value.remark, 'A');
-    assert.equal(r.value.sni, '');
+    assert.equal(r.value.sni, 'cloudflare.com');
     assert.equal(r.value.trafficLimitGB, 0);
     assert.equal(r.value.expireDays, 30);
     assert.deepEqual(r.value.tags, []);
@@ -65,6 +70,9 @@ test('validateConfigInput rejects bad remark/port/password/sni', () => {
     { ...validInput, sni: 'not a host!' },
     { ...validInput, sni: '-bad-.com' },
     { ...validInput, sni: 123 },
+    { ...validInput, sni: '' },
+    { ...validInput, sni: '   ' },
+    { ...validInput, sni: undefined },
   ]) {
     assert.equal(validateConfigInput(bad).ok, false, JSON.stringify(bad));
   }
@@ -93,7 +101,7 @@ test('validateConfigInput rejects bad limits/notes/tags/insecure types', () => {
 });
 
 test('validateConfigInput passwordRequired', () => {
-  assert.equal(validateConfigInput({ remark: 'A', port: 1 }, { passwordRequired: true }).ok, false);
+  assert.equal(validateConfigInput({ remark: 'A', port: 1, sni: DEFAULT_SNI }, { passwordRequired: true }).ok, false);
   assert.equal(validateConfigInput(validInput, { passwordRequired: true }).ok, true);
 });
 
@@ -205,9 +213,52 @@ test('generateAnyTlsLink encodes password/remark and includes sni+insecure', () 
   );
 });
 
-test('generateAnyTlsLink omits empty sni and insecure=0, brackets IPv6', () => {
+test('generateAnyTlsLink always emits sni+insecure=1, brackets IPv6', () => {
+  // Legacy row without SNI/insecure: defaults must still produce a link
+  // Hiddify can connect with (self-signed cert).
   const link = generateAnyTlsLink({ host: '2001:db8::1', port: 443, password: 'abcdefgh', remark: 'A' });
-  assert.equal(link, 'anytls://abcdefgh@[2001:db8::1]:443#A');
+  assert.equal(link, `anytls://abcdefgh@[2001:db8::1]:443?sni=${DEFAULT_SNI}&insecure=1#A`);
+  const off = generateAnyTlsLink({ ...linkParams, insecure: false });
+  assert.match(off, /sni=cloudflare\.com&insecure=1/);
+});
+
+test('SNI presets are the upstream clean defaults', () => {
+  assert.deepEqual([...SNI_PRESETS], ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us']);
+  assert.equal(DEFAULT_SNI, 'cloudflare.com');
+  assert.equal(effectiveSni(''), DEFAULT_SNI);
+  assert.equal(effectiveSni('not a host!'), DEFAULT_SNI);
+  assert.equal(effectiveSni('Zoom.US'), 'zoom.us');
+});
+
+test('sing-box/Mihomo outputs always carry SNI + insecure for legacy rows', () => {
+  const legacy = { host: '203.0.113.5', port: 8443, password: 'abcdefgh', remark: 'L' };
+  const out = generateSingBox(legacy) as any;
+  assert.deepEqual(out.tls, { enabled: true, server_name: DEFAULT_SNI, insecure: true });
+  const full = generateSingBoxFull(legacy) as any;
+  const ob = full.outbounds.find((x: any) => x.type === 'anytls');
+  assert.equal(ob.tls.server_name, DEFAULT_SNI);
+  assert.equal(ob.tls.insecure, true);
+  const yaml = generateClash({ ...legacy, insecure: false });
+  assert.match(yaml, new RegExp(`sni: "${DEFAULT_SNI.replace('.', '\\.')}"`));
+  assert.match(yaml, /skip-cert-verify: true/);
+});
+
+test('parseCoreVersion never returns v0.0.0 from the listen address', () => {
+  assert.equal(parseCoreVersion('time="x" level=info msg="[Server] anytls/0.0.13"'), 'v0.0.13');
+  assert.equal(
+    parseCoreVersion('Usage: anytls-server -l 0.0.0.0:443 -p password\n  -l string\n    listen address (default "0.0.0.0:443")'),
+    null,
+  );
+  assert.equal(parseCoreVersion('anytls-server version 0.0.13'), 'v0.0.13');
+  assert.equal(parseCoreVersion('listening on 127.0.0.1:8443'), null);
+});
+
+test('classifyLogLevel reads the real level= field', () => {
+  assert.equal(classifyLogLevel('level=info msg="[Server] Listening TCP 0.0.0.0:8443"', 'error'), 'info');
+  assert.equal(classifyLogLevel('level=warning msg="slow"', 'info'), 'warn');
+  assert.equal(classifyLogLevel('level=error msg="bind failed"', 'info'), 'error');
+  assert.equal(classifyLogLevel('plain stderr text', 'error'), 'error');
+  assert.equal(classifyLogLevel('plain stdout text'), 'info');
 });
 
 test('generateSingBox outbound shape', () => {
@@ -362,6 +413,8 @@ test('validateBackup fills defaults for legacy data without new fields', () => {
   delete legacy.publicHost;
   delete legacy.settings;
   delete legacy.auditLog;
+  legacy.configs[0].sni = '';
+  legacy.configs[0].insecure = false;
   delete legacy.configs[0].tags;
   delete legacy.configs[0].subToken;
   delete legacy.admin.mustChangePassword;
@@ -373,6 +426,8 @@ test('validateBackup fills defaults for legacy data without new fields', () => {
     assert.deepEqual(r.value.settings, { firewallAuto: false, trafficAccounting: true });
     assert.deepEqual(r.value.configs[0].tags, []);
     assert.ok(r.value.configs[0].subToken.length >= 16);
+    // 1.0.2 migration: legacy config without SNI gets the clean default.
+    assert.equal(r.value.configs[0].sni, DEFAULT_SNI);
     // Legacy data without a password algo must force a password change.
     assert.equal(r.value.admin.mustChangePassword, true);
   }
@@ -439,7 +494,7 @@ test('filterLogEntries filters by since, level, source and limit', () => {
 test('buildDiagnosticReport is honest about unavailable data and carries checklist', () => {
   const report = buildDiagnosticReport({
     generatedAt: '2026-12-17T10:00:00Z',
-    panelVersion: '1.0.1',
+    panelVersion: '1.0.2',
     coreVersion: 'unknown',
     coreInstalled: false,
     standalone: true,
@@ -453,10 +508,11 @@ test('buildDiagnosticReport is honest about unavailable data and carries checkli
     serverIpv6: [],
     dnsResolvers: ['1.1.1.1'],
     trafficAccounting: { enabled: true, method: 'unavailable', lastSyncAt: null, error: 'nft missing' },
-    processes: [{ remark: 'User-01', port: 8443, status: 'failed', pid: null, listening: false, error: 'binary missing' }],
+    processes: [{ remark: 'User-01', port: 8443, status: 'failed', pid: null, listening: false, error: 'binary missing', sni: 'cloudflare.com', insecure: true }],
     recentErrors: ['[error] something 85.133.*.*'],
   }, 'fa');
-  assert.match(report, /1\.0\.1/);
+  assert.match(report, /1\.0\.2/);
+  assert.match(report, /sni=cloudflare\.com insecure=1/);
   assert.match(report, /method=unavailable/);
   assert.match(report, /nft missing/);
   assert.match(report, /timeout/);

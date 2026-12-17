@@ -1,5 +1,21 @@
 # Changelog — تغییرات
 
+## 1.0.2 — 2026-12-17
+
+### فارسی
+
+- SNI تمیز اجباری شد: در ساخت/ویرایش/ساخت گروهی، SNI همیشه لازم است و پیش‌فرض‌های پنل اصلی (cloudflare.com، speedtest.net، yahoo.com، zoom.us) با انتخاب خودکار cloudflare.com برگشتند؛ سوییچ خاموش‌کردن SNI حذف شد. insecure پیش‌فرض روشن است و خاموش‌کردنش هشدار وصل‌نشدن می‌دهد. علت: گواهی anytls خودامضاست و کانفیگ بدون SNI/insecure در Hiddify اصلاً وصل نمی‌شد.
+- مهاجرت خودکار کانفیگ‌های موجود: کانفیگ بدون SNI، پیش‌فرض تمیز می‌گیرد و insecure خاموش یک‌بار روشن می‌شود؛ رمز/پورت/توکن اشتراک عوض نمی‌شود و پروسس ری‌استارت نمی‌شود. همه خروجی‌ها (لینک AnyTLS، sing-box، Mihomo/Clash و اشتراک Hiddify) همیشه sni و insecure=1 دارند.
+- افزودن به Hiddify بدون timeout: فرمت اشتراک مسیرمحور شد (`/api/sub/:token/hiddify`، بدون query داخل دیپ‌لینک) و فرمت قدیمی query برای سازگاری ماند. «کپی لینک مستقیم AnyTLS» و QR به‌عنوان راه مطمئن برجسته شدند، با توضیح اینکه fetch اشتراک نیازمند رسیدن گوشی به پورت پنل است.
+- گزارش تشخیصی و لاگ دقیق‌تر: نسخه واقعی هسته از لاگ پروسس/باینری خوانده می‌شود (دیگر v0.0.0 جعلی از آدرس 0.0.0.0 ساخته نمی‌شود)، سطح لاگ از `level=` واقعی خوانده می‌شود تا خطوط info خطا نشوند و برای هر کانفیگ SNI و insecure در گزارش می‌آید.
+
+### English
+
+- Clean SNI is now required: create/edit/bulk always need an SNI, with the original upstream presets (cloudflare.com, speedtest.net, yahoo.com, zoom.us) and cloudflare.com preselected; the SNI off-switch is gone. insecure defaults on and turning it off warns that the client will not connect. Reason: the anytls certificate is self-signed, so a config without SNI/insecure never connected in Hiddify.
+- Automatic migration of existing configs: a config without SNI gets the clean default and insecure=false is flipped on once; password/port/subscription token are untouched and processes are not restarted. Every output (AnyTLS link, sing-box, Mihomo/Clash, Hiddify subscription) always carries sni and insecure=1.
+- Hiddify import without timeout: the subscription format is path-based now (`/api/sub/:token/hiddify`, no query inside the deep link); the legacy query form still works. "Copy direct AnyTLS link" and QR are prominent as the reliable path, with a note that subscription fetch needs the phone to reach the panel port.
+- Truer diagnostics and logs: the real core version is read from the process log/binary (no more bogus v0.0.0 parsed from 0.0.0.0), log level comes from the real `level=` field so info lines are not errors, and each config's SNI/insecure appear in the report.
+
 ## 1.0.1 — 2026-12-17
 
 ### فارسی

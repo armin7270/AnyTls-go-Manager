@@ -272,7 +272,7 @@ export const api = {
   async getSubFormat(token: string, format: 'anytls' | 'singbox' | 'clash'): Promise<string> {
     let res: Response;
     try {
-      res = await fetch(`/api/sub/${encodeURIComponent(token)}?format=${format}`);
+      res = await fetch(`/api/sub/${encodeURIComponent(token)}/${format}`);
     } catch {
       throw new ApiError('network', 0);
     }

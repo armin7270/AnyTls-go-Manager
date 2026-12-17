@@ -22,13 +22,21 @@ export function trafficPercent(usedBytes: number, limitGB: number): number | nul
   return Math.min(100, (usedBytes / limitBytes) * 100);
 }
 
+/** Clean SNI presets from the original upstream panel; SNI is required. */
+export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
+export const DEFAULT_SNI: string = SNI_PRESETS[0];
+
+export function effectiveSni(sni?: string | null): string {
+  const v = typeof sni === 'string' ? sni.trim().toLowerCase() : '';
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(v)
+    ? v
+    : DEFAULT_SNI;
+}
+
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
-  const cleanSni = config.sni ? config.sni.trim() : '';
-  const params: string[] = [];
-  if (cleanSni) params.push(`sni=${encodeURIComponent(cleanSni)}`);
-  if (config.insecure) params.push('insecure=1');
-  const query = params.length ? `?${params.join('&')}` : '';
+  // Always sni + insecure=1: self-signed cert, no connect without them.
+  const query = `?sni=${encodeURIComponent(effectiveSni(config.sni))}&insecure=1`;
   // Standard AnyTLS URI: anytls://password@host:port?params#remark
   return `anytls://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}${query}#${encodeURIComponent(config.remark)}`;
 }
@@ -42,7 +50,7 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
  */
 export function generateSingBoxJson(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
-  const cleanSni = config.sni ? config.sni.trim() : '';
+  const cleanSni = effectiveSni(config.sni);
   const full = {
     log: { level: 'info', timestamp: true },
     dns: {
@@ -92,8 +100,8 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
         min_idle_session: 0,
         tls: {
           enabled: true,
-          server_name: cleanSni || cleanHost,
-          insecure: config.insecure,
+          server_name: cleanSni,
+          insecure: true,
         },
         domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
       },
@@ -125,7 +133,7 @@ function yamlQuote(value: string): string {
  */
 export function generateClashYaml(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
-  const cleanSni = config.sni ? config.sni.trim() : '';
+  const cleanSni = effectiveSni(config.sni);
   const name = yamlQuote(config.remark);
   const lines = [
     '# TipsTopNetwork AnyTLS — full-tunnel anti-leak config for Mihomo/Clash.Meta',
@@ -188,9 +196,9 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     `    port: ${config.port}`,
     `    password: ${yamlQuote(config.password)}`,
   ];
-  if (cleanSni) lines.push(`    sni: ${yamlQuote(cleanSni)}`);
+  lines.push(`    sni: ${yamlQuote(cleanSni)}`);
   lines.push(
-    `    skip-cert-verify: ${config.insecure ? 'true' : 'false'}`,
+    '    skip-cert-verify: true',
     '    udp: true',
     '    idle-session-check-interval: 30',
     '    idle-session-timeout: 30',

@@ -3,7 +3,17 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.1';
+export const PANEL_VERSION = '1.0.2';
+
+/**
+ * Clean SNI presets from the original upstream panel (CreateEditModal):
+ * SNI was on by default there with cloudflare.com preselected. AnyTLS
+ * presents a self-signed certificate, so a clean camouflage SNI plus
+ * insecure=1 is what lets Hiddify/sing-box connect at all; a config
+ * without SNI (or with insecure off) simply never connects.
+ */
+export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
+export const DEFAULT_SNI: string = SNI_PRESETS[0];
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 
@@ -60,6 +70,8 @@ export interface AppData {
   };
   configs: StoredConfig[];
   auditLog: AuditEntry[];
+  /** One-time data migrations already applied, e.g. '1.0.2-sni-insecure'. */
+  migrations?: string[];
 }
 
 // Single-shape result type (instead of a discriminated union) so it works
@@ -165,7 +177,7 @@ export interface NormalizedConfigInput {
 
 export function validateConfigInput(
   input: unknown,
-  opts: { passwordRequired?: boolean } = {},
+  opts: { passwordRequired?: boolean; allowEmptySni?: boolean } = {},
 ): ValidationResult<NormalizedConfigInput> {
   if (!isPlainObject(input)) return fail('Request body must be a JSON object');
 
@@ -198,14 +210,21 @@ export function validateConfigInput(
     return fail('password is required', 'password');
   }
 
-  // sni
+  // sni — required since 1.0.2. AnyTLS serves a self-signed certificate;
+  // without a clean camouflage SNI the client TLS handshake is rejected
+  // (Hiddify never connects). Stored legacy configs are migrated to
+  // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
   if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
-    sni = input.sni.trim();
-    if (sni !== '' && !isValidHostname(sni)) {
-      return fail('sni must be empty or a valid hostname', 'sni');
+    sni = input.sni.trim().toLowerCase();
+  }
+  if (sni === '') {
+    if (!opts.allowEmptySni) {
+      return fail('sni is required (clean camouflage domain, e.g. cloudflare.com)', 'sni');
     }
+  } else if (!isValidHostname(sni)) {
+    return fail('sni must be a valid hostname', 'sni');
   }
 
   // trafficLimitGB
@@ -397,10 +416,18 @@ function hostForUrl(host: string): string {
   return isValidIpv6(host) ? `[${host}]` : host;
 }
 
+/** SNI actually emitted: the stored one, or the clean default for legacy rows. */
+export function effectiveSni(sni?: string | null): string {
+  const v = typeof sni === 'string' ? sni.trim().toLowerCase() : '';
+  return v && isValidHostname(v) ? v : DEFAULT_SNI;
+}
+
 export function generateAnyTlsLink(params: LinkParams): string {
   const query = new URLSearchParams();
-  if (params.sni) query.set('sni', params.sni);
-  if (params.insecure) query.set('insecure', '1');
+  // Always emit sni + insecure=1: the server certificate is self-signed,
+  // so a link without them cannot connect in Hiddify/sing-box.
+  query.set('sni', effectiveSni(params.sni));
+  query.set('insecure', '1');
   const qs = query.toString();
   return (
     `anytls://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}` +
@@ -418,8 +445,8 @@ export function generateSingBox(params: LinkParams): Record<string, unknown> {
     password: params.password,
     tls: {
       enabled: true,
-      server_name: params.sni || params.host,
-      insecure: Boolean(params.insecure),
+      server_name: effectiveSni(params.sni),
+      insecure: true,
     },
   };
 }
@@ -489,8 +516,8 @@ export function generateSingBoxFull(params: LinkParams): Record<string, unknown>
         min_idle_session: 0,
         tls: {
           enabled: true,
-          server_name: params.sni || params.host,
-          insecure: Boolean(params.insecure),
+          server_name: effectiveSni(params.sni),
+          insecure: true,
         },
         domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
       },
@@ -580,9 +607,9 @@ export function generateClash(params: LinkParams): string {
     `    port: ${params.port}`,
     `    password: ${yamlString(params.password)}`,
   ];
-  if (params.sni) lines.push(`    sni: ${yamlString(params.sni)}`);
+  lines.push(`    sni: ${yamlString(effectiveSni(params.sni))}`);
   lines.push(
-    `    skip-cert-verify: ${params.insecure ? 'true' : 'false'}`,
+    `    skip-cert-verify: true`,
     '    udp: true',
     '    idle-session-check-interval: 30',
     '    idle-session-timeout: 30',
@@ -701,7 +728,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       tags: raw.tags ?? [],
       insecure: raw.insecure ?? true,
     },
-    { passwordRequired: true },
+    { passwordRequired: true, allowEmptySni: true },
   );
   if (!validated.ok) return fail(validated.error || 'Invalid config in backup', validated.field);
   const v = validated.value;
@@ -738,7 +765,8 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       remark: v.remark,
       port: v.port,
       password: v.password as string,
-      sni: v.sni,
+      // Legacy rows without SNI get the clean default so their links work.
+      sni: effectiveSni(v.sni),
       trafficLimitGB: v.trafficLimitGB,
       trafficUsedBytes,
       expireDays: v.expireDays,
@@ -853,6 +881,9 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       settings,
       configs,
       auditLog,
+      migrations: Array.isArray((data as any).migrations)
+        ? (data as any).migrations.filter((m: unknown) => typeof m === 'string').slice(0, 50)
+        : undefined,
     },
   };
 }
@@ -953,6 +984,44 @@ export function filterLogEntries(entries: LogEntry[], filter: LogFilter = {}): L
 }
 
 // ---------------------------------------------------------------------------
+// Core version + process log level parsing
+// ---------------------------------------------------------------------------
+
+/**
+ * Extracts the anytls-go version from binary output or a process log line.
+ * The old parser took the first x.y.z it saw, which for `anytls-server -h`
+ * is the default listen address 0.0.0.0 — hence the bogus "v0.0.0" in
+ * diagnostics while the process log clearly said anytls/0.0.13.
+ */
+export function parseCoreVersion(text: string): string | null {
+  const t = String(text ?? '');
+  const named = /anytls[/\s_-]*v?(\d+)\.(\d+)\.(\d+)/i.exec(t);
+  if (named) return `v${named[1]}.${named[2]}.${named[3]}`;
+  const labelled = /\bversion[:\s]+v?(\d+)\.(\d+)\.(\d+)/i.exec(t);
+  if (labelled) return `v${labelled[1]}.${labelled[2]}.${labelled[3]}`;
+  // Bare x.y.z, but never an IP fragment (0.0.0.0, 127.0.0.1, ...).
+  const bare = /(?<![\d.])v?(\d+)\.(\d+)\.(\d+)(?![\d.])/.exec(t);
+  if (bare && !(bare[1] === '0' && bare[2] === '0' && bare[3] === '0')) {
+    return `v${bare[1]}.${bare[2]}.${bare[3]}`;
+  }
+  return null;
+}
+
+/**
+ * Real level of an anytls-go log line. The core writes logrus-style
+ * `level=info|warning|error` to stderr too, so "came from stderr" must
+ * not turn Listening/info lines into errors in diagnostics.
+ */
+export function classifyLogLevel(message: string, fallback: LogLevel = 'info'): LogLevel {
+  const m = /\blevel=(trace|debug|info|warn|warning|error|fatal|panic)\b/i.exec(String(message ?? ''));
+  if (!m) return fallback;
+  const level = m[1].toLowerCase();
+  if (level === 'error' || level === 'fatal' || level === 'panic') return 'error';
+  if (level === 'warn' || level === 'warning') return 'warn';
+  return 'info';
+}
+
+// ---------------------------------------------------------------------------
 // Diagnostic report (one-click, secret-free, shareable)
 // ---------------------------------------------------------------------------
 
@@ -963,6 +1032,10 @@ export interface DiagnosticProcess {
   pid: number | null;
   listening: boolean;
   error: string;
+  /** Camouflage SNI emitted in links (never a secret). */
+  sni: string;
+  /** insecure=1 emitted in links; must be true for the self-signed cert. */
+  insecure: boolean;
 }
 
 export interface DiagnosticInput {
@@ -1094,7 +1167,8 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     for (const p of input.processes) {
       lines.push(
         `- ${p.remark} :${p.port} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
-          `${p.listening ? L.listening : L.notListening}${p.error ? ` error: ${p.error}` : ''}`,
+          `${p.listening ? L.listening : L.notListening} sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}` +
+          `${p.error ? ` error: ${p.error}` : ''}`,
       );
     }
   }

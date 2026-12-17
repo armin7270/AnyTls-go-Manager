@@ -80,6 +80,9 @@ import {
   generateRandomPassword,
   generateSingBoxJson,
   trafficPercent,
+  SNI_PRESETS,
+  DEFAULT_SNI,
+  effectiveSni,
 } from './lib/formatters';
 import { makeT, type Lang, type TFunction } from './lib/i18n';
 
@@ -419,6 +422,75 @@ function Switch({
         className="switch"
         onClick={() => onChange(!checked)}
       />
+    </div>
+  );
+}
+
+/** Required clean SNI with the original upstream presets. No off switch:
+ *  without SNI the self-signed AnyTLS cert never connects in Hiddify. */
+function SniField({
+  sni,
+  setSni,
+  error,
+}: {
+  sni: string;
+  setSni: (value: string) => void;
+  error?: string;
+}) {
+  const { t } = useUi();
+  return (
+    <div>
+      <Field label={t('fieldSniRequired')} error={error}>
+        <input
+          className="input mono"
+          dir="ltr"
+          placeholder={DEFAULT_SNI}
+          value={sni}
+          onChange={(e) => setSni(e.target.value)}
+          required
+        />
+      </Field>
+      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+        <span className="text-xs" style={{ color: 'var(--muted)' }}>
+          {t('sniPresets')}:
+        </span>
+        {SNI_PRESETS.map((d) => (
+          <button
+            key={d}
+            type="button"
+            className={`tab-btn mono ${sni.trim().toLowerCase() === d ? 'active' : ''}`}
+            onClick={() => setSni(d)}
+          >
+            {d}
+          </button>
+        ))}
+      </div>
+      <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
+        {t('sniHint')}
+      </p>
+    </div>
+  );
+}
+
+function InsecureField({
+  insecure,
+  setInsecure,
+}: {
+  insecure: boolean;
+  setInsecure: (value: boolean) => void;
+}) {
+  const { t } = useUi();
+  return (
+    <div>
+      <Switch checked={insecure} onChange={setInsecure} label={t('fieldInsecure')} />
+      <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+        {t('insecureHint')}
+      </p>
+      {!insecure && (
+        <p className="text-xs font-semibold leading-relaxed mt-1" style={{ color: 'var(--error)' }} role="alert">
+          {t('insecureOffWarning')}
+        </p>
+      )}
     </div>
   );
 }
@@ -785,11 +857,10 @@ function ConfigFormModal({
   const [remark, setRemark] = useState(editing?.remark ?? '');
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
   const [password, setPassword] = useState(editing?.password ?? generateRandomPassword());
-  const [sniEnabled, setSniEnabled] = useState(Boolean(editing?.sni));
-  const [sni, setSni] = useState(editing?.sni ?? '');
+  const [sni, setSni] = useState(editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI);
   const [trafficGB, setTrafficGB] = useState(String(editing?.trafficLimitGB ?? 50));
   const [days, setDays] = useState(String(editing?.expireDays ?? 30));
-  const [insecure, setInsecure] = useState(editing?.insecure ?? false);
+  const [insecure, setInsecure] = useState(editing?.insecure ?? true);
   const [tags, setTags] = useState((editing?.tags ?? []).join(', '));
   const [notes, setNotes] = useState(editing?.notes ?? '');
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -814,7 +885,7 @@ function ConfigFormModal({
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
-    if (sniEnabled && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    if (!HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length) return;
 
@@ -822,7 +893,7 @@ function ConfigFormModal({
       remark: remark.trim(),
       port: portNum,
       password,
-      sni: sniEnabled ? sni.trim() : '',
+      sni: sni.trim().toLowerCase(),
       trafficLimitGB: trafficNum,
       expireDays: daysNum,
       insecure,
@@ -885,14 +956,7 @@ function ConfigFormModal({
               </button>
             </span>
           </Field>
-          <div>
-            <Switch checked={sniEnabled} onChange={setSniEnabled} label={t('sniEnabled')} />
-            {sniEnabled && (
-              <Field label={t('fieldSni')} error={errors.sni}>
-                <input className="input mono" dir="ltr" placeholder="example.com" value={sni} onChange={(e) => setSni(e.target.value)} />
-              </Field>
-            )}
-          </div>
+          <SniField sni={sni} setSni={setSni} error={errors.sni} />
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -907,7 +971,7 @@ function ConfigFormModal({
           </Field>
         </div>
 
-        <Switch checked={insecure} onChange={setInsecure} label={t('fieldInsecure')} />
+        <InsecureField insecure={insecure} setInsecure={setInsecure} />
 
         {serverError && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
@@ -941,9 +1005,8 @@ function BulkCreateModal({
   const [startPort, setStartPort] = useState('');
   const [trafficGB, setTrafficGB] = useState('50');
   const [days, setDays] = useState('30');
-  const [sniEnabled, setSniEnabled] = useState(false);
-  const [sni, setSni] = useState('');
-  const [insecure, setInsecure] = useState(false);
+  const [sni, setSni] = useState(DEFAULT_SNI);
+  const [insecure, setInsecure] = useState(true);
   const [tags, setTags] = useState('');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
@@ -957,7 +1020,7 @@ function BulkCreateModal({
     const countNum = Number(count);
     if (!Number.isInteger(countNum) || countNum < 1 || countNum > 500) return setError(t('errBulkCount'));
     if (!prefix.trim()) return setError(t('errBulkPrefix'));
-    if (sniEnabled && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
+    if (!HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
     const startPortNum = startPort.trim() ? Number(startPort) : undefined;
     if (startPortNum !== undefined && (!Number.isInteger(startPortNum) || startPortNum < 1 || startPortNum > 65535))
       return setError(t('errPort'));
@@ -969,7 +1032,7 @@ function BulkCreateModal({
         ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
-        sni: sniEnabled ? sni.trim() : '',
+        sni: sni.trim().toLowerCase(),
         insecure,
         tags: parseTags(tags),
         notes: notes.trim(),
@@ -1014,14 +1077,7 @@ function BulkCreateModal({
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
-          <div>
-            <Switch checked={sniEnabled} onChange={setSniEnabled} label={t('sniEnabled')} />
-            {sniEnabled && (
-              <Field label={t('fieldSni')}>
-                <input className="input mono" dir="ltr" placeholder="example.com" value={sni} onChange={(e) => setSni(e.target.value)} />
-              </Field>
-            )}
-          </div>
+          <SniField sni={sni} setSni={setSni} />
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1035,7 +1091,7 @@ function BulkCreateModal({
             <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
         </div>
-        <Switch checked={insecure} onChange={setInsecure} label={t('fieldInsecure')} />
+        <InsecureField insecure={insecure} setInsecure={setInsecure} />
         {error && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
             {error}
@@ -1250,6 +1306,16 @@ function QrShareModal({
 
         <AntiLeakGuide />
 
+        <div className="w-full">
+          <button type="button" className="btn btn-primary w-full" onClick={() => copyText(link)}>
+            <Link2 size={16} />
+            {t('copyDirectLink')}
+          </button>
+          <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
+            {t('subTimeoutHint')}
+          </p>
+        </div>
+
         <div className="w-full" style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
           <span className="field-label">{t('subLink')}</span>
           <div className="flex gap-2">
@@ -1266,7 +1332,7 @@ function QrShareModal({
             </a>
             <a
               className="btn btn-sm btn-primary flex-1"
-              href={`hiddify://import/${window.location.origin}/api/sub/${config.subToken}?format=hiddify#${encodeURIComponent(config.remark)}`}
+              href={`hiddify://import/${window.location.origin}/api/sub/${config.subToken}/hiddify#${encodeURIComponent(config.remark)}`}
             >
               <Share2 size={15} />
               {t('addToHiddify')}
@@ -2041,7 +2107,7 @@ function ConfigCard({
           <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>{config.remark}</h3>
           <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
             :{config.port}
-            {config.sni ? ` · ${config.sni}` : ''}
+            {` · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
             <input
@@ -2426,7 +2492,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.1';
+    : 'v1.0.2';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -2934,7 +3000,7 @@ function Dashboard({
                     </td>
                     <td className="mono" dir="ltr">
                       {config.port}
-                      {config.sni ? <span style={{ color: 'var(--muted)' }}> · {config.sni}</span> : null}
+                      <span style={{ color: 'var(--muted)' }}> · SNI {effectiveSni(config.sni)}</span>
                     </td>
                     <td>
                       <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
@@ -3319,17 +3385,20 @@ function SubPage({ token }: { token: string }) {
               </div>
             </dl>
 
+            <button type="button" className="btn btn-primary w-full" onClick={() => copyText(info.link)}>
+              <Link2 size={16} />
+              {t('copyDirectLink')}
+            </button>
             <a
-              className="btn btn-primary w-full"
-              href={`hiddify://import/${window.location.origin}/api/sub/${token}?format=hiddify#${encodeURIComponent(info.remark)}`}
+              className="btn w-full"
+              href={`hiddify://import/${window.location.origin}/api/sub/${token}/hiddify#${encodeURIComponent(info.remark)}`}
             >
               <Share2 size={16} />
               {t('addToHiddify')}
             </a>
-            <button type="button" className="btn w-full" onClick={() => copyText(info.link)}>
-              <Link2 size={16} />
-              {t('subCopyLink')}
-            </button>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+              {t('subTimeoutHint')}
+            </p>
             <div className="flex gap-2 w-full">
               <button type="button" className="btn flex-1" onClick={() => void copyFormat('singbox')}>
                 <Copy size={15} />

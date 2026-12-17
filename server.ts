@@ -40,6 +40,10 @@ import {
   redactLogText,
   filterLogEntries,
   buildDiagnosticReport,
+  DEFAULT_SNI,
+  effectiveSni,
+  parseCoreVersion,
+  classifyLogLevel,
   MAX_LOG_ENTRIES,
   MAX_LOG_MESSAGE_CHARS,
   type LogEntry,
@@ -55,6 +59,8 @@ function createZipArchive(options?: any) {
 }
 
 const GITHUB_FORK = 'armin7270/AnyTls-go-Manager';
+/** Core version seen in a running process log line, e.g. anytls/0.0.13. */
+let observedCoreVersion: string | null = null;
 const SYSTEMD_UNIT = '/etc/systemd/system/anytls-panel.service';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
@@ -190,6 +196,7 @@ function freshData(): AppData {
     settings: { firewallAuto: false, trafficAccounting: true },
     configs: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
+    migrations: ['1.0.2-sni-insecure'],
   };
 }
 
@@ -272,9 +279,18 @@ function normalizeData(data: AppData): boolean {
       cfg.notes = '';
       changed = true;
     }
-    if (typeof cfg.sni !== 'string') {
-      cfg.sni = '';
+    if (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni) {
+      // 1.0.2 migration: legacy configs without a clean SNI could never
+      // connect in Hiddify (self-signed cert). Give them the clean default;
+      // password/port/subscription token stay untouched and the running
+      // process needs no restart (SNI/insecure are client-side link data).
+      const before = typeof cfg.sni === 'string' ? cfg.sni : '';
+      cfg.sni = effectiveSni(cfg.sni);
       changed = true;
+      console.warn(
+        `[Panel] Migration 1.0.2: config "${cfg.remark}" SNI "${before || '(empty)'}" -> "${cfg.sni}" so its link can connect.`,
+      );
+      addAudit(data, 'config.sni-migrated', `${cfg.remark} port ${cfg.port} sni=${cfg.sni}`);
     }
     if (typeof cfg.insecure !== 'boolean') {
       cfg.insecure = true;
@@ -292,6 +308,25 @@ function normalizeData(data: AppData): boolean {
       cfg.lastCounterBytes = null;
       changed = true;
     }
+  }
+
+  // One-time 1.0.2 migration: configs saved with insecure=false (the old UI
+  // default) can never connect to the self-signed anytls certificate.
+  // Flip them once and record it, so a deliberate later change is respected.
+  if (!Array.isArray(d.migrations)) d.migrations = [];
+  if (!d.migrations.includes('1.0.2-sni-insecure')) {
+    for (const cfg of d.configs as StoredConfig[]) {
+      if (cfg.insecure !== true) {
+        cfg.insecure = true;
+        changed = true;
+        console.warn(
+          `[Panel] Migration 1.0.2: config "${cfg.remark}" insecure=false -> true (self-signed certificate).`,
+        );
+        addAudit(data, 'config.insecure-migrated', `${cfg.remark} port ${cfg.port} insecure=1`);
+      }
+    }
+    d.migrations.push('1.0.2-sni-insecure');
+    changed = true;
   }
   return changed;
 }
@@ -744,20 +779,23 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
       }
     }, 600);
 
-    child.stdout?.on('data', (data: Buffer) => {
-      const msg = maskSecret(data.toString().trim(), config.password);
-      if (msg) {
-        addProcessLog(config.id, msg);
-        console.log(`[AnyTLS ${config.port}] ${msg}`);
+    // anytls-go writes logrus lines (level=info|warning|error) to stderr
+    // as well; classify by the real level= field, line by line, so
+    // "Listening" info lines never show up as errors in diagnostics.
+    const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
+      for (const rawLine of data.toString().split(/\r?\n/)) {
+        const msg = maskSecret(rawLine.trim(), config.password);
+        if (!msg) continue;
+        const seenVersion = parseCoreVersion(msg);
+        if (seenVersion) observedCoreVersion = seenVersion;
+        const level = classifyLogLevel(msg, fallback);
+        addProcessLog(config.id, msg, level);
+        if (level === 'error') console.error(`[AnyTLS ${config.port}] ${msg}`);
+        else console.log(`[AnyTLS ${config.port}] ${msg}`);
       }
-    });
-    child.stderr?.on('data', (data: Buffer) => {
-      const msg = maskSecret(data.toString().trim(), config.password);
-      if (msg) {
-        addProcessLog(config.id, msg, 'error');
-        console.error(`[AnyTLS ${config.port}] ${msg}`);
-      }
-    });
+    };
+    child.stdout?.on('data', (data: Buffer) => ingestCoreOutput(data, 'info'));
+    child.stderr?.on('data', (data: Buffer) => ingestCoreOutput(data, 'error'));
     child.on('error', (err: Error) => {
       info.status = 'failed';
       info.error = `Process error: ${err.message}`;
@@ -1327,29 +1365,48 @@ let cachedAnytlsVersion: string | null = null;
 let anytlsVersionPromise: Promise<string> | null = null;
 
 function getAnytlsVersion(): Promise<string> {
-  if (cachedAnytlsVersion) return Promise.resolve(cachedAnytlsVersion);
+  // A running process already told us its version (anytls/0.0.13 in its
+  // log); that beats probing the binary, whose -h output starts with the
+  // default listen address 0.0.0.0 and used to parse as bogus "v0.0.0".
+  if (observedCoreVersion) return Promise.resolve(observedCoreVersion);
+  if (cachedAnytlsVersion && cachedAnytlsVersion !== 'unknown') {
+    return Promise.resolve(cachedAnytlsVersion);
+  }
   if (anytlsVersionPromise) return anytlsVersionPromise;
   anytlsVersionPromise = (async () => {
-    const binaryPath = getAnyTlsBinaryPath();
-    if (!binaryPath) return 'unknown';
-    for (const flag of ['-h', '--help', '-version', '--version']) {
-      try {
-        const { stdout, stderr } = await execFileAsync(binaryPath, [flag], 3000);
-        const m = /v?(\d+\.\d+\.\d+)/.exec(`${stdout}\n${stderr}`);
-        if (m) {
-          cachedAnytlsVersion = `v${m[1]}`;
-          return cachedAnytlsVersion;
-        }
-      } catch (err: any) {
-        const m = /v?(\d+\.\d+\.\d+)/.exec(`${err.stdout || ''}\n${err.stderr || ''}`);
-        if (m) {
-          cachedAnytlsVersion = `v${m[1]}`;
-          return cachedAnytlsVersion;
+    try {
+      const binaryPath = getAnyTlsBinaryPath();
+      if (!binaryPath) return observedCoreVersion || 'unknown';
+      for (const flag of ['-version', '--version', '-h', '--help']) {
+        try {
+          const { stdout, stderr } = await execFileAsync(binaryPath, [flag], 3000);
+          const v = parseCoreVersion(`${stdout}\n${stderr}`);
+          if (v) {
+            cachedAnytlsVersion = v;
+            return v;
+          }
+        } catch (err: any) {
+          const v = parseCoreVersion(`${err.stdout || ''}\n${err.stderr || ''}`);
+          if (v) {
+            cachedAnytlsVersion = v;
+            return v;
+          }
         }
       }
+      // Fall back to any version already seen in the live log buffer.
+      for (let i = liveLogs.length - 1; i >= 0; i--) {
+        const v = parseCoreVersion(liveLogs[i].message);
+        if (v) {
+          cachedAnytlsVersion = v;
+          return v;
+        }
+      }
+      return observedCoreVersion || 'unknown';
+    } finally {
+      // Never cache 'unknown' forever: a process may start later and
+      // announce its real version in the log.
+      anytlsVersionPromise = null;
     }
-    cachedAnytlsVersion = 'unknown';
-    return cachedAnytlsVersion;
   })();
   return anytlsVersionPromise;
 }
@@ -1972,7 +2029,11 @@ async function startServer() {
   });
 
   // -------------------------------------------------- Public subscription
-  app.get('/api/sub/:token', (req: Request, res: Response) => {
+  // Path-based format (/api/sub/:token/hiddify) is the primary form since
+  // 1.0.2: a ?format= query inside the hiddify://import/ deep link made
+  // Hiddify 5.9.15 fail the profile fetch with NET_TIMEOUT. The legacy
+  // query form stays supported for already-shared links.
+  const handleSubscription = (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
     const hits = (subHits.get(ip) || []).filter((t) => now - t < SUB_RATE_WINDOW_MS);
@@ -2006,7 +2067,12 @@ async function startServer() {
       insecure: cfg.insecure,
       remark: cfg.remark,
     };
-    const format = typeof req.query.format === 'string' ? req.query.format : 'json';
+    const format =
+      typeof req.params.format === 'string'
+        ? req.params.format
+        : typeof req.query.format === 'string'
+          ? req.query.format
+          : 'json';
     const link = generateAnyTlsLink(params);
 
     // Headers Hiddify reads from a subscription response. They carry only
@@ -2071,15 +2137,17 @@ async function startServer() {
       sni: cfg.sni,
       link,
       formats: {
-        hiddify: `/api/sub/${cfg.subToken}?format=hiddify`,
-        anytls: `/api/sub/${cfg.subToken}?format=anytls`,
-        singbox: `/api/sub/${cfg.subToken}?format=singbox`,
-        clash: `/api/sub/${cfg.subToken}?format=clash`,
+        hiddify: `/api/sub/${cfg.subToken}/hiddify`,
+        anytls: `/api/sub/${cfg.subToken}/anytls`,
+        singbox: `/api/sub/${cfg.subToken}/singbox`,
+        clash: `/api/sub/${cfg.subToken}/clash`,
       },
       antiLeakNote:
         'An AnyTLS link alone does not control DNS/routing. In Hiddify use the hiddify subscription and apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
     });
-  });
+  };
+  app.get('/api/sub/:token/:format', handleSubscription);
+  app.get('/api/sub/:token', handleSubscription);
 
   // -------------------------------------------------- Server status
   app.get('/api/server/status', requireAuth, async (_req: Request, res: Response) => {
@@ -2317,6 +2385,8 @@ async function startServer() {
         status: processStatusFor(c),
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
+        sni: effectiveSni(c.sni),
+        insecure: true,
         error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
       })),
       recentErrors,

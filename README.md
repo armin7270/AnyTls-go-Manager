@@ -177,6 +177,21 @@ actual panel port.)
 anytls://PASSWORD@HOST:PORT?sni=DOMAIN&insecure=1#REMARK
 ```
 
+SNI تمیز اجباری است (پیش‌فرض‌ها: `cloudflare.com`، `speedtest.net`،
+`yahoo.com`، `zoom.us`) و `insecure=1` همیشه در خروجی هست، چون گواهی
+anytls خودامضاست و بدون این دو، Hiddify/sing-box وصل نمی‌شود. اشتراک
+Hiddify مسیرمحور است: `/api/sub/<token>/hiddify`؛ اگر افزودن اشتراک
+timeout داد، لینک مستقیم AnyTLS را در Hiddify پیست کنید (fetch اشتراک
+نیازمند رسیدن گوشی به پورت پنل است).
+
+A clean SNI is required (presets: `cloudflare.com`, `speedtest.net`,
+`yahoo.com`, `zoom.us`) and `insecure=1` is always emitted, because the
+anytls certificate is self-signed and Hiddify/sing-box cannot connect
+without both. The Hiddify subscription is path-based:
+`/api/sub/<token>/hiddify`; if subscription import times out, paste the
+direct AnyTLS link into Hiddify (subscription fetch needs the phone to
+reach the panel port).
+
 ## دستورهای سرویس — Service Commands
 
 | Command | Description |
