@@ -34,6 +34,9 @@ export interface AnyTlsConfig {
   processError: string | null;
   trafficHistory: TrafficPoint[];
   certPinSha256?: string;
+  obfsPassword?: string;
+  portRangeEnd?: number;
+  hopIntervalSec?: number;
   groupId?: string;
 }
 
@@ -105,6 +108,11 @@ export interface ConfigPayload {
   tags: string[];
   groupId?: string;
   confirmProtocolChange?: boolean;
+  obfsEnabled?: boolean;
+  obfsPassword?: string;
+  portHopping?: boolean;
+  portRangeEnd?: number;
+  hopIntervalSec?: number;
 }
 
 export interface ToggleResponse {
@@ -136,6 +144,9 @@ export interface BulkCreatePayload {
   insecure: boolean;
   tags: string[];
   notes: string;
+  obfsEnabled?: boolean;
+  portHopping?: boolean;
+  hopIntervalSec?: number;
 }
 
 export interface BulkCreateResponse {
