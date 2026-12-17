@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.4';
+export const PANEL_VERSION = '1.1.5';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -122,9 +122,18 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh';
 export function normalizeProtocol(value: unknown): ConfigProtocol {
-  return value === 'hysteria2' ? 'hysteria2' : 'anytls';
+  return value === 'hysteria2' || value === 'ssh' ? value : 'anytls';
+}
+/** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
+export function protocolRank(p: unknown): number {
+  const v = normalizeProtocol(p);
+  return v === 'anytls' ? 0 : v === 'ssh' ? 1 : 2;
+}
+export function protocolLabel(p: unknown): string {
+  const v = normalizeProtocol(p);
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -140,14 +149,8 @@ export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 're
 ): T[] {
   const key = configGroupKey(cfg);
   const members = configs.filter((c) => configGroupKey(c) === key);
-  // AnyTLS first, then Hysteria2, so clients list TCP before UDP.
-  return members.sort((a, b) =>
-    normalizeProtocol(a.protocol) === normalizeProtocol(b.protocol)
-      ? 0
-      : normalizeProtocol(a.protocol) === 'anytls'
-        ? -1
-        : 1,
-  );
+  // AnyTLS first (TCP default), then SSH (TCP), then Hysteria2 (UDP).
+  return members.sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
 }
 
 export interface TrafficHistoryPoint {
@@ -193,6 +196,10 @@ export interface StoredConfig {
    * Hiddify instead of losing the previous protocol.
    */
   groupId?: string;
+  /** SSH tunnel account name (1.1.5), e.g. tip-ab12cd34. No shell. */
+  sshUsername?: string;
+  /** SSH host public key line delivered to clients for host-key pinning. */
+  sshHostKey?: string;
 }
 
 export interface AuditEntry {
@@ -1114,8 +1121,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (input.protocol !== 'anytls' && input.protocol !== 'hysteria2') {
-      return fail("protocol must be 'anytls' or 'hysteria2'", 'protocol');
+    if (input.protocol !== 'anytls' && input.protocol !== 'hysteria2' && input.protocol !== 'ssh') {
+      return fail("protocol must be 'anytls', 'hysteria2' or 'ssh'", 'protocol');
     }
     protocol = input.protocol;
   }
@@ -1146,8 +1153,8 @@ export function validateConfigInput(
   // (Hiddify never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
-  if (protocol === 'hysteria2') {
-    // 1.1.3: Hysteria2 has no user-chosen SNI. Any supplied value is
+  if (protocol === 'hysteria2' || protocol === 'ssh') {
+    // Hysteria2/SSH have no user-chosen SNI. Any supplied value is
     // ignored; the server always uses the panel certificate domain or
     // the self-signed pin in outputs.
     sni = '';
@@ -1156,7 +1163,7 @@ export function validateConfigInput(
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2') {
+    if (protocol === 'hysteria2' || protocol === 'ssh') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (!opts.allowEmptySni) {
@@ -1220,7 +1227,7 @@ export function validateConfigInput(
   // Rotating SNI list (optional, 1..4). Primary sni stays first.
   // Hysteria2 has no SNI rotation: keep at most the single server_name.
   let sniList: string[] = sni ? [sni] : [];
-  if (protocol !== 'hysteria2' && input.sniList !== undefined && input.sniList !== null) {
+  if (protocol === 'anytls' && input.sniList !== undefined && input.sniList !== null) {
     if (!Array.isArray(input.sniList) || input.sniList.length < 1 || input.sniList.length > 4) {
       return fail('sniList must be an array of 1 to 4 hostnames', 'sniList');
     }
@@ -1283,7 +1290,7 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? [] : sniList, trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' ? sniList : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,6 +1500,8 @@ export interface LinkParams {
   obfsPassword?: string;
   portRangeEnd?: number;
   hopIntervalSec?: number;
+  sshUsername?: string;
+  sshHostKey?: string;
 }
 
 /**
@@ -1585,10 +1594,48 @@ export function generateHysteria2Link(params: LinkParams): string {
 }
 
 /** Direct link for the config protocol (anytls:// or hysteria2://). */
+export function generateSshLink(params: LinkParams): string {
+  const user = encodeURIComponent(params.sshUsername || 'tip-tunnel');
+  return `ssh://${user}:${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
+}
+
+/** Dedicated sshd config for one tunnel account: forwarding only, no shell. */
+export function buildSshdConfig(opts: { port: number; username: string; hostKeyFile: string; pidFile: string }): string {
+  return [
+    `Port ${opts.port}`,
+    'ListenAddress 0.0.0.0',
+    `HostKey ${opts.hostKeyFile}`,
+    `PidFile ${opts.pidFile}`,
+    'Protocol 2',
+    'PasswordAuthentication yes',
+    'PubkeyAuthentication no',
+    'ChallengeResponseAuthentication no',
+    'KbdInteractiveAuthentication no',
+    'PermitRootLogin no',
+    `AllowUsers ${opts.username}`,
+    'ForceCommand /bin/false',
+    'PermitTTY no',
+    'X11Forwarding no',
+    'AllowAgentForwarding no',
+    'AllowTcpForwarding local',
+    'PermitOpen *:*',
+    'GatewayPorts no',
+    'PermitTunnel no',
+    'MaxSessions 0',
+    'MaxAuthTries 3',
+    'LoginGraceTime 30',
+    'ClientAliveInterval 30',
+    'ClientAliveCountMax 3',
+    'UsePAM no',
+    'StrictModes no',
+    'LogLevel INFO',
+    '',
+  ].join('\n');
+}
+
 export function generateDirectLink(params: LinkParams): string {
-  return normalizeProtocol(params.protocol) === 'hysteria2'
-    ? generateHysteria2Link(params)
-    : generateAnyTlsLink(params);
+  const p = normalizeProtocol(params.protocol);
+  return p === 'hysteria2' ? generateHysteria2Link(params) : p === 'ssh' ? generateSshLink(params) : generateAnyTlsLink(params);
 }
 
 /**
@@ -1630,7 +1677,7 @@ export function buildHysteria2ServerYaml(opts: {
 }
 
 export function generateSingBox(params: LinkParams): Record<string, unknown> {
-  if (normalizeProtocol(params.protocol) === 'hysteria2') {
+  if (normalizeProtocol(params.protocol) !== 'anytls') {
     return singBoxOutbounds(params)[0];
   }
   return {
@@ -1706,6 +1753,21 @@ export function singBoxOutbounds(
       ...direct,
     ];
   }
+  if (normalizeProtocol(params.protocol) === 'ssh') {
+    return [
+      {
+        type: 'ssh',
+        tag: tagBase,
+        server: params.host,
+        server_port: params.port,
+        user: params.sshUsername || 'tip-tunnel',
+        password: params.password,
+        ...(params.sshHostKey ? { host_key: [params.sshHostKey] } : {}),
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
   const list = effectiveSniList(params);
   const make = (tag: string, sni: string): Record<string, unknown> => ({
     type: 'anytls',
@@ -1717,12 +1779,6 @@ export function singBoxOutbounds(
     idle_session_timeout: '30s',
     min_idle_session: 1,
     tls: { enabled: true, server_name: sni, insecure: true },
-    // 1.0.9 root fix: Hiddify's subscription parser keeps only the
-    // outbounds and drops the dns section, so an outbound referencing
-    // domain_resolver "dns-bootstrap" fails import with
-    // "domain resolver not found: dns-bootstrap". The Hiddify variant
-    // omits the reference (Hiddify resolves the server domain with its
-    // own outbound resolver); the full sing-box config keeps it.
     ...(options.hiddify
       ? {}
       : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
@@ -1752,30 +1808,18 @@ export function generateSingBoxFull(
   return generateSingBoxFullMulti([params], options);
 }
 
-/**
- * Multi-protocol group config (1.1.1): every member protocol side by side
- * under one selector tagged "proxy", so Hiddify/sing-box show AnyTLS and
- * Hysteria2 together and the user chooses. A single member keeps the exact
- * pre-1.1.1 shape (urltest SNI rotation / plain outbound).
- */
 export function generateSingBoxFullMulti(
   paramsList: LinkParams[],
   options: { hiddify?: boolean } = {},
 ): Record<string, unknown> {
-  const list = [...paramsList].sort((a, b) =>
-    normalizeProtocol(a.protocol) === normalizeProtocol(b.protocol)
-      ? 0
-      : normalizeProtocol(a.protocol) === 'anytls'
-        ? -1
-        : 1,
-  );
+  const list = [...paramsList].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
   const memberOutbounds: Record<string, unknown>[] = [];
   const selectorTags: string[] = [];
   if (list.length === 1) {
     memberOutbounds.push(...singBoxOutbounds(list[0], { ...options, includeDirect: false }));
   } else {
     for (const params of list) {
-      const label = normalizeProtocol(params.protocol) === 'hysteria2' ? 'Hysteria2' : 'AnyTLS';
+      const label = protocolLabel(params.protocol);
       let tagBase = `${params.remark} · ${label}`;
       if (selectorTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
       selectorTags.push(tagBase);
@@ -1845,24 +1889,17 @@ export function generateSingBoxFullMulti(
   };
 }
 
-/**
- * Subscription payload for Hiddify (1.0.9): same anti-leak sing-box JSON
- * and SNI rotation, but no outbound/route reference to a dns server tag,
- * because Hiddify drops the dns section on import and then rejects the
- * profile with "domain resolver not found: dns-bootstrap".
- */
 export function generateHiddifySingBox(params: LinkParams): Record<string, unknown> {
   return generateSingBoxFull(params, { hiddify: true });
 }
 
-/** Group subscription for Hiddify: all protocols, no dns-bootstrap refs. */
 export function generateHiddifySingBoxMulti(paramsList: LinkParams[]): Record<string, unknown> {
   return generateSingBoxFullMulti(paramsList, { hiddify: true });
 }
 
 /** Direct links of one config (AnyTLS SNI rotation = one link per SNI). */
 export function directLinksFor(params: LinkParams): string[] {
-  if (normalizeProtocol(params.protocol) === 'hysteria2') return [generateHysteria2Link(params)];
+  if (normalizeProtocol(params.protocol) !== 'anytls') return [generateDirectLink(params)];
   const list = effectiveSniList(params);
   return list.map((sni) =>
     generateAnyTlsLink({
@@ -1951,8 +1988,9 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
   const multi = list.length > 1;
   for (const item of list) {
     const isHy2 = normalizeProtocol(item.protocol) === 'hysteria2';
-    const label = isHy2 ? 'Hysteria2' : 'AnyTLS';
-    const sniList = isHy2 ? [item.sni || ''] : effectiveSniList(item);
+    const isSsh = normalizeProtocol(item.protocol) === 'ssh';
+    const label = protocolLabel(item.protocol);
+    const sniList = isHy2 || isSsh ? [item.sni || ''] : effectiveSniList(item);
     const baseName = multi ? `${item.remark} · ${label}` : item.remark;
     const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
     for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
@@ -1976,6 +2014,17 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
           : []),
         '    udp: true',
       );
+    } else if (isSsh) {
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: ssh',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    username: ${yamlString(item.sshUsername || 'tip-tunnel')}`,
+        `    password: ${yamlString(item.password)}`,
+        ...(item.sshHostKey ? [`    host-key: ${yamlString(item.sshHostKey)}`] : []),
+        '    udp: false',
+      );
     } else {
       sniList.forEach((sni, idx) => {
         lines.push(
@@ -1995,7 +2044,7 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
     }
   }
   const rotationOnly =
-    !multi && normalizeProtocol(params.protocol) !== 'hysteria2' && effectiveSniList(params).length > 1;
+    !multi && normalizeProtocol(params.protocol) === 'anytls' && effectiveSniList(params).length > 1;
   lines.push(
     '',
     'proxy-groups:',
@@ -2042,9 +2091,9 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
   const totals: Record<string, number> = {};
   const add = (name: unknown, bytes: unknown) => {
     if (typeof name !== 'string') return;
-    const m = /^(anytls|hy2)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
+    const m = /^(anytls|hy2|ssh)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
     if (!m) return;
-    const proto = m[1] === 'hy2' ? 'hysteria2' : 'anytls';
+    const proto = m[1] === 'hy2' ? 'hysteria2' : m[1];
     const key = `${proto}:${Number(m[2])}`;
     const value = typeof bytes === 'number' ? bytes : Number(bytes);
     if (!Number.isFinite(value) || value < 0) return;
@@ -2066,7 +2115,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
     return totals;
   }
   if (typeof input === 'string') {
-    const re = /counter\s+((?:anytls|hy2)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
+    const re = /counter\s+((?:anytls|hy2|ssh)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(input)) !== null) add(m[1], Number(m[2]));
   }
@@ -2165,13 +2214,13 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       protocol: v.protocol,
       // Legacy AnyTLS rows without SNI get the clean default so links work;
       // Hysteria2 keeps its (possibly empty) TLS server_name as-is.
-      sni: v.protocol === 'hysteria2' ? v.sni : effectiveSni(v.sni),
+      sni: v.protocol === 'anytls' ? effectiveSni(v.sni) : v.sni,
       sniList:
-        v.protocol === 'hysteria2'
-          ? v.sni
+        v.protocol === 'anytls'
+          ? effectiveSniList({ sni: v.sni, sniList: v.sniList })
+          : v.sni
             ? [v.sni]
-            : []
-          : effectiveSniList({ sni: v.sni, sniList: v.sniList }),
+            : [],
       certPinSha256:
         typeof raw.certPinSha256 === 'string' && /^[0-9a-fA-F:]{32,128}$/.test(raw.certPinSha256)
           ? raw.certPinSha256
@@ -2195,6 +2244,8 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       obfsPassword: v.protocol === 'hysteria2' && v.obfsEnabled ? v.obfsPassword : undefined,
       portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
       hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
+      sshUsername: v.protocol === 'ssh' && typeof raw.sshUsername === 'string' && /^tip-[a-z0-9-]{1,24}$/.test(raw.sshUsername) ? raw.sshUsername : undefined,
+      sshHostKey: v.protocol === 'ssh' && typeof raw.sshHostKey === 'string' && raw.sshHostKey.length < 2000 ? raw.sshHostKey : undefined,
       groupId:
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId
@@ -2341,6 +2392,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
   }
 
   out = out.replace(/(anytls|hysteria2|hy2):\/\/[^@\s/]+@/gi, '$1://******@');
+  out = out.replace(/(ssh:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1******@');
   out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
   out = out.replace(
@@ -2496,6 +2548,7 @@ export interface DiagnosticProcess {
   udpFirewall?: DiagnosticUdpFirewall;
   obfs?: string;
   portRangeEnd?: number;
+  sshUsername?: string;
 }
 
 export interface DiagnosticUdpFirewall {
@@ -2634,7 +2687,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     trafficOn: fa ? 'روشن' : 'enabled',
     trafficOff: fa ? 'خاموش' : 'disabled',
     lastSync: fa ? 'آخرین همگام‌سازی' : 'last sync',
-    processes: fa ? 'پروسس‌های تونل (AnyTLS/Hysteria2)' : 'Tunnel processes (AnyTLS/Hysteria2)',
+    processes: fa ? 'پروسس‌های تونل (AnyTLS/Hysteria2/SSH)' : 'Tunnel processes (AnyTLS/Hysteria2/SSH)',
     noConfigs: fa ? 'کانفیگی وجود ندارد' : 'no configs',
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
@@ -2720,7 +2773,9 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
           `${p.listening ? L.listening : L.notListening} ` +
           (p.protocol === 'hysteria2'
             ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'} obfs=${p.obfs || 'off'}${p.portRangeEnd ? ` hop=${p.port}-${p.portRangeEnd}/udp` : ''}`
-            : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
+            : p.protocol === 'ssh'
+              ? `ssh_user=${p.sshUsername || '-'} shell=disabled forwarding=local-only`
+              : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,

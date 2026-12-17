@@ -139,6 +139,9 @@ export function subscriptionFetchWarning(origin: string): boolean {
 
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
+  if (config.protocol === 'ssh') {
+    return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
+  }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
     if (config.sni) query.set('sni', config.sni);
@@ -211,7 +214,10 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
     outbounds: (() => {
-      if (config.protocol === 'hysteria2') {
+      if (config.protocol === 'ssh') {
+    return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'hysteria2') {
         return [
           {
             type: 'hysteria2',

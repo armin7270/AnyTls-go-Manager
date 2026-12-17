@@ -1,5 +1,21 @@
 # Changelog — تغییرات
 
+## 1.1.5 — 2026-12-18
+
+- SSH engine (TCP): dedicated sshd per config on its own TCP port
+  (separate from the server management SSH), no-shell tunnel account
+  (nologin shell, ForceCommand /bin/false, no TTY/X11/agent/reverse
+  forwarding, local SOCKS forwarding only, MaxSessions 0), account
+  locked and sessions killed on disable/expire/delete, per-port
+  nftables counting and traffic-cap stop like the other engines.
+  SSH joins the ONE group profile beside AnyTLS (selector default) and
+  Hysteria2: sing-box/Hiddify ssh outbound with host-key pinning,
+  Mihomo/Clash ssh proxy (udp: false), ssh:// direct link, subscription
+  page and tip-ui status/firewall support. install.sh installs
+  openssh-server. Honest limit: SSH is TCP (avoids the Iran UDP block)
+  but does not relay UDP. Next: Xray family step by step, VLESS Reality
+  first, then WebSocket/gRPC/VMess.
+
 ## 1.1.4 — 2026-12-18
 
 - Hysteria2 Salamander obfs (default on for new configs, separate

@@ -12,6 +12,8 @@ import {
   generateHysteria2Link,
   generateDirectLink,
   buildHysteria2ServerYaml,
+  buildSshdConfig,
+  generateSshLink,
   normalizeProtocol,
   parseNftCountersByKey,
   generateSingBox,
@@ -702,7 +704,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.4');
+  assert.equal(PANEL_VERSION, '1.1.5');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1432,4 +1434,35 @@ test('1.1.4 validation: obfs default on, hopping range rules, anytls ignores bot
   assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, hopIntervalSec: 3 }).ok, false);
   const any = validateConfigInput({ remark: 'a', protocol: 'anytls', port: 20000, sni: 'cloudflare.com', obfsEnabled: true, portHopping: true });
   assert.ok(any.ok && any.value.obfsEnabled === false && any.value.portHopping === false && !any.value.portRangeEnd);
+});
+
+test('1.1.5 ssh engine: no-shell sshd config, outputs, group default', () => {
+  const cfg = buildSshdConfig({ port: 22022, username: 'tip-ab12', hostKeyFile: '/data/ssh/host_key', pidFile: '/data/ssh/sshd.pid' });
+  for (const line of ['Port 22022','AllowUsers tip-ab12','ForceCommand /bin/false','PermitTTY no','X11Forwarding no','AllowAgentForwarding no','AllowTcpForwarding local','GatewayPorts no','PermitTunnel no','MaxSessions 0','PermitRootLogin no']) {
+    assert.ok(cfg.includes(line), line);
+  }
+  assert.ok(!cfg.includes('AllowTcpForwarding yes'));
+  const ssh = { host: 'api.example.com', protocol: 'ssh' as const, port: 22022, password: 'ssh-secret-123', remark: 'u', sshUsername: 'tip-ab12', sshHostKey: 'ssh-ed25519 AAAA test' };
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'any-secret-123', remark: 'u', sni: 'cloudflare.com' };
+  assert.equal(generateSshLink(ssh), 'ssh://tip-ab12:ssh-secret-123@api.example.com:22022#u');
+  assert.equal(generateDirectLink(ssh), generateSshLink(ssh));
+  const out: any = generateSingBox(ssh);
+  assert.equal(out.type, 'ssh'); assert.equal(out.user, 'tip-ab12'); assert.deepEqual(out.host_key, ['ssh-ed25519 AAAA test']);
+  const group: any = generateHiddifySingBoxMulti([ssh, any]);
+  const selector = group.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  assert.ok(selector.outbounds.includes('u · SSH'));
+  assert.ok(!JSON.stringify(group.outbounds).includes('dns-bootstrap'));
+  const clash = generateClashMulti([any, ssh]);
+  assert.match(clash, /type: ssh/); assert.match(clash, /username: "tip-ab12"/); assert.match(clash, /udp: false/);
+  assert.ok(!redactLogText(`link ${generateSshLink(ssh)}`, []).includes('ssh-secret-123'));
+  const counters = parseNftCountersByKey('table inet anytls_panel { counter ssh_in_22022 { packets 1 bytes 100 } counter ssh_out_22022 { packets 1 bytes 50 } }');
+  assert.equal(counters['ssh:22022'], 150);
+});
+
+test('1.1.5 validation: ssh needs no sni and ignores hy2 options', () => {
+  const v = validateConfigInput({ remark: 's', protocol: 'ssh', port: 22022, sni: 'cloudflare.com', obfsEnabled: true, portHopping: true });
+  assert.ok(v.ok && v.value.protocol === 'ssh' && v.value.sni === '' && v.value.sniList.length === 0 && !v.value.obfsEnabled && !v.value.portHopping);
+  assert.equal(normalizeProtocol('ssh'), 'ssh');
+  assert.equal(validateConfigInput({ remark: 's', protocol: 'tuic', port: 22022 }).ok, false);
 });

@@ -129,7 +129,10 @@ Engines one by one: 1) Hysteria2, 2) TUIC, 3) SSH (no shell),
   باینری رسمی v2.14.1 با checksum، پروسس UDP جدا برای هر کاربر،
   شمارش nftables روی UDP، خروجی‌های hysteria2:// و sing-box و
   Mihomo و اشتراک Hiddify، tip-ui). ⏳ تست روی سرور/گوشی آرمین مانده.
-- قدم‌های ۲ تا ۴ (TUIC و SSH و AmneziaWG): 🌱 شروع نشده‌اند.
+- قدم ۲ SSH: 🔄 1.1.5 ساخته شد (sshd جدا برای هر کاربر، حساب بدون شل،
+  شمارش nftables روی TCP، اشتراک گروهی یک پروفایل واحد)؛ تست سرور/گوشی مانده.
+- قدم بعدی خانواده Xray قدم‌به‌قدم: اول VLESS Reality، بعد WebSocket و
+  gRPC و VMess روی همان هسته. TUIC و AmneziaWG بعد از آن‌ها.
 
 ## 🌱 شاخه ۷ — آینده / Branch 7 — future
 

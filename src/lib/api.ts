@@ -179,8 +179,8 @@ export const api = {
     });
   },
 
-  async addProtocol(id: string): Promise<{ config: AnyTlsConfig }> {
-    return apiRequest(`/api/configs/${encodeURIComponent(id)}/add-protocol`, { method: 'POST', body: '{}' });
+  async addProtocol(id: string, protocol?: string): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/add-protocol`, { method: 'POST', body: JSON.stringify(protocol ? { protocol } : {}) });
   },
   async rotateSub(id: string): Promise<RotateSubResponse> {
     return apiRequest(`/api/configs/${encodeURIComponent(id)}/rotate-sub`, { method: 'POST' });

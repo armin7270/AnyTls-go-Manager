@@ -228,7 +228,7 @@ echo ""
 echo -e "${CYAN}Step 1/5: Updating system packages and installing dependencies...${NC}"
 apt-get update -y -q
 # nftables is required for real per-config traffic accounting.
-apt-get install -y -q curl wget git ufw tar build-essential unzip nftables
+apt-get install -y -q curl wget git ufw tar build-essential unzip nftables openssh-server
 
 echo -e "${CYAN}Step 2/5: Installing Node.js (v20 LTS)...${NC}"
 if ! command -v node &> /dev/null || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 18 ]; then

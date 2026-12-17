@@ -1082,12 +1082,22 @@ function ProtocolField({
           >
             {t('protocolHysteria2')}
           </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'ssh'}
+            className={`tab-btn flex-1 ${protocol === 'ssh' ? 'active' : ''}`}
+            onClick={() => setProtocol('ssh')}
+          >
+            {t('protocolSsh')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
-        <p className="text-xs" style={{ color: 'var(--muted)' }}>
-          {t('protocolHy2Note')}
-        </p>
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolHy2Note')}</p>
+      )}
+      {protocol === 'ssh' && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolSshNote')}</p>
       )}
     </div>
   );
@@ -1174,6 +1184,15 @@ function Hy2OptionsField({
   );
 }
 
+function SshField({ username }: { username?: string }) {
+  const { t } = useUi();
+  return (
+    <Field label={t('sshAccount')}>
+      <input className="input mono" dir="ltr" value={username || 'tip-…'} readOnly />
+    </Field>
+  );
+}
+
 function ConfigFormModal({
   editing,
   configs,
@@ -1229,7 +1248,7 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (configs.some((c) => c.port === portNum && (c.protocol ?? 'anytls') === protocol && c.id !== editing?.id))
+    else if (configs.some((c) => c.port === portNum && ((c.protocol ?? 'anytls') === 'hysteria2') === (protocol === 'hysteria2') && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
@@ -1245,11 +1264,11 @@ function ConfigFormModal({
       password,
       // Hysteria2 has no user-chosen SNI: the panel certificate domain
       // (or the self-signed pin) is set by the server.
-      sni: protocol === 'hysteria2' ? '' : sni.trim().toLowerCase(),
+      sni: protocol === 'anytls' ? sni.trim().toLowerCase() : '',
       sniList:
-        protocol === 'hysteria2'
-          ? []
-          : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
+        protocol === 'anytls'
+          ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
+          : [],
       trafficLimitGB: trafficNum,
       expireDays: daysNum,
       insecure,
@@ -1356,6 +1375,8 @@ function ConfigFormModal({
           </Field>
           {protocol === 'hysteria2' ? (
             <PanelCertField ssl={ssl} />
+          ) : protocol === 'ssh' ? (
+            <SshField username={editing?.sshUsername} />
           ) : (
             <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
           )}
@@ -1451,11 +1472,11 @@ function BulkCreateModal({
         ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
-        sni: protocol === 'hysteria2' ? '' : sni.trim().toLowerCase(),
+        sni: protocol === 'anytls' ? sni.trim().toLowerCase() : '',
         sniList:
-          protocol === 'hysteria2'
-            ? []
-            : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
+          protocol === 'anytls'
+            ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
+            : [],
         insecure,
         obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
         portHopping: protocol === 'hysteria2' ? portHopping : undefined,
@@ -1506,6 +1527,8 @@ function BulkCreateModal({
           </Field>
           {protocol === 'hysteria2' ? (
             <PanelCertField ssl={ssl} />
+          ) : protocol === 'ssh' ? (
+            <SshField />
           ) : (
             <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
           )}
@@ -1722,7 +1745,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -3177,7 +3200,7 @@ interface ConfigActions {
   onLogs: (config: AnyTlsConfig) => void;
   onToggle: (config: AnyTlsConfig) => void;
   onDelete: (config: AnyTlsConfig) => void;
-  onAddProtocol: (config: AnyTlsConfig) => void;
+  onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol) => void;
 }
 
 function ActionButtons({ config, actions }: { config: AnyTlsConfig; actions: ConfigActions }) {
@@ -3260,13 +3283,13 @@ function ConfigCard({
   selected,
   onSelect,
   actions,
-  singleProtocol,
+  missingProtocols,
 }: {
   config: AnyTlsConfig;
   selected: boolean;
   onSelect: (id: string, checked: boolean) => void;
   actions: ConfigActions;
-  singleProtocol?: boolean;
+  missingProtocols?: ConfigProtocol[];
 }) {
   const { t } = useUi();
   return (
@@ -3286,7 +3309,9 @@ function ConfigCard({
             :{config.port}
             {config.protocol === 'hysteria2'
               ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
-              : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
+              : config.protocol === 'ssh'
+                ? ` · SSH/TCP · ${config.sshUsername || ''}`
+                : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
             <input
@@ -3339,11 +3364,20 @@ function ConfigCard({
         {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
       </p>
 
-      {singleProtocol && (
-        <button type="button" className="btn btn-primary w-full" onClick={() => actions.onAddProtocol(config)}>
-          <Plus size={16} />
-          {t('addSecondProtocol')}
-        </button>
+      {missingProtocols && missingProtocols.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {missingProtocols.map((proto) => (
+            <button
+              key={proto}
+              type="button"
+              className={proto === 'ssh' ? 'btn w-full' : 'btn btn-primary w-full'}
+              onClick={() => actions.onAddProtocol(config, proto)}
+            >
+              <Plus size={16} />
+              {proto === 'ssh' ? t('addSshProtocol') : t('addSecondProtocol')}
+            </button>
+          ))}
+        </div>
       )}
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.65rem' }}>
         <ActionButtons config={config} actions={actions} />
@@ -3677,7 +3711,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.4';
+    : 'v1.1.5';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3793,9 +3827,9 @@ function Dashboard({
     onShare: (config) => setModal({ kind: 'qr', config }),
     onRenew: (config) => setModal({ kind: 'renew', config }),
     onEdit: (config) => setModal({ kind: 'edit', config }),
-    onAddProtocol: async (config) => {
+    onAddProtocol: async (config, protocol) => {
       try {
-        await api.addProtocol(config.id);
+        await api.addProtocol(config.id, protocol);
         toast(t('addSecondProtocolDone'));
         await onReload();
       } catch (err) {
@@ -4160,14 +4194,15 @@ function Dashboard({
                   selected={selected.has(config.id)}
                   onSelect={toggleSelect}
                   actions={actions}
-                  singleProtocol={
-                    !configs.some(
-                      (c) =>
-                        c.id !== config.id &&
-                        ((config.groupId && c.groupId === config.groupId) ||
-                          c.remark.trim().toLowerCase() === config.remark.trim().toLowerCase()),
-                    )
-                  }
+                  missingProtocols={(['anytls', 'hysteria2', 'ssh'] as ConfigProtocol[]).filter(
+                    (proto) =>
+                      !configs.some(
+                        (c) =>
+                          c.protocol === proto &&
+                          ((config.groupId && c.groupId === config.groupId) ||
+                            c.remark.trim().toLowerCase() === config.remark.trim().toLowerCase()),
+                      ),
+                  )}
                 />
               ))}
             </section>
@@ -4235,7 +4270,9 @@ function Dashboard({
                       <span style={{ color: 'var(--muted)' }}>
                         {config.protocol === 'hysteria2'
                           ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
-                          : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
+                          : config.protocol === 'ssh'
+                            ? ` · SSH/TCP · ${config.sshUsername || ''}`
+                            : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
                       </span>
                     </td>
                     <td>
@@ -4728,9 +4765,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -4779,7 +4816,7 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}

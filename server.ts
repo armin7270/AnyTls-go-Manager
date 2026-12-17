@@ -37,6 +37,7 @@ import {
   generateHysteria2Link,
   generateHiddifySingBoxMulti,
   buildHysteria2ServerYaml,
+  buildSshdConfig,
   normalizeProtocol,
   HYSTERIA_VERSION,
   type ConfigProtocol,
@@ -381,7 +382,7 @@ function normalizeData(data: AppData): boolean {
       cfg.notes = '';
       changed = true;
     }
-    if (cfg.protocol !== 'hysteria2' && (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni)) {
+    if (cfg.protocol === 'anytls' && (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni)) {
       // 1.0.2 migration: legacy configs without a clean SNI could never
       // connect in Hiddify (self-signed cert). Give them the clean default;
       // password/port/subscription token stay untouched and the running
@@ -426,6 +427,10 @@ function normalizeData(data: AppData): boolean {
       changed = true;
       console.warn(`[Panel] Migration 1.1.4: Salamander obfs enabled for Hysteria2 config "${cfg.remark}"; refresh the subscription in Hiddify.`);
       addAudit(data, 'config.hy2-salamander-migrated', `${cfg.remark} port ${cfg.port} obfs=salamander`);
+    }
+    if (cfg.protocol === 'ssh') {
+      if (!cfg.sshUsername) { cfg.sshUsername = 'tip-' + cfg.id.replace(/^cfg-/, '').slice(0, 12); changed = true; }
+      if (cfg.sni) { cfg.sni = ''; cfg.sniList = []; changed = true; }
     }
     if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
       cfg.trafficUsedBytes = 0;
@@ -733,6 +738,59 @@ function getHysteriaBinaryPath(): string | null {
   return null;
 }
 
+function getSshdBinaryPath(): string | null {
+  const candidates = [process.env.SSHD_BINARY || '', '/usr/sbin/sshd', '/usr/bin/sshd'].filter(Boolean);
+  for (const p of candidates) { try { if (fs.existsSync(p)) return p; } catch {} }
+  return null;
+}
+function sshUsernameFor(cfg: StoredConfig): string {
+  if (!cfg.sshUsername) cfg.sshUsername = 'tip-' + cfg.id.replace(/^cfg-/, '').slice(0, 12);
+  return cfg.sshUsername;
+}
+async function execInput(file: string, args: string[], input: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (d) => { err += d.toString(); });
+    child.on('error', reject);
+    child.on('exit', (code) => code === 0 ? resolve() : reject(new Error(err.trim() || `${file} exited ${code}`)));
+    child.stdin.end(input);
+  });
+}
+/** Create/lock the no-shell tunnel account. Root standalone only. */
+async function ensureSshAccount(cfg: StoredConfig, enable: boolean): Promise<void> {
+  if (process.env.SSHD_BINARY) return; // isolated test stub: no system users
+  if (os.platform() !== 'linux') throw new Error('SSH engine needs Linux with OpenSSH server.');
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    throw new Error('SSH engine needs the panel running as root (standalone install) to manage tunnel accounts.');
+  }
+  const user = sshUsernameFor(cfg);
+  if (!enable) {
+    await execFileAsync('usermod', ['-L', user]).catch(() => {});
+    await execFileAsync('pkill', ['-u', user]).catch(() => {});
+    return;
+  }
+  const exists = await execFileAsync('id', ['-u', user]).then(() => true).catch(() => false);
+  if (!exists) {
+    await execFileAsync('useradd', ['-M', '-s', '/usr/sbin/nologin', '-c', 'TipsTopNetwork tunnel', user], 15000);
+  } else {
+    await execFileAsync('usermod', ['-s', '/usr/sbin/nologin', user]).catch(() => {});
+  }
+  await execInput('chpasswd', [], `${user}:${cfg.password}\n`);
+  await execFileAsync('usermod', ['-U', user]).catch(() => {});
+}
+async function ensureSshHostKey(cfg: StoredConfig): Promise<{ keyFile: string; pub: string }> {
+  const dir = path.join(DATA_DIR, 'ssh', cfg.id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const keyFile = path.join(dir, 'host_key');
+  if (!fs.existsSync(keyFile)) {
+    await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-f', keyFile, '-N', '', '-q'], 30000);
+    try { fs.chmodSync(keyFile, 0o600); } catch {}
+  }
+  const pub = fs.readFileSync(`${keyFile}.pub`, 'utf8').trim();
+  if (cfg.sshHostKey !== pub) { cfg.sshHostKey = pub; saveData(appData); }
+  return { keyFile, pub };
+}
 function maskSecret(text: string, secret: string): string {
   if (!secret) return text;
   return text.split(secret).join('******');
@@ -1025,13 +1083,15 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
   }
 
   const protocol = normalizeProtocol(config.protocol);
-  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : getAnyTlsBinaryPath();
+  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : getAnyTlsBinaryPath();
   if (!binaryPath) {
     info.status = 'failed';
     info.error =
       protocol === 'hysteria2'
         ? 'hysteria binary not found. Run the panel update (install.sh) on the server to install Hysteria2.'
-        : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
+        : protocol === 'ssh'
+          ? 'sshd not found. Run the panel update (install.sh) on the server to install OpenSSH server.'
+          : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark}, Port: ${config.port})`);
@@ -1108,6 +1168,15 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: false,
       });
+    } else if (protocol === 'ssh') {
+      await ensureSshAccount(config, true);
+      const { keyFile } = await ensureSshHostKey(config);
+      const dir = path.join(DATA_DIR, 'ssh', config.id);
+      const cfgPath = path.join(dir, 'sshd_config');
+      fs.writeFileSync(cfgPath, buildSshdConfig({ port: config.port, username: sshUsernameFor(config), hostKeyFile: keyFile, pidFile: path.join(dir, 'sshd.pid') }), { mode: 0o600 });
+      try { fs.chmodSync(cfgPath, 0o600); } catch {}
+      addProcessLog(config.id, `Starting sshd tunnel on TCP ${config.port} for ${sshUsernameFor(config)} (no shell, local forwarding only)`);
+      child = spawn(binaryPath, ['-D', '-e', '-f', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
     } else {
       addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
       console.log(`[AnyTLS] Spawning ${binaryPath} -l 0.0.0.0:${config.port} for "${config.remark}"`);
@@ -1343,7 +1412,7 @@ async function nftExistingCounterKeys(): Promise<Set<string>> {
   } catch {}
   return keys;
 }
-const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : 'anytls');
+const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol);
 
 async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   const hopping = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port;
@@ -1495,6 +1564,7 @@ async function expireOverdueConfigs(): Promise<void> {
       console.log(`[Watchdog] Config "${cfg.remark}" expired. Stopping process.`);
       cfg.status = 'expired';
       changed = true;
+      if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
       await stopAnyTlsServer(cfg.id);
       await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
     }
@@ -1627,7 +1697,7 @@ function portConflict(
 ): string | null {
   const end = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port ? portRangeEnd : port;
   const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
-  if (protocol === 'anytls' && port === appData.panelPort) {
+  if (protocol !== 'hysteria2' && port === appData.panelPort) {
     return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
   }
   // Domain HTTPS owns 80/443 (and its panel HTTPS port). Caddy also serves
@@ -1640,7 +1710,8 @@ function portConflict(
     }
   }
   const other = appData.configs.find((c) => {
-    if (c.id === excludeId || normalizeProtocol(c.protocol) !== protocol) return false;
+    const cL4 = normalizeProtocol(c.protocol) === 'hysteria2' ? 'udp' : 'tcp';
+    if (c.id === excludeId || cL4 !== l4) return false;
     const cEnd = normalizeProtocol(c.protocol) === 'hysteria2' && c.portRangeEnd ? c.portRangeEnd : c.port;
     return port <= cEnd && c.port <= end;
   });
@@ -1658,8 +1729,10 @@ function createStoredConfig(
 ): StoredConfig {
   const v = value.value;
   const now = new Date();
+  const newId = 'cfg-' + crypto.randomBytes(6).toString('hex');
   return {
-    id: 'cfg-' + crypto.randomBytes(6).toString('hex'),
+    id: newId,
+    sshUsername: v.protocol === 'ssh' ? 'tip-' + newId.replace(/^cfg-/, '').slice(0, 12) : undefined,
     remark: v.remark,
     protocol: v.protocol,
     port: v.port,
@@ -1743,6 +1816,7 @@ async function activateConfig(cfg: StoredConfig): Promise<void> {
 
 async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired'): Promise<void> {
   cfg.status = status;
+  if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
   const proc = activeProcesses.get(cfg.id);
   if (proc) proc.keepAlive = false;
   await syncTrafficCounters().catch(() => {});
@@ -1751,6 +1825,7 @@ async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired
 }
 
 async function deleteConfig(cfg: StoredConfig): Promise<void> {
+  if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
   await syncTrafficCounters().catch(() => {});
   await stopAnyTlsServer(cfg.id);
   activeProcesses.delete(cfg.id);
@@ -3128,6 +3203,7 @@ async function startServer() {
       ssl: appData.ssl || { ...EMPTY_SSL },
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
       hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
+      sshInstalled: Boolean(getSshdBinaryPath()),
     });
   });
 
@@ -3177,7 +3253,7 @@ async function startServer() {
     const body = req.body || {};
     const other: ConfigProtocol = normalizeProtocol(base.protocol) === 'hysteria2' ? 'anytls' : 'hysteria2';
     const protocol: ConfigProtocol =
-      body.protocol === 'anytls' || body.protocol === 'hysteria2' ? body.protocol : other;
+      body.protocol === 'anytls' || body.protocol === 'hysteria2' || body.protocol === 'ssh' ? body.protocol : other;
     let port = typeof body.port === 'number' ? body.port : 0;
     if (!port) {
       port = 20000;
@@ -3191,8 +3267,8 @@ async function startServer() {
       protocol,
       port,
       password: typeof body.password === 'string' && body.password ? body.password : base.password,
-      sni: protocol === 'hysteria2' ? '' : DEFAULT_SNI,
-      sniList: protocol === 'hysteria2' ? [] : [DEFAULT_SNI],
+      sni: protocol === 'anytls' ? DEFAULT_SNI : '',
+      sniList: protocol === 'anytls' ? [DEFAULT_SNI] : [],
       trafficLimitGB: base.trafficLimitGB,
       expireDays: base.expireDays,
       notes: base.notes,
@@ -3427,7 +3503,7 @@ async function startServer() {
       cfg.certPinSha256 = undefined;
       // Converted to Hysteria2: the AnyTLS camouflage SNI/rotation must not
       // survive (it blocks the panel domain certificate).
-      if (v.protocol === 'hysteria2' && v.sni === oldSniForConvert) {
+      if (v.protocol !== 'anytls' && v.sni === oldSniForConvert) {
         v.sni = '';
         v.sniList = [];
       }
@@ -3565,7 +3641,7 @@ async function startServer() {
       return;
     }
     const protocol = normalizeProtocol(cfg.protocol);
-    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : getAnyTlsBinaryPath();
+    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : getAnyTlsBinaryPath();
     const info = activeProcesses.get(cfg.id);
     const portCheck = await checkPortListening(cfg.port, protocol);
     res.json({
@@ -3751,6 +3827,8 @@ async function startServer() {
       obfsPassword: m.obfsPassword,
       portRangeEnd: m.portRangeEnd,
       hopIntervalSec: m.hopIntervalSec,
+      sshUsername: m.sshUsername,
+      sshHostKey: m.sshHostKey,
       certDomain:
         normalizeProtocol(m.protocol) === 'hysteria2' &&
         appData.ssl?.status === 'active' &&
@@ -3786,7 +3864,7 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    if (format === 'anytls' || format === 'hysteria2' || format === 'direct') {
+    if (format === 'anytls' || format === 'hysteria2' || format === 'ssh' || format === 'direct') {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
@@ -3814,7 +3892,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hysteria2', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'anytls', 'hysteria2', 'ssh', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -3877,6 +3955,7 @@ async function startServer() {
         hiddify: `/api/sub/${cfg.subToken}/hiddify`,
         anytls: `/api/sub/${cfg.subToken}/anytls`,
         hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
+        ssh: `/api/sub/${cfg.subToken}/ssh`,
         direct: `/api/sub/${cfg.subToken}/direct`,
         singbox: `/api/sub/${cfg.subToken}/singbox`,
         clash: `/api/sub/${cfg.subToken}/clash`,
@@ -4216,6 +4295,7 @@ async function startServer() {
           return Math.max(0, hist[hist.length - 1].usedBytes - hist[0].usedBytes);
         })(),
         obfs: c.obfsPassword ? 'salamander' : undefined,
+        sshUsername: normalizeProtocol(c.protocol) === 'ssh' ? c.sshUsername : undefined,
         portRangeEnd: c.portRangeEnd,
         udpFirewall:
           normalizeProtocol(c.protocol) === 'hysteria2'

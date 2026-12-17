@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh';
 
 export interface TrafficPoint {
   t: string;
@@ -38,6 +38,8 @@ export interface AnyTlsConfig {
   portRangeEnd?: number;
   hopIntervalSec?: number;
   groupId?: string;
+  sshUsername?: string;
+  sshHostKey?: string;
 }
 
 export interface SslState {
@@ -92,6 +94,7 @@ export interface ConfigsResponse {
   ssl?: SslState;
   binaryInstalled: boolean;
   hysteriaInstalled?: boolean;
+  sshInstalled?: boolean;
 }
 
 export interface ConfigPayload {
@@ -196,6 +199,7 @@ export interface ServerStatus {
   anytlsInstalled: boolean;
   anytlsVersion: string;
   hysteriaInstalled?: boolean;
+  sshInstalled?: boolean;
   hysteriaVersion?: string;
   coreStatus: string;
   activeConfigsCount: number;
