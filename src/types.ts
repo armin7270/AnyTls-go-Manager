@@ -202,12 +202,26 @@ export interface AuditEntry {
   detail: string;
 }
 
+export interface PanelUpdateState {
+  status: 'idle' | 'running' | 'success' | 'failed';
+  fromVersion: string | null;
+  toVersion: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+  backupPath: string | null;
+}
+
 export interface UpdateCheckResponse {
   panelVersion: string;
-  coreLatest?: string;
+  coreLatest?: string | null;
   coreCurrent?: string;
-  panelLatest?: string;
-  error?: string;
+  panelLatest?: string | null;
+  updateAvailable?: boolean | null;
+  error?: string | null;
+  checkedAt?: string;
+  cached?: boolean;
+  updateState?: PanelUpdateState;
   anytlsGo?: { latestVersion?: string; url?: string; error?: string };
   panelRepo?: {
     latestVersion?: string | null;

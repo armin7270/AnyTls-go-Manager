@@ -68,6 +68,7 @@ import type {
   SslStatusResponse,
   SubInfo,
   UpdateCheckResponse,
+  PanelUpdateState,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -1876,16 +1877,38 @@ function SettingsModal({
     });
   };
 
-  const checkUpdate = async () => {
+  const [updateState, setUpdateState] = useState<PanelUpdateState | null>(null);
+  const checkUpdate = async (force = true) => {
     setUpdateBusy(true);
     try {
-      setUpdate(await api.checkUpdate());
+      const res = await api.checkUpdate(force);
+      setUpdate(res);
+      if (res.updateState) setUpdateState(res.updateState);
     } catch (err) {
       toast(errorMessage(err, t), 'error');
     } finally {
       setUpdateBusy(false);
     }
   };
+
+  // Auto-check when Settings opens (server caches for 6h; manual check
+  // forces a fresh one). Before 1.0.7 nothing checked until the admin
+  // found and pressed the button, so updates looked absent.
+  useEffect(() => {
+    let alive = true;
+    api
+      .checkUpdate(false)
+      .then((res) => {
+        if (!alive) return;
+        setUpdate(res);
+        if (res.updateState) setUpdateState(res.updateState);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const applyUpdate = () => {
     askConfirm({
@@ -1895,8 +1918,40 @@ function SettingsModal({
       danger: true,
       onConfirm: async () => {
         try {
-          await api.applyUpdate();
+          const res = await api.applyUpdate();
           toast(t('updateStarted'), 'info');
+          setUpdateState({
+            status: 'running',
+            fromVersion: res.fromVersion,
+            toVersion: null,
+            startedAt: new Date().toISOString(),
+            finishedAt: null,
+            error: null,
+            backupPath: null,
+          });
+          // Poll progress; on success hand over to the same address
+          // (panel restarts during install) and reload into the new
+          // version. On failure stay here with the honest error.
+          const startedAt = Date.now();
+          const poll = async () => {
+            try {
+              const st = await api.getUpdateStatus();
+              setUpdateState(st.state);
+              if (st.state.status === 'success') {
+                goToPanelAddress(res.redirectPath, t('updateDone'), true);
+                return;
+              }
+              if (st.state.status === 'failed') {
+                toast(`${t('updateFailed')} ${st.state.error || ''}`, 'error');
+                return;
+              }
+            } catch {
+              /* panel restarting mid-update; keep polling */
+            }
+            if (Date.now() - startedAt > 10 * 60 * 1000) return;
+            window.setTimeout(poll, 3000);
+          };
+          window.setTimeout(poll, 3000);
         } catch (err) {
           toast(errorMessage(err, t), 'error');
         }
@@ -2115,11 +2170,6 @@ function SettingsModal({
             {t('latestVersion')}: <span className="mono" dir="ltr">{update.coreLatest}</span>
           </span>
         )}
-        {update?.panelLatest && (
-          <span className="badge badge-amber">
-            {t('panelVersion')} / {t('latestVersion')}: <span className="mono" dir="ltr">{update.panelLatest}</span>
-          </span>
-        )}
         {update?.panelRepo?.latestVersion && (
           <span className={update.panelRepo.updateAvailable ? 'badge badge-amber' : 'badge'}>
             {update.panelRepo.updateAvailable ? `${t('updateAvailable')}: ` : `${t('latestVersion')}: `}
@@ -2127,20 +2177,48 @@ function SettingsModal({
           </span>
         )}
       </div>
-      {update?.error && (
-        <p className="text-sm mt-2" style={{ color: 'var(--connecting)' }}>
-          {update.error}
-        </p>
-      )}
+      <p className="text-sm font-semibold mt-2" role="status">
+        {updateState?.status === 'running' ? (
+          <span style={{ color: 'var(--connecting)' }}>{t('updateRunning')}</span>
+        ) : updateState?.status === 'failed' ? (
+          <span style={{ color: 'var(--error)' }}>
+            {t('updateFailed')} {updateState.error || ''}
+          </span>
+        ) : updateState?.status === 'success' && updateState.toVersion ? (
+          <span style={{ color: 'var(--connected)' }}>
+            {t('updateDone')}: <span className="mono" dir="ltr">{updateState.toVersion}</span>
+          </span>
+        ) : update?.error ? (
+          <span style={{ color: 'var(--connecting)' }}>
+            {t('updateCheckFailed')}: {update.error}
+          </span>
+        ) : update?.updateAvailable ? (
+          <span style={{ color: 'var(--connecting)' }}>
+            {t('updateAvailable')}: <span className="mono" dir="ltr">{update.panelLatest}</span>
+          </span>
+        ) : update ? (
+          <span style={{ color: 'var(--connected)' }}>{t('updateUpToDate')}</span>
+        ) : (
+          <span style={{ color: 'var(--muted)' }}>{t('updateChecking')}</span>
+        )}
+      </p>
       <div className="flex flex-wrap gap-2 mt-3">
-        <button type="button" className="btn" onClick={() => void checkUpdate()} disabled={updateBusy}>
+        <button type="button" className="btn" onClick={() => void checkUpdate(true)} disabled={updateBusy}>
           {updateBusy ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />}
           {t('checkUpdate')}
         </button>
         {status?.isStandalone ? (
-          <button type="button" className="btn btn-primary" onClick={applyUpdate}>
-            <Download size={16} />
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={applyUpdate}
+            disabled={updateState?.status === 'running' || update?.updateAvailable === false}
+          >
+            {updateState?.status === 'running' ? <Loader2 size={16} className="spin" /> : <Download size={16} />}
             {t('applyUpdate')}
+            {update?.panelLatest && update.updateAvailable ? (
+              <span className="mono" dir="ltr">{update.panelLatest}</span>
+            ) : null}
           </button>
         ) : (
           <p className="text-xs self-center" style={{ color: 'var(--muted)' }}>
@@ -3175,7 +3253,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.6';
+    : 'v1.0.7';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3186,6 +3264,21 @@ function Dashboard({
     document.addEventListener('mousedown', onDoc);
     return () => document.removeEventListener('mousedown', onDoc);
   }, [menuOpen]);
+
+  // Auto update check when the panel opens (server-side 6h cache).
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api
+      .checkUpdate(false)
+      .then((res) => {
+        if (alive) setUpdateInfo(res);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // Drop selections for configs that no longer exist.
   useEffect(() => {
@@ -3444,6 +3537,20 @@ function Dashboard({
           </button>
         </section>
         <div className="dot-wave" aria-hidden="true" />
+        {updateInfo?.updateAvailable && (
+          <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--connecting)' }} role="status">
+            <RefreshCw size={18} style={{ color: 'var(--connecting)' }} />
+            <p className="text-sm font-semibold flex-1">
+              {t('updateBanner')}{' '}
+              <span className="mono" dir="ltr">
+                {updateInfo.panelVersion} → {updateInfo.panelLatest}
+              </span>
+            </p>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setModal({ kind: 'settings' })}>
+              {t('applyUpdate')}
+            </button>
+          </div>
+        )}
         {loadError && (
           <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--error)' }} role="alert">
             <AlertTriangle size={18} style={{ color: 'var(--error)' }} />
@@ -3860,6 +3967,7 @@ function PanelApp() {
   useEffect(() => {
     if (auth === 'ready') void loadData();
   }, [auth, loadData]);
+
 
   // Light polling: server status every 15s, configs every 45s.
   useEffect(() => {

@@ -48,6 +48,13 @@ import {
   compareVersions,
   UPDATE_COMMAND,
   PANEL_VERSION,
+  parseManagedProxyDomain,
+  findSslPortConflicts,
+  sslPortConflictMessage,
+  summarizeUpdateCheck,
+  parseUpdateState,
+  isUpdateRunning,
+  buildPanelUpdateScript,
   effectiveSniList,
   type LogEntry,
 } from '../server/core';
@@ -682,8 +689,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.6 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.6');
+test('panel version is 1.0.7 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.7');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -914,6 +921,7 @@ test('diagnostic report carries SSL/domain/masked path, never the secret', () =>
     secretPathSet: true,
     secretPathMasked: maskSecretPath('/nino'),
     panelUrlMasked: maskPanelUrl('https://panel.example.com:2053/nino', '/nino'),
+    subscriptionUrl: 'https://panel.example.com/sub/...',
     egress: { ipv4: '203.0.113.10', country: 'The Netherlands', city: 'Amsterdam', source: 'test', error: null },
     serverIpv4: ['203.0.113.10'],
     serverIpv6: [],
@@ -924,7 +932,79 @@ test('diagnostic report carries SSL/domain/masked path, never the secret', () =>
   }, 'fa');
   assert.match(report, /panel\.example\.com/);
   assert.match(report, /httpsPort=2053/);
+  assert.match(report, /https:\/\/panel\.example\.com\/sub\/\.\.\./);
   assert.match(report, /\/n\*\*\*/);
   assert.ok(!report.includes('/nino'), 'full secret path must not appear');
   assert.ok(!report.includes('nino'), 'secret path name must not appear at all');
+});
+
+
+// --- 1.0.7: SSL state recovery + reserved-port guard -----------------------
+
+test('parseManagedProxyDomain recovers domain from managed Caddy/nginx sites only', () => {
+  assert.equal(parseManagedProxyDomain(buildCaddyfile('panel.example.com', 12053, { httpsPort: 2053 })), 'panel.example.com');
+  assert.equal(parseManagedProxyDomain(buildNginxSite('panel.example.com', 12053, {
+    httpsPort: 2053, cert: '/c/fullchain.pem', key: '/c/privkey.pem',
+  })), 'panel.example.com');
+  assert.equal(parseManagedProxyDomain('other.example.com {\n respond "x"\n}'), '');
+});
+
+test('SSL reserved ports block AnyTLS configs on 80/443/httpsPort with migration guidance', () => {
+  const conflicts = findSslPortConflicts([
+    { remark: 'khodam.mobile', port: 443 },
+    { remark: 'ok', port: 8443 },
+  ], 2053);
+  assert.deepEqual(conflicts, [{ remark: 'khodam.mobile', port: 443 }]);
+  const msg = sslPortConflictMessage(conflicts);
+  assert.match(msg, /8443/);
+  assert.match(msg, /Hiddify/);
+  assert.match(msg, /no process was killed/);
+});
+
+// --- 1.0.7 fix: in-panel / in-menu update -----------------------------------
+
+test('summarizeUpdateCheck exposes the fields the UI reads', () => {
+  const avail = summarizeUpdateCheck({
+    panelVersion: '1.0.6', panelLatest: '1.0.7', coreCurrent: 'v0.0.13', coreLatest: 'v0.0.13',
+  });
+  assert.equal(avail.panelLatest, '1.0.7');
+  assert.equal(avail.updateAvailable, true);
+  assert.equal(avail.coreCurrent, 'v0.0.13');
+  assert.equal(avail.coreLatest, 'v0.0.13');
+  assert.equal(avail.error, null);
+  const current = summarizeUpdateCheck({ panelVersion: '1.0.7', panelLatest: '1.0.7' });
+  assert.equal(current.updateAvailable, false);
+  const failed = summarizeUpdateCheck({
+    panelVersion: '1.0.7', panelLatest: null, panelError: 'GitHub unreachable', coreError: 'core hiccup',
+  });
+  assert.equal(failed.updateAvailable, null);
+  assert.equal(failed.error, 'GitHub unreachable');
+});
+
+test('update state parses safely and stale runs do not block forever', () => {
+  assert.equal(parseUpdateState(null).status, 'idle');
+  assert.equal(parseUpdateState({ status: 'bogus' }).status, 'idle');
+  const running = parseUpdateState({
+    status: 'running', fromVersion: '1.0.6', startedAt: '2026-12-17T18:00:00.000Z',
+  });
+  assert.equal(isUpdateRunning(running, new Date('2026-12-17T18:05:00.000Z')), true);
+  assert.equal(isUpdateRunning(running, new Date('2026-12-17T19:00:00.000Z')), false);
+  assert.equal(isUpdateRunning(parseUpdateState({ status: 'success' })), false);
+});
+
+test('panel update script clones fresh, preserves data and records result', () => {
+  const script = buildPanelUpdateScript({
+    backupRoot: '/opt/anytls-panel-backups/stamp',
+    stateFile: '/opt/anytls-panel-backups/update-state.json',
+    dataDir: '/opt/anytls-panel/data',
+    fork: 'armin7270/AnyTls-go-Manager',
+    installDir: '/opt/anytls-panel',
+    fromVersion: '1.0.6',
+  });
+  assert.match(script, /git clone --depth 1 'https:\/\/github\.com\/armin7270\/AnyTls-go-Manager\.git' \/tmp\/anytls-update/);
+  assert.match(script, /TIP_NONINTERACTIVE=1 bash \/tmp\/anytls-update\/install\.sh/);
+  assert.match(script, /cp -a "\$DATA_DIR" "\$BACKUP_ROOT\/data"/);
+  assert.match(script, /write_state success/);
+  assert.match(script, /write_state failed/);
+  assert.ok(!script.includes('systemctl stop'), 'updater must not stop the panel itself');
 });

@@ -71,8 +71,18 @@ import {
   buildNginxSite,
   sslDaysLeft,
   compareVersions,
+  summarizeUpdateCheck,
+  parseUpdateState,
+  isUpdateRunning,
+  buildPanelUpdateScript,
+  IDLE_UPDATE_STATE,
+  type PanelUpdateState,
   UPDATE_COMMAND,
   EMPTY_SSL,
+  parseManagedProxyDomain,
+  findSslPortConflicts,
+  sslPortConflictMessage,
+  sslReservedPorts,
   type SslState,
 } from './server/core';
 
@@ -794,7 +804,10 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   // Never kill a foreign occupant: report and back off instead.
   if (await isPortOccupied(config.port)) {
     info.status = 'failed';
-    info.error = `Port ${config.port} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
+    info.error =
+      config.port === 443 && (appData.ssl?.domain || detectManagedProxyDomain())
+        ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in Hiddify. The panel did not kill any process.'
+        : `Port ${config.port} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
@@ -1254,6 +1267,13 @@ function validateNewAdminPassword(password: unknown): string | null {
 
 function portConflict(port: number, excludeId?: string): string | null {
   if (port === appData.panelPort) return `Port ${port} is used by the panel itself`;
+  const sslDomain = appData.ssl?.domain || detectManagedProxyDomain();
+  if (sslDomain && sslReservedPorts(appData.ssl?.httpsPort || appData.panelPort).includes(port)) {
+    return sslPortConflictMessage([{ remark: 'new config', port }]);
+  }
+  if (appData.panelBackendPort && port === appData.panelBackendPort) {
+    return `Port ${port} is the internal panel backend port`;
+  }
   const other = appData.configs.find((c) => c.port === port && c.id !== excludeId);
   if (other) return `Port ${port} is already assigned to config "${other.remark}"`;
   return null;
@@ -1466,6 +1486,55 @@ function getAnytlsVersion(): Promise<string> {
 // HTTP API
 // ---------------------------------------------------------------------------
 
+
+const MANAGED_CADDY_SITE = process.env.TIP_CADDY_SITE || '/etc/caddy/conf.d/anytls-panel.caddy';
+const MANAGED_NGINX_SITE = process.env.TIP_NGINX_SITE || '/etc/nginx/sites-available/anytls-panel';
+
+function detectManagedProxyDomain(): string {
+  for (const file of [MANAGED_CADDY_SITE, MANAGED_NGINX_SITE]) {
+    try {
+      const domain = parseManagedProxyDomain(fs.readFileSync(file, 'utf8'));
+      if (domain) return domain;
+    } catch {}
+  }
+  return '';
+}
+
+/**
+ * tip-ui and the panel both write data/config.json. Refresh SSL identity
+ * fields from disk / the managed proxy site so a state written by tip-ui
+ * (or lost by an older panel save) is reflected in menu URLs/diagnostics
+ * instead of falling back to IP:port while Caddy already owns 443.
+ */
+function refreshExternalSslState(): void {
+  try {
+    const disk = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    const diskSsl = normalizeSslState(disk.ssl);
+    const diskTime = Date.parse(diskSsl.updatedAt || '') || 0;
+    const memTime = Date.parse(appData.ssl?.updatedAt || '') || 0;
+    if (diskSsl.domain && diskTime >= memTime) {
+      appData.ssl = diskSsl;
+      if (typeof disk.publicHost === 'string' && disk.publicHost) appData.publicHost = disk.publicHost;
+      if (Number.isInteger(disk.panelBackendPort)) appData.panelBackendPort = disk.panelBackendPort;
+    }
+  } catch {}
+  const detected = detectManagedProxyDomain();
+  if (detected && (!appData.ssl?.domain || appData.ssl.status === 'none' || appData.ssl.status === 'error')) {
+    appData.ssl = {
+      ...(appData.ssl || EMPTY_SSL),
+      domain: detected,
+      status: 'pending',
+      httpsPort: appData.ssl?.httpsPort || appData.panelPort,
+      lastError:
+        appData.ssl?.lastError ||
+        'Managed HTTPS proxy site detected on disk; SSL state was recovered. Use Check status to verify the certificate.',
+      updatedAt: new Date().toISOString(),
+    };
+    if (!appData.publicHost) appData.publicHost = detected;
+    try { saveData(appData); } catch {}
+  }
+}
+
 async function startServer() {
   const app = express();
   const api = express.Router();
@@ -1494,8 +1563,9 @@ async function startServer() {
 
   /** x-ui style public panel address (https domain:port/secret when SSL). */
   function panelPublicUrl(): string {
+    refreshExternalSslState();
     const ssl = appData.ssl;
-    if (ssl?.domain && (ssl.status === 'active' || ssl.status === 'pending')) {
+    if (ssl?.domain && ssl.status !== 'none') {
       return buildPanelHttpsUrl(ssl.domain, ssl.httpsPort || appData.panelPort, basePath());
     }
     const host = appData.publicHost || cachedServerIp || appData.serverIp || '127.0.0.1';
@@ -2095,6 +2165,7 @@ async function startServer() {
    * proxy site and verify both the subscription surface and the panel URL.
    */
   async function reconcileSslLayout(): Promise<void> {
+    refreshExternalSslState();
     const ssl = appData.ssl;
     if (!ssl?.domain || (ssl.status !== 'active' && ssl.status !== 'pending')) return;
     if (!canManageSystem()) return;
@@ -2296,6 +2367,7 @@ async function startServer() {
   }
 
   api.get('/ssl/status', requireAuth, async (req: Request, res: Response) => {
+    refreshExternalSslState();
     const ssl = appData.ssl || { ...EMPTY_SSL };
     let live: { reachable: boolean; expiresAt: string | null; error: string | null } | null = null;
     if (req.query.live === '1' && ssl.domain) {
@@ -2349,6 +2421,11 @@ async function startServer() {
           'Panel port 80 cannot be the HTTPS panel port (port 80 is needed for certificate issuance). Change the panel port in Settings first.',
         field: 'panelPort',
       });
+      return;
+    }
+    const conflicts = findSslPortConflicts(appData.configs, appData.ssl?.httpsPort || appData.panelPort);
+    if (conflicts.length) {
+      res.status(409).json({ error: sslPortConflictMessage(conflicts), field: 'port', conflicts });
       return;
     }
     if (!sslGate(req, res)) return;
@@ -3217,6 +3294,7 @@ async function startServer() {
   }
 
   api.get('/diagnostics', requireAuth, async (req: Request, res: Response) => {
+    refreshExternalSslState();
     const lang = req.query.lang === 'en' ? 'en' : 'fa';
     const binaryPath = getAnyTlsBinaryPath();
     const [egress, coreVersion, panelCheck, processChecks] = await Promise.all([
@@ -3256,6 +3334,7 @@ async function startServer() {
       secretPathSet: Boolean(basePath()),
       secretPathMasked: maskSecretPath(basePath()),
       panelUrlMasked: maskPanelUrl(panelPublicUrl(), basePath()),
+      subscriptionUrl: appData.ssl?.domain ? `https://${appData.ssl.domain}/sub/...` : undefined,
       egress,
       serverIpv4: addresses.ipv4,
       serverIpv6: addresses.ipv6,
@@ -3362,7 +3441,30 @@ async function startServer() {
   });
 
   // -------------------------------------------------- Updates
+  // In-panel update (fixed in 1.0.7): check on panel open (cached) and
+  // manually, apply with explicit confirm. The updater runs OUTSIDE the
+  // panel service cgroup (systemd-run transient unit, setsid fallback):
+  // as a plain child it was killed mid-install when the installer
+  // restarted anytls-panel. Progress/result live in a state file outside
+  // the install dir so they survive the restart.
+  const UPDATE_STATE_FILE =
+    process.env.TIP_UPDATE_STATE_FILE || '/opt/anytls-panel-backups/update-state.json';
+  const UPDATE_BACKUP_ROOT = process.env.TIP_UPDATE_BACKUP_ROOT || '/opt/anytls-panel-backups';
+  const UPDATE_INSTALL_DIR = process.env.TIP_INSTALL_DIR || '/opt/anytls-panel';
   let updateCheckCache: { at: number; payload: any } | null = null;
+  const updateHits = new Map<string, number[]>();
+
+  function readUpdateState(): PanelUpdateState {
+    try {
+      return parseUpdateState(JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')));
+    } catch {
+      return { ...IDLE_UPDATE_STATE };
+    }
+  }
+  function writeUpdateState(state: PanelUpdateState): void {
+    fs.mkdirSync(path.dirname(UPDATE_STATE_FILE), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state), { mode: 0o600 });
+  }
 
   async function fetchJson(url: string): Promise<any> {
     const controller = new AbortController();
@@ -3379,9 +3481,10 @@ async function startServer() {
     }
   }
 
-  api.get('/update/check', requireAuth, async (_req: Request, res: Response) => {
+  api.get('/update/check', requireAuth, async (req: Request, res: Response) => {
     const now = Date.now();
-    if (updateCheckCache && now - updateCheckCache.at < 6 * 60 * 60 * 1000) {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    if (!force && updateCheckCache && now - updateCheckCache.at < 6 * 60 * 60 * 1000) {
       res.json({ ...updateCheckCache.payload, cached: true });
       return;
     }
@@ -3400,21 +3503,15 @@ async function startServer() {
 
     let panelRepo: any;
     try {
-      const release = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/releases/latest`).catch(
-        () => null,
-      );
-      const commit = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/commits/main`).catch(
-        () => null,
-      );
-      if (!release && !commit) throw new Error('GitHub API unreachable');
       const pkg = await fetchJson(
         `https://raw.githubusercontent.com/${GITHUB_FORK}/main/package.json`,
       ).catch(() => null);
+      const commit = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/commits/main`).catch(
+        () => null,
+      );
+      if (!pkg && !commit) throw new Error('GitHub unreachable');
       panelRepo = {
         latestVersion: pkg && typeof pkg.version === 'string' ? pkg.version : null,
-        updateAvailable:
-          pkg && typeof pkg.version === 'string' ? compareVersions(pkg.version, PANEL_VERSION) > 0 : null,
-        latestRelease: release?.tag_name || null,
         latestCommit: commit?.sha ? String(commit.sha).slice(0, 7) : null,
         latestCommitDate: commit?.commit?.committer?.date || null,
         url: `https://github.com/${GITHUB_FORK}`,
@@ -3423,16 +3520,40 @@ async function startServer() {
       panelRepo = { error: `Could not check panel repository: ${err.message}` };
     }
 
-    const payload = {
+    const coreCurrent = getAnyTlsBinaryPath() ? await getAnytlsVersion() : 'unknown';
+    const summary = summarizeUpdateCheck({
       panelVersion: PANEL_VERSION,
-      anytlsVersion: getAnyTlsBinaryPath() ? await getAnytlsVersion() : 'unknown',
+      panelLatest: panelRepo.latestVersion,
+      coreCurrent,
+      coreLatest: anytlsGo.latestVersion,
+      panelError: panelRepo.error || null,
+      coreError: anytlsGo.error || null,
+    });
+    panelRepo.updateAvailable = summary.updateAvailable;
+    const payload = {
+      ...summary,
+      anytlsVersion: coreCurrent,
       anytlsGo,
       panelRepo,
+      updateState: readUpdateState(),
       checkedAt: new Date(now).toISOString(),
       cached: false,
     };
-    updateCheckCache = { at: now, payload };
+    // Never cache a failed panel check for 6h: the admin must be able to
+    // retry and see a fresh, honest result.
+    if (!summary.error) updateCheckCache = { at: now, payload };
+    else updateCheckCache = null;
     res.json(payload);
+  });
+
+  api.get('/update/status', requireAuth, (_req: Request, res: Response) => {
+    const state = readUpdateState();
+    res.json({
+      panelVersion: PANEL_VERSION,
+      running: isUpdateRunning(state),
+      state,
+      updateCommand: UPDATE_COMMAND,
+    });
   });
 
   api.post('/update/apply', requireAuth, (req: Request, res: Response) => {
@@ -3444,38 +3565,116 @@ async function startServer() {
       res.status(400).json({ error: 'Panel update is only available on a standalone Linux install' });
       return;
     }
-    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    if (typeof process.getuid === 'function' && process.getuid() !== 0 && process.env.TIP_UPDATE_SIMULATE !== '1') {
       res.status(400).json({ error: `Panel is not running as root. Update from SSH instead: ${UPDATE_COMMAND}` });
       return;
     }
+    const current = readUpdateState();
+    if (isUpdateRunning(current)) {
+      res.status(409).json({ error: 'A panel update is already running.', state: current });
+      return;
+    }
+    const ip = clientIp(req);
+    const now = Date.now();
+    const gate = rateLimitExceeded(updateHits.get(ip) || [], now, 3, 10 * 60 * 1000);
+    updateHits.set(ip, gate.kept);
+    if (gate.limited) {
+      res.setHeader('Retry-After', String(gate.retryAfterSec));
+      res.status(429).json({
+        error: 'Panel update rate limit: at most 3 updates per 10 minutes.',
+        retryAfterSec: gate.retryAfterSec,
+      });
+      return;
+    }
+    updateHits.set(ip, [...gate.kept, now]);
+
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupRoot = `/opt/anytls-panel-backups/${stamp}`;
-    addAudit(appData, 'panel.update', `Update started, backup at ${backupRoot}`);
+    const backupRoot = path.join(UPDATE_BACKUP_ROOT, stamp);
+    addAudit(appData, 'panel.update', `Update started from ${PANEL_VERSION}, backup at ${backupRoot}`);
     saveData(appData, { forceBackup: true });
 
-    // Detached updater: fresh clone of the fork + its installer, which
-    // preserves data, backs up, verifies the installed version and
-    // restarts the service. Never reinstalls the old code in place.
-    const script = [
-      'set -e',
-      `mkdir -p "${backupRoot}"`,
-      `cp -a "${DATA_DIR}" "${backupRoot}/data" 2>/dev/null || true`,
-      'rm -rf /tmp/anytls-update',
-      `git clone --depth 1 "https://github.com/${GITHUB_FORK}.git" /tmp/anytls-update`,
-      'TIP_NONINTERACTIVE=1 bash /tmp/anytls-update/install.sh',
-    ].join('\n');
-
+    const simulated = process.env.TIP_UPDATE_SIMULATE === '1';
     try {
       fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
-      const logFd = fs.openSync(path.join(backupRoot, 'update.log'), 'a', 0o600);
-      const child = spawn('bash', ['-c', script], {
-        detached: true,
-        stdio: ['ignore', logFd, logFd],
-        cwd: '/tmp',
+      writeUpdateState({
+        status: 'running',
+        fromVersion: PANEL_VERSION,
+        toVersion: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        error: null,
+        backupPath: backupRoot,
       });
-      child.unref();
-      fs.closeSync(logFd);
+      if (simulated) {
+        // Test hook only: no clone, no installer, no service restart.
+        const failSim = process.env.TIP_UPDATE_SIMULATE_FAIL === '1';
+        setTimeout(() => {
+          writeUpdateState({
+            status: failSim ? 'failed' : 'success',
+            fromVersion: PANEL_VERSION,
+            toVersion: failSim ? null : PANEL_VERSION,
+            startedAt: new Date(now).toISOString(),
+            finishedAt: new Date().toISOString(),
+            error: failSim ? 'Simulated update failure' : null,
+            backupPath: backupRoot,
+          });
+        }, 300);
+      } else {
+        const scriptPath = path.join(backupRoot, 'update.sh');
+        fs.writeFileSync(
+          scriptPath,
+          buildPanelUpdateScript({
+            backupRoot,
+            stateFile: UPDATE_STATE_FILE,
+            dataDir: DATA_DIR,
+            fork: GITHUB_FORK,
+            installDir: UPDATE_INSTALL_DIR,
+            fromVersion: PANEL_VERSION,
+          }),
+          { mode: 0o700 },
+        );
+        const logFd = fs.openSync(path.join(backupRoot, 'update.log'), 'a', 0o600);
+        // Own transient systemd unit when available so restarting the
+        // panel service cannot kill the updater; setsid otherwise.
+        const useSystemdRun =
+          fs.existsSync('/run/systemd/system') &&
+          (fs.existsSync('/usr/bin/systemd-run') || fs.existsSync('/bin/systemd-run'));
+        const child = useSystemdRun
+          ? spawn(
+              'systemd-run',
+              ['--unit=tip-panel-update', '--collect', '--quiet', 'bash', scriptPath],
+              { detached: true, stdio: ['ignore', logFd, logFd], cwd: '/tmp' },
+            )
+          : spawn('setsid', ['bash', scriptPath], {
+              detached: true,
+              stdio: ['ignore', logFd, logFd],
+              cwd: '/tmp',
+            });
+        child.on('error', (err) => {
+          try {
+            writeUpdateState({
+              ...readUpdateState(),
+              status: 'failed',
+              finishedAt: new Date().toISOString(),
+              error: `Failed to start updater: ${err.message}`,
+            });
+          } catch { /* state file unwritable; panel itself stays up */ }
+        });
+        child.unref();
+        fs.closeSync(logFd);
+      }
     } catch (err: any) {
+      try {
+        writeUpdateState({
+          status: 'failed',
+          fromVersion: PANEL_VERSION,
+          toVersion: null,
+          startedAt: new Date(now).toISOString(),
+          finishedAt: new Date().toISOString(),
+          error: `Failed to start updater: ${err.message}`,
+          backupPath: backupRoot,
+        });
+      } catch { /* ignore */ }
       res.status(500).json({ error: `Failed to start updater: ${err.message}` });
       return;
     }
@@ -3483,9 +3682,12 @@ async function startServer() {
     res.status(202).json({
       success: true,
       started: true,
+      simulated,
+      fromVersion: PANEL_VERSION,
       backupPath: backupRoot,
       updateCommand: UPDATE_COMMAND,
-      message: 'Update started in background (fresh clone + installer). The panel will restart when it finishes.',
+      redirectPath: basePathRedirectPath(basePath()),
+      message: 'Update started (fresh clone + installer, data preserved). The panel will restart when it finishes.',
     });
   });
 

@@ -53,8 +53,8 @@ rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/An
 ```
 
 - ضدخطا: اگر `install.sh` داخل `/opt/anytls-panel` اجرا شود یا با `curl | bash` بیاید، خودش کلون تازه فورک را می‌گیرد و از آن نصب می‌کند؛ هرگز کد قدیمی داخل `/opt` را به‌عنوان آپدیت نصب نمی‌کند و اگر کلون ناموفق شود با دستور درست متوقف می‌شود و پنل فعلی دست نخورده می‌ماند. نصب نسخه قدیمی‌تر از نسخه نصب‌شده هم رد می‌شود. آخر نصب، نسخه نصب‌شده چاپ و با نسخه سورس راستی‌آزمایی می‌شود و اگر عوض نشده باشد هشدار روشن می‌آید.
-- از داخل پنل: تنظیمات ← به‌روزرسانی، آخرین نسخه پنل و هسته را نشان می‌دهد و با تأیید شما آپدیت را با بکاپ خودکار و کلون تازه اعمال می‌کند (فقط نصب standalone).
-- از ترمینال: `tip-ui` ← گزینه ۲ (آپدیت، با بکاپ)، ۲۵ (بکاپ) و ۵ (بازگشت به بکاپ قبلی؛ داده فقط با تأیید جداگانه برگردانده می‌شود).
+- از داخل پنل: هنگام بازشدن پنل آپدیت خودکار بررسی می‌شود و اگر نسخه تازه باشد بنر می‌آید؛ تنظیمات ← به‌روزرسانی نسخه فعلی/آخرین و وضعیت را نشان می‌دهد و «نصب آپدیت» با تأیید شما، بکاپ خودکار و کلون تازه روی همان نصب اعمال می‌شود و بعد از ری‌استارت خودکار به پنل برمی‌گردید (فقط نصب standalone).
+- از ترمینال: `tip-ui` ← گزینه ۲ یا `tip-ui update` (بررسی آخرین نسخه، چاپ نسخه فعلی ← تازه، آپدیت با بکاپ و راستی‌آزمایی نسخه نصب‌شده؛ اگر به‌روز باشید دوباره نصب نمی‌شود)، ۲۵ (بکاپ) و ۵ (بازگشت به بکاپ قبلی؛ داده فقط با تأیید جداگانه برگردانده می‌شود).
 - از نسخه قدیمی روی همان سرور: سرور را از نو نسازید و پنل قبلی را پاک نکنید؛ داده موجود حفظ و پیش از جایگزینی در `/opt/anytls-panel-backups` بکاپ می‌شود.
 
 - **The one update one-liner (same everywhere):** see the bash block above.
@@ -187,6 +187,11 @@ x-ui فقط سرویس پنل را ری‌استارت می‌کند و به ه�
 - پیش‌نیاز: رکورد **A** دامنه به IP همین سرور اشاره کند و پورت‌های
   **80 و 443 و پورت پنل** در فایروال سرور و پنل ارائه‌دهنده باز باشند. وضعیت و
   انقضای گواهی در تنظیمات پنل و `tip-ui` ← SSL دیده می‌شود.
+- **پورت 443 رزرو اشتراک HTTPS است:** کانفیگ AnyTLS نمی‌تواند هم‌زمان روی
+  443 باشد. اگر کانفیگی روی 443 دارید، قبل از فعال‌کردن SSL در پنل پورتش را
+  به پورت آزادی مثل **8443** عوض کنید و اشتراک را در Hiddify به‌روز کنید؛
+  از 1.0.7 فعال‌سازی SSL با چنین تداخلی قبل از هر تغییری با پیام روشن رد
+  می‌شود و هیچ پروسسی کشته نمی‌شود.
 - گواهی IP (گزینه ۶ زیرمنوی SSL در `tip-ui`) کوتاه‌عمر است و با
   acme.sh تمدید می‌شود؛ دامنه همیشه انتخاب پایدارتر است.
 
@@ -207,7 +212,11 @@ available with an API token (stored on-server only, mode 600); if Caddy
 cannot be installed, the panel falls back to certbot+nginx. Requirements:
 the domain **A** record points to this server and ports **80/443 plus the panel port** are open
 in the server and provider firewalls. Certificate status/expiry is shown in
-Settings and in `tip-ui` → SSL. IP certificates (SSL submenu option 6) are
+Settings and in `tip-ui` → SSL. **Port 443 is reserved for the HTTPS
+subscription surface:** an AnyTLS config cannot also use 443. If a config is
+on 443, edit it to a free port such as **8443** and update the Hiddify
+subscription before enabling SSL; since 1.0.7 SSL setup rejects such a
+conflict before changing anything and never kills a process. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
 
 ## منوی ترمینال tip-ui — Terminal Menu (tip-ui)

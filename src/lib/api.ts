@@ -22,6 +22,7 @@ import type {
   SystemInfo,
   ToggleResponse,
   UpdateCheckResponse,
+  PanelUpdateState,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -247,8 +248,12 @@ export const api = {
     return apiRequest('/api/audit');
   },
 
-  async checkUpdate(): Promise<UpdateCheckResponse> {
-    return apiRequest('/api/update/check');
+  async checkUpdate(force = false): Promise<UpdateCheckResponse> {
+    return apiRequest(`/api/update/check${force ? '?force=1' : ''}`);
+  },
+
+  async getUpdateStatus(): Promise<{ panelVersion: string; running: boolean; state: PanelUpdateState }> {
+    return apiRequest('/api/update/status');
   },
 
   async changeBasePath(payload: {
@@ -292,8 +297,8 @@ export const api = {
     return apiRequest('/api/ssl/remove', { method: 'POST', body: JSON.stringify({ confirm: true }) });
   },
 
-  async applyUpdate(): Promise<void> {
-    await apiRequest('/api/update/apply', {
+  async applyUpdate(): Promise<{ started: boolean; fromVersion: string; redirectPath: string }> {
+    return apiRequest('/api/update/apply', {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
     });

@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.6';
+export const PANEL_VERSION = '1.0.7';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -236,6 +236,43 @@ export function validateSslDomain(value: unknown): ValidationResult<string> {
   const tld = domain.split('.').pop() || '';
   if (!/^[a-z]{2,}$/.test(tld)) return fail('Domain ending (TLD) looks invalid', 'domain');
   return { ok: true, value: domain };
+}
+
+/** Extracts the domain from a panel-managed Caddy/nginx site (state recovery). */
+export function parseManagedProxyDomain(content: string): string {
+  const text = String(content || '');
+  if (!text.includes('Managed by TipsTopNetwork AnyTLS Panel')) return '';
+  const nginx = text.match(/^\s*server_name\s+([a-z0-9.-]+)\s*;/im);
+  const caddy = text.match(/^([a-z0-9.-]+)(?::\d+)?\s*\{/im);
+  const candidate = (nginx?.[1] || caddy?.[1] || '').toLowerCase();
+  const check = validateSslDomain(candidate);
+  return check.ok ? check.value : '';
+}
+
+/** Ports the HTTPS reverse proxy must own; AnyTLS configs cannot use them. */
+export function sslReservedPorts(httpsPort?: number | null): number[] {
+  return [...new Set([80, 443, ...(httpsPort ? [httpsPort] : [])])];
+}
+
+export function findSslPortConflicts(
+  configs: Array<{ remark?: string; port: number }>,
+  httpsPort?: number | null,
+): Array<{ remark: string; port: number }> {
+  const reserved = new Set(sslReservedPorts(httpsPort));
+  return configs
+    .filter((c) => reserved.has(c.port))
+    .map((c) => ({ remark: String(c.remark || '(unnamed)'), port: c.port }));
+}
+
+export function sslPortConflictMessage(
+  conflicts: Array<{ remark: string; port: number }>,
+): string {
+  const list = conflicts.map((c) => `"${c.remark}" on port ${c.port}`).join(', ');
+  return (
+    `Domain HTTPS needs ports 80 and 443 for Caddy/nginx (443 serves the subscription page), ` +
+    `but AnyTLS config ${list} uses a reserved port. Edit that config to a free port such as 8443, ` +
+    `update the subscription in Hiddify, then enable SSL again. Nothing was changed and no process was killed.`
+  );
 }
 
 /** Normalizes a web base path: '' or '/segment' (single segment, URL-safe). */
@@ -516,6 +553,151 @@ export function compareVersions(a: string, b: string): number {
     if (d !== 0) return d > 0 ? 1 : -1;
   }
   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Panel self-update (1.0.7 fix): the check payload the UI reads, the   */
+/* persisted update state, and the detached updater script.            */
+/*                                                                     */
+/* Root causes fixed here: (1) /update/check returned panelRepo/       */
+/* anytlsGo while the UI read panelLatest/coreLatest/error, so the     */
+/* latest version and errors never showed; (2) the updater was a       */
+/* plain detached child of the panel service, so when the installer    */
+/* restarted anytls-panel, systemd killed the whole cgroup — updater   */
+/* included — mid-install. The script below is launched via             */
+/* systemd-run (its own transient unit) or setsid, and records its     */
+/* result in a state file outside the install dir so the panel can     */
+/* report progress/result after it comes back.                         */
+/* ------------------------------------------------------------------ */
+
+export interface UpdateCheckSummary {
+  panelVersion: string;
+  panelLatest: string | null;
+  updateAvailable: boolean | null;
+  coreCurrent: string;
+  coreLatest: string | null;
+  error: string | null;
+}
+
+export function summarizeUpdateCheck(input: {
+  panelVersion: string;
+  panelLatest?: string | null;
+  coreCurrent?: string | null;
+  coreLatest?: string | null;
+  panelError?: string | null;
+  coreError?: string | null;
+}): UpdateCheckSummary {
+  const panelLatest =
+    typeof input.panelLatest === 'string' && input.panelLatest.trim() ? input.panelLatest.trim() : null;
+  return {
+    panelVersion: input.panelVersion,
+    panelLatest,
+    updateAvailable: panelLatest ? compareVersions(panelLatest, input.panelVersion) > 0 : null,
+    coreCurrent: input.coreCurrent || 'unknown',
+    coreLatest:
+      typeof input.coreLatest === 'string' && input.coreLatest.trim() ? input.coreLatest.trim() : null,
+    // Panel-repo errors matter to the admin; a core-release hiccup alone
+    // must not hide a working panel update check.
+    error: input.panelError || null,
+  };
+}
+
+export type PanelUpdateStatus = 'idle' | 'running' | 'success' | 'failed';
+
+export interface PanelUpdateState {
+  status: PanelUpdateStatus;
+  fromVersion: string | null;
+  toVersion: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+  backupPath: string | null;
+}
+
+export const IDLE_UPDATE_STATE: PanelUpdateState = {
+  status: 'idle',
+  fromVersion: null,
+  toVersion: null,
+  startedAt: null,
+  finishedAt: null,
+  error: null,
+  backupPath: null,
+};
+
+export function parseUpdateState(raw: unknown): PanelUpdateState {
+  if (!isPlainObject(raw)) return { ...IDLE_UPDATE_STATE };
+  const r = raw as Record<string, unknown>;
+  const status = ['idle', 'running', 'success', 'failed'].includes(r.status as string)
+    ? (r.status as PanelUpdateStatus)
+    : 'idle';
+  const str = (v: unknown) => (typeof v === 'string' && v ? v.slice(0, 300) : null);
+  return {
+    status,
+    fromVersion: str(r.fromVersion),
+    toVersion: str(r.toVersion),
+    startedAt: str(r.startedAt),
+    finishedAt: str(r.finishedAt),
+    error: str(r.error),
+    backupPath: str(r.backupPath),
+  };
+}
+
+/** A running update older than this is treated as dead, not blocking. */
+export const UPDATE_STALE_MS = 30 * 60 * 1000;
+
+export function isUpdateRunning(state: PanelUpdateState, now: Date = new Date()): boolean {
+  if (state.status !== 'running') return false;
+  const started = state.startedAt ? new Date(state.startedAt).getTime() : NaN;
+  if (Number.isNaN(started)) return false;
+  return now.getTime() - started < UPDATE_STALE_MS;
+}
+
+function shellQuote(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Bash updater: fresh clone + non-interactive installer (data, configs,
+ * secret path and SSL are preserved by install.sh), with the result
+ * written to the state file on both success and failure. On failure the
+ * current panel is left running as-is; nothing here kills it.
+ */
+export function buildPanelUpdateScript(opts: {
+  backupRoot: string;
+  stateFile: string;
+  dataDir: string;
+  fork: string;
+  installDir: string;
+  fromVersion: string;
+}): string {
+  const q = shellQuote;
+  return [
+    '#!/usr/bin/env bash',
+    'set -u',
+    `BACKUP_ROOT=${q(opts.backupRoot)}`,
+    `STATE_FILE=${q(opts.stateFile)}`,
+    `DATA_DIR=${q(opts.dataDir)}`,
+    `INSTALL_DIR=${q(opts.installDir)}`,
+    `FROM_VERSION=${q(opts.fromVersion)}`,
+    'write_state() {',
+    '  local status="$1" to_version="$2" error="$3"',
+    '  mkdir -p "$(dirname "$STATE_FILE")"',
+    '  TIP_U_STATUS="$status" TIP_U_FROM="$FROM_VERSION" TIP_U_TO="$to_version" \\',
+    '  TIP_U_ERROR="$error" TIP_U_BACKUP="$BACKUP_ROOT" TIP_U_FILE="$STATE_FILE" \\',
+    "  node -e 'const fs=require(\"fs\");const prev=(()=>{try{return JSON.parse(fs.readFileSync(process.env.TIP_U_FILE,\"utf8\"))}catch{return{}}})();const s={status:process.env.TIP_U_STATUS,fromVersion:process.env.TIP_U_FROM||null,toVersion:process.env.TIP_U_TO||null,startedAt:prev.startedAt||null,finishedAt:new Date().toISOString(),error:process.env.TIP_U_ERROR||null,backupPath:process.env.TIP_U_BACKUP||null};fs.writeFileSync(process.env.TIP_U_FILE,JSON.stringify(s),{mode:0o600})' || true",
+    '}',
+    'fail() { write_state failed "" "$1"; echo "[update] FAILED: $1"; exit 1; }',
+    'mkdir -p "$BACKUP_ROOT" || fail "could not create backup directory"',
+    'cp -a "$DATA_DIR" "$BACKUP_ROOT/data" 2>/dev/null || true',
+    'rm -rf /tmp/anytls-update',
+    `git clone --depth 1 ${q(`https://github.com/${opts.fork}.git`)} /tmp/anytls-update || fail "git clone of the panel fork failed; current panel untouched"`,
+    'TIP_NONINTERACTIVE=1 bash /tmp/anytls-update/install.sh || fail "installer failed; see update.log — current panel data is backed up"',
+    'NEW_VERSION="$(node -e \'try{console.log(require(process.argv[1]).version||"")}catch{console.log("")}\' "$INSTALL_DIR/package.json" 2>/dev/null)"',
+    '[ -n "$NEW_VERSION" ] || fail "installer finished but installed version could not be read"',
+    'write_state success "$NEW_VERSION" ""',
+    'echo "[update] OK: $FROM_VERSION -> $NEW_VERSION"',
+    '',
+  ].join('\n');
 }
 
 /** Sanitizes a persisted ssl object from disk/backup (never throws). */
@@ -1690,6 +1872,7 @@ export interface DiagnosticInput {
   secretPathMasked?: string;
   /** Panel login address with the secret segment masked. */
   panelUrlMasked?: string;
+  subscriptionUrl?: string;
   processes: DiagnosticProcess[];
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
@@ -1757,6 +1940,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     secretPathSet: fa ? 'تنظیم شده (ماسک‌شده)' : 'set (masked)',
     secretPathNone: fa ? 'تنظیم نشده (ریشه)' : 'not set (root)',
     panelUrl: fa ? 'آدرس ورود پنل (ماسک‌شده)' : 'Panel login address (masked)',
+    subscriptionUrl: fa ? 'آدرس اشتراک HTTPS' : 'HTTPS subscription address',
     yes: fa ? 'بله' : 'yes',
     no: fa ? 'نه' : 'no',
   };
@@ -1788,6 +1972,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     `${L.secretPath}: ${input.secretPathSet ? `${L.secretPathSet} ${input.secretPathMasked || ''}`.trim() : L.secretPathNone}`,
   );
   if (input.panelUrlMasked) lines.push(`${L.panelUrl}: ${input.panelUrlMasked}`);
+  if (input.subscriptionUrl) lines.push(`${L.subscriptionUrl}: ${input.subscriptionUrl}`);
   lines.push('');
   const egressPlace = [input.egress.country, input.egress.city].filter(Boolean).join(' / ');
   lines.push(
