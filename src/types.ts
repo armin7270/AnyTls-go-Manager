@@ -91,6 +91,13 @@ export interface AnyTlsConfig {
   grpcServiceName?: string;
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
+  userGroup?: string;
+  expireOnFirstUse?: boolean;
+  firstUsedAt?: string | null;
+  trafficResetDays?: number;
+  lastTrafficResetAt?: string | null;
+  lastTrafficAt?: string | null;
+  online?: boolean;
 }
 
 export interface SslState {
@@ -149,6 +156,8 @@ export interface ConfigsResponse {
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
   singboxInstalled?: boolean;
+  onlineCount?: number;
+  protocolStats?: Array<{protocol:string;configs:number;online:number;usedBytes:number}>;
 }
 
 export interface ConfigPayload {
@@ -173,6 +182,9 @@ export interface ConfigPayload {
   hopIntervalSec?: number;
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
+  userGroup?: string;
+  expireOnFirstUse?: boolean;
+  trafficResetDays?: number;
 }
 
 export interface ToggleResponse {

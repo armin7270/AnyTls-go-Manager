@@ -87,6 +87,10 @@ import {
   stripAnsi,
   subscriptionSummary,
   subscriptionGroupSummary,
+  markTrafficUse,
+  applyTrafficResetIfDue,
+  isRecentlyOnline,
+  protocolTrafficStats,
   groupMembers,
   configGroupKey,
   generateSingBoxFullMulti,
@@ -1484,6 +1488,7 @@ function toAdminConfig(cfg: StoredConfig) {
     processPid: proc?.pid ?? null,
     processStatus: processStatusFor(cfg),
     processError: proc?.error || cfg.processError || '',
+    online: isRecentlyOnline(cfg),
     subUrlPath: `/sub/${cfg.subToken}`,
   };
 }
@@ -1736,6 +1741,7 @@ async function syncTrafficCounters(): Promise<void> {
     const delta = counterDelta(current, cfg.lastCounterBytes);
     if (delta > 0) {
       cfg.trafficUsedBytes += delta;
+      markTrafficUse(cfg, delta, new Date(nowIso));
       cfg.trafficHistory = [...(cfg.trafficHistory || []), { t: nowIso, usedBytes: cfg.trafficUsedBytes }].slice(-72);
       changed = true;
     }
@@ -1759,6 +1765,13 @@ async function syncTrafficCounters(): Promise<void> {
 
 async function expireOverdueConfigs(): Promise<void> {
   let changed = false;
+  for (const cfg of appData.configs) {
+    if (applyTrafficResetIfDue(cfg)) {
+      changed = true;
+      addAudit(appData, 'config.traffic-auto-reset', `${cfg.remark} port ${cfg.port} period=${cfg.trafficResetDays}d`);
+      if (cfg.status === 'active') { await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd); await startAnyTlsServer(cfg, 'traffic auto-reset'); }
+    }
+  }
   for (const cfg of appData.configs) {
     if (cfg.status === 'active' && isExpired(cfg)) {
       console.log(`[Watchdog] Config "${cfg.remark}" expired. Stopping process.`);
@@ -1942,7 +1955,13 @@ function createStoredConfig(
     trafficLimitGB: v.trafficLimitGB,
     trafficUsedBytes: 0,
     expireDays: v.expireDays,
-    expireAt: v.expireDays > 0 ? new Date(now.getTime() + v.expireDays * 86400000).toISOString() : null,
+    expireAt: v.expireDays > 0 && !v.expireOnFirstUse ? new Date(now.getTime() + v.expireDays * 86400000).toISOString() : null,
+    userGroup: v.userGroup || undefined,
+    expireOnFirstUse: v.expireOnFirstUse || undefined,
+    firstUsedAt: null,
+    trafficResetDays: v.trafficResetDays || undefined,
+    lastTrafficResetAt: null,
+    lastTrafficAt: null,
     createdAt: now.toISOString(),
     status: 'active',
     insecure: v.insecure,
@@ -3478,6 +3497,8 @@ async function startServer() {
       sshInstalled: Boolean(getSshdBinaryPath()),
       xrayInstalled: Boolean(getXrayBinaryPath()),
       singboxInstalled: Boolean(getSingBoxBinaryPath()),
+      onlineCount: appData.configs.filter((c) => isRecentlyOnline(c)).length,
+      protocolStats: protocolTrafficStats(appData.configs),
     });
   });
 
@@ -3503,6 +3524,7 @@ async function startServer() {
         sni: dest, sniList: [dest],
         trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
         notes: base.notes, tags: base.tags, insecure: true,
+      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays,
       });
       if (!validated.ok) continue;
       const sibling = createStoredConfig(validated, groupId);
@@ -3623,6 +3645,7 @@ async function startServer() {
       trafficLimitGB: base.trafficLimitGB,
       expireDays: base.expireDays,
       notes: base.notes,
+      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays,
       tags: base.tags,
       insecure: true,
       obfsEnabled: protocol === 'hysteria2',
@@ -3693,6 +3716,7 @@ async function startServer() {
       hopIntervalSec: body.hopIntervalSec,
       tlsSource: body.tlsSource,
       tuicCongestion: body.tuicCongestion,
+      userGroup: body.userGroup, expireOnFirstUse: body.expireOnFirstUse, trafficResetDays: body.trafficResetDays,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -3819,6 +3843,9 @@ async function startServer() {
       tlsSource: body.tlsSource !== undefined ? body.tlsSource : cfg.tlsSource,
       tuicUuid: body.tuicUuid !== undefined ? body.tuicUuid : cfg.tuicUuid,
       tuicCongestion: body.tuicCongestion !== undefined ? body.tuicCongestion : cfg.tuicCongestion,
+      userGroup: body.userGroup !== undefined ? body.userGroup : cfg.userGroup,
+      expireOnFirstUse: body.expireOnFirstUse !== undefined ? body.expireOnFirstUse : cfg.expireOnFirstUse,
+      trafficResetDays: body.trafficResetDays !== undefined ? body.trafficResetDays : cfg.trafficResetDays,
     };
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
@@ -3882,6 +3909,9 @@ async function startServer() {
     cfg.sni = v.sni;
     cfg.sniList = v.sniList;
     cfg.trafficLimitGB = v.trafficLimitGB;
+    cfg.userGroup = v.userGroup || undefined;
+    cfg.expireOnFirstUse = v.expireOnFirstUse || undefined;
+    cfg.trafficResetDays = v.trafficResetDays || undefined;
     cfg.notes = v.notes;
     cfg.tags = v.tags;
     cfg.insecure = v.insecure;
@@ -3897,12 +3927,11 @@ async function startServer() {
     cfg.tuicCongestion = v.protocol === 'tuic' ? v.tuicCongestion : undefined;
     if (v.protocol === 'shadowtls') { if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) cfg.shadowtlsInnerKey = generateSs2022Key(); if (!cfg.shadowtlsInnerPort) cfg.shadowtlsInnerPort = 30000 + (v.port % 20000); if (!cfg.sni && !v.sni) { v.sni='www.microsoft.com'; v.sniList=[v.sni]; } } else { cfg.shadowtlsInnerKey = undefined; cfg.shadowtlsInnerPort = undefined; }
     if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
-    if (expireDaysProvided) {
+    if (expireDaysProvided || body.expireOnFirstUse !== undefined) {
       cfg.expireDays = v.expireDays;
-      cfg.expireAt =
-        v.expireDays > 0
-          ? new Date(new Date(cfg.createdAt).getTime() + v.expireDays * 86400000).toISOString()
-          : null;
+      cfg.expireAt = v.expireDays <= 0 ? null
+        : v.expireOnFirstUse && !cfg.firstUsedAt ? null
+        : new Date(new Date(cfg.firstUsedAt || cfg.createdAt).getTime() + v.expireDays * 86400000).toISOString();
     }
 
     // Re-evaluate expiry after edits (e.g. raised traffic limit revives it).
@@ -4678,7 +4707,7 @@ async function startServer() {
   api.get('/backup/export', requireAuth, (_req: Request, res: Response) => {
     const stamp = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="anytls-backup-${stamp}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="tipui-backup-${stamp}.json"`);
     res.send(
       JSON.stringify(
         { version: PANEL_VERSION, exportedAt: new Date().toISOString(), data: appData },

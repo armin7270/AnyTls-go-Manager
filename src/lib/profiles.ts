@@ -42,6 +42,9 @@ export interface Profile {
   newestCreatedAt: string;
   tags: string[];
   notes: string;
+  userGroup: string;
+  online: boolean;
+  waitingFirstUse: boolean;
 }
 
 export function groupProfiles(configs: AnyTlsConfig[]): Profile[] {
@@ -90,6 +93,9 @@ export function groupProfiles(configs: AnyTlsConfig[]): Profile[] {
         .at(-1) as string,
       tags: [...new Set(members.flatMap((m) => m.tags || []))],
       notes: members.map((m) => m.notes).find(Boolean) || '',
+      userGroup: members.map((m) => m.userGroup).find(Boolean) || '',
+      online: members.some((m) => m.online),
+      waitingFirstUse: members.some((m) => m.expireOnFirstUse && !m.firstUsedAt && !m.expireAt),
     });
   }
   return profiles;
@@ -113,7 +119,8 @@ export function filterProfiles(
         protocolOf(c).includes(q) ||
         String(c.port).includes(q) ||
         (c.tags || []).some((tag) => tag.toLowerCase().includes(q)) ||
-        (c.notes || '').toLowerCase().includes(q),
+        (c.notes || '').toLowerCase().includes(q) ||
+        (c.userGroup || '').toLowerCase().includes(q),
     );
   });
 }

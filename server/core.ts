@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.2';
+export const PANEL_VERSION = '1.2.3';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -575,6 +575,16 @@ export interface StoredConfig {
   /** ShadowTLS v3 (1.2.2): inner Shadowsocks 2022 key + loopback port. */
   shadowtlsInnerKey?: string;
   shadowtlsInnerPort?: number;
+  /** User group label (1.2.3), e.g. family / reseller / test. */
+  userGroup?: string;
+  /** Expiry starts on first real traffic instead of creation (1.2.3). */
+  expireOnFirstUse?: boolean;
+  firstUsedAt?: string | null;
+  /** Auto traffic reset period in days; 0/absent = off (1.2.3). */
+  trafficResetDays?: number;
+  lastTrafficResetAt?: string | null;
+  /** Last time real traffic was counted (online indicator, 1.2.3). */
+  lastTrafficAt?: string | null;
 }
 
 export interface AuditEntry {
@@ -1485,6 +1495,9 @@ export interface NormalizedConfigInput {
   tuicUuid?: string;
   /** TUIC congestion control (default bbr). */
   tuicCongestion: TuicCongestion;
+  userGroup: string;
+  expireOnFirstUse: boolean;
+  trafficResetDays: number;
 }
 
 export function validateConfigInput(
@@ -1624,6 +1637,22 @@ export function validateConfigInput(
     expireDays = input.expireDays;
   }
 
+  let userGroup = '';
+  if (input.userGroup !== undefined && input.userGroup !== null) {
+    if (typeof input.userGroup !== 'string' || input.userGroup.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(input.userGroup)) return fail('userGroup must be at most 32 characters', 'userGroup');
+    userGroup = input.userGroup.trim();
+  }
+  let expireOnFirstUse = false;
+  if (input.expireOnFirstUse !== undefined && input.expireOnFirstUse !== null) {
+    if (typeof input.expireOnFirstUse !== 'boolean') return fail('expireOnFirstUse must be a boolean', 'expireOnFirstUse');
+    expireOnFirstUse = input.expireOnFirstUse;
+  }
+  let trafficResetDays = 0;
+  if (input.trafficResetDays !== undefined && input.trafficResetDays !== null) {
+    if (typeof input.trafficResetDays !== 'number' || !Number.isInteger(input.trafficResetDays) || input.trafficResetDays < 0 || input.trafficResetDays > 365) return fail('trafficResetDays must be an integer between 0 and 365', 'trafficResetDays');
+    trafficResetDays = input.trafficResetDays;
+  }
+
   // notes
   let notes = '';
   if (input.notes !== undefined && input.notes !== null) {
@@ -1716,7 +1745,7 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1837,6 +1866,51 @@ export function daysRemaining(expireAt: string | null | undefined, now: Date = n
   return days === 0 ? 0 : days;
 }
 
+/** First real traffic starts a first-use expiry clock (1.2.3). */
+export function markTrafficUse(cfg: StoredConfig, deltaBytes: number, now: Date = new Date()): boolean {
+  if (!(deltaBytes > 0)) return false;
+  let changed = false;
+  const iso = now.toISOString();
+  if (cfg.lastTrafficAt !== iso) { cfg.lastTrafficAt = iso; changed = true; }
+  if (!cfg.firstUsedAt) {
+    cfg.firstUsedAt = iso; changed = true;
+    if (cfg.expireOnFirstUse && cfg.expireDays > 0 && !cfg.expireAt) {
+      cfg.expireAt = new Date(now.getTime() + cfg.expireDays * 86400000).toISOString();
+    }
+  }
+  return changed;
+}
+/** Auto-reset due check; anchor is last reset, else creation/first use. */
+export function applyTrafficResetIfDue(cfg: StoredConfig, now: Date = new Date()): boolean {
+  const days = cfg.trafficResetDays || 0;
+  if (days <= 0) return false;
+  const anchorRaw = cfg.lastTrafficResetAt || cfg.firstUsedAt || cfg.createdAt;
+  const anchor = new Date(anchorRaw).getTime();
+  if (!Number.isFinite(anchor) || now.getTime() < anchor + days * 86400000) return false;
+  cfg.trafficUsedBytes = 0;
+  cfg.lastTrafficResetAt = now.toISOString();
+  cfg.trafficHistory = [...(cfg.trafficHistory || []), { t: now.toISOString(), usedBytes: 0 }].slice(-72);
+  if (cfg.status === 'expired' && !isExpired(cfg, now)) cfg.status = 'active';
+  return true;
+}
+/** Online = real counted traffic inside the window (honest definition). */
+export function isRecentlyOnline(cfg: Pick<StoredConfig,'lastTrafficAt'>, now: Date = new Date(), windowMs = 5*60*1000): boolean {
+  if (!cfg.lastTrafficAt) return false;
+  const t = new Date(cfg.lastTrafficAt).getTime();
+  return Number.isFinite(t) && now.getTime() - t <= windowMs && t <= now.getTime() + 60000;
+}
+export function protocolTrafficStats(configs: StoredConfig[], now: Date = new Date()) {
+  const by = new Map<string,{protocol:string;configs:number;online:number;usedBytes:number}>();
+  for (const c of configs) {
+    const p = normalizeProtocol(c.protocol);
+    const row = by.get(p) || { protocol:p, configs:0, online:0, usedBytes:0 };
+    row.configs++; row.usedBytes += Math.max(0, c.trafficUsedBytes || 0);
+    if (isRecentlyOnline(c, now)) row.online++;
+    by.set(p,row);
+  }
+  return [...by.values()].sort((a,b)=>b.usedBytes-a.usedBytes);
+}
+
 export type SubscriptionStatus = 'active' | 'disabled' | 'expired' | 'traffic-exhausted';
 
 export interface SubscriptionSummary {
@@ -1846,13 +1920,15 @@ export interface SubscriptionSummary {
   trafficRemainingBytes: number | null; // null = unlimited
   trafficPercent: number | null; // null = unlimited
   daysRemaining: number | null; // null = no expiry date
+  waitingFirstUse?: boolean;
+  expireDays?: number;
   updatedAt: string;
 }
 
 /** Public subscription-page summary. Carries usage/time only — never the
  *  config password, sub token or any admin data. */
 export function subscriptionSummary(
-  cfg: Pick<StoredConfig, 'status' | 'expireAt' | 'trafficLimitGB' | 'trafficUsedBytes'>,
+  cfg: Pick<StoredConfig, 'status' | 'expireAt' | 'trafficLimitGB' | 'trafficUsedBytes'> & Partial<Pick<StoredConfig, 'expireOnFirstUse' | 'firstUsedAt' | 'expireDays'>>,
   now: Date = new Date(),
 ): SubscriptionSummary {
   const used = Math.max(0, Math.round(cfg.trafficUsedBytes || 0));
@@ -1874,6 +1950,8 @@ export function subscriptionSummary(
     trafficRemainingBytes: limitBytes === null ? null : Math.max(0, limitBytes - used),
     trafficPercent: limitBytes === null ? null : Math.min(100, (used / limitBytes) * 100),
     daysRemaining: daysRemaining(cfg.expireAt, now),
+    waitingFirstUse: Boolean(cfg.expireOnFirstUse && !cfg.firstUsedAt && !cfg.expireAt),
+    expireDays: cfg.expireDays,
     updatedAt: now.toISOString(),
   };
 }
@@ -3117,6 +3195,9 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       tlsSource: raw.tlsSource,
       tuicUuid: raw.tuicUuid,
       tuicCongestion: raw.tuicCongestion,
+      userGroup: raw.userGroup,
+      expireOnFirstUse: raw.expireOnFirstUse,
+      trafficResetDays: raw.trafficResetDays,
     },
     { passwordRequired: true, allowEmptySni: true },
   );
@@ -3200,6 +3281,12 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
       shadowtlsInnerKey: v.protocol === 'shadowtls' && typeof raw.shadowtlsInnerKey === 'string' && isValidSs2022Key(raw.shadowtlsInnerKey) ? raw.shadowtlsInnerKey : undefined,
       shadowtlsInnerPort: v.protocol === 'shadowtls' && typeof raw.shadowtlsInnerPort === 'number' && Number.isInteger(raw.shadowtlsInnerPort) ? raw.shadowtlsInnerPort : undefined,
+      userGroup: v.userGroup || undefined,
+      expireOnFirstUse: v.expireOnFirstUse || undefined,
+      firstUsedAt: typeof raw.firstUsedAt === 'string' && Number.isFinite(new Date(raw.firstUsedAt).getTime()) ? raw.firstUsedAt : null,
+      trafficResetDays: v.trafficResetDays || undefined,
+      lastTrafficResetAt: typeof raw.lastTrafficResetAt === 'string' && Number.isFinite(new Date(raw.lastTrafficResetAt).getTime()) ? raw.lastTrafficResetAt : null,
+      lastTrafficAt: typeof raw.lastTrafficAt === 'string' && Number.isFinite(new Date(raw.lastTrafficAt).getTime()) ? raw.lastTrafficAt : null,
       groupId:
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId

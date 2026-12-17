@@ -1428,6 +1428,9 @@ function ConfigFormModal({
   const [insecure, setInsecure] = useState(editing?.insecure ?? true);
   const [tags, setTags] = useState((editing?.tags ?? []).join(', '));
   const [notes, setNotes] = useState(editing?.notes ?? '');
+  const [userGroup, setUserGroup] = useState(editing?.userGroup ?? '');
+  const [expireFirstUse, setExpireFirstUse] = useState(Boolean(editing?.expireOnFirstUse));
+  const [trafficResetDays, setTrafficResetDays] = useState(String(editing?.trafficResetDays ?? 0));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1504,6 +1507,9 @@ function ConfigFormModal({
       insecure,
       notes: notes.trim(),
       tags: parseTags(tags),
+      userGroup: userGroup.trim(),
+      expireOnFirstUse: expireFirstUse,
+      trafficResetDays: Math.max(0, Math.floor(Number(trafficResetDays) || 0)),
       confirmProtocolChange: converting ? confirmConvert : undefined,
       obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
       obfsPassword: protocol === 'hysteria2' && obfsEnabled ? obfsPassword : undefined,
@@ -1664,6 +1670,16 @@ function ConfigFormModal({
           <Field label={t('fieldNotes')}>
             <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
+          <Field label={t('fieldUserGroup')}>
+            <input className="input" value={userGroup} onChange={(e) => setUserGroup(e.target.value)} />
+          </Field>
+          <Field label={t('fieldTrafficReset')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={trafficResetDays} onChange={(e) => setTrafficResetDays(e.target.value)} />
+          </Field>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={expireFirstUse} onChange={(e) => setExpireFirstUse(e.target.checked)} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
+            <span className="text-sm font-semibold">{t('fieldExpireFirstUse')}</span>
+          </label>
         </div>
 
         {protocol === 'hysteria2' && (
@@ -3382,6 +3398,15 @@ function StatsSection({
             ↓ {formatBps(status.netRxBps)} · ↑ {formatBps(status.netTxBps)}
           </p>
         )}
+        <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
+          {t('onlineNow')}: {formatNumber(configs.filter((c) => c.online).length, lang)}
+        </p>
+        <div className="flex flex-wrap gap-1.5 mt-2" aria-label={t('protocolStats')}>
+          {[...new Set(configs.map((c) => c.protocol ?? 'anytls'))].map((p) => {
+            const rows = configs.filter((c) => (c.protocol ?? 'anytls') === p);
+            return <span key={p} className="badge badge-blue">{p}: {formatBytes(rows.reduce((a,c)=>a+(c.trafficUsedBytes||0),0))}</span>;
+          })}
+        </div>
       </StatCard>
 
       <StatCard icon={<Cpu size={16} />} label={`${t('statCpu')} / ${t('statRam')} / ${t('statDisk')}`}>
@@ -3736,6 +3761,9 @@ function ProfileCard({
             <span className="badge badge-blue">
               {t('profileProtocols', { count: formatNumber(profile.members.length, lang) })}
             </span>
+            {profile.userGroup && <span className="badge badge-blue">{profile.userGroup}</span>}
+            {profile.online && <span className="badge badge-green"><span className="dot" />{t('onlineNow')}</span>}
+            {profile.waitingFirstUse && <span className="badge badge-amber">{t('waitingFirstUse')}</span>}
             <span>
               {t('profileRunning', {
                 running: formatNumber(profile.runningCount, lang),
@@ -4494,7 +4522,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.2';
+    : 'v1.2.3';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

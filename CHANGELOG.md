@@ -1,5 +1,17 @@
 # Changelog — تغییرات
 
+## 1.2.3 — 2026-12-18
+
+- **User management step of the s-ui roadmap**: expiry can start on
+  first real counted traffic (waiting state shown on the profile card
+  and subscription page), automatic periodic traffic reset (every N
+  days, audited, revives cap-expired configs), user-group label with
+  search, honest online indicator (real traffic in the last 5 minutes)
+  and per-protocol traffic stats on the dashboard.
+- Backup/restore already in the panel is kept and the export file is
+  now named `tipui-backup-*.json`; restore validates the backup and
+  keeps a pre-restore rotating backup. Panel name stays TipUI.
+
 ## 1.2.2 — 2026-12-18
 
 - **ShadowTLS v3 engine on the sing-box core**, under the same single
