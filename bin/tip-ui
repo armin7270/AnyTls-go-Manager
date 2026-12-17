@@ -4,11 +4,12 @@
 # Type:  tip-ui
 # Panel fork: https://github.com/armin7270/AnyTls-go-Manager
 # Menu equivalents follow the 3x-ui (MHSanaei) x-ui menu, adapted honestly
-# to AnyTLS (see README mapping table). Default language: Persian.
+# to AnyTLS (see README mapping table). Default language: English
+# (Persian renders garbled in many terminals; option 30 switches).
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.0.4"
+TIP_UI_VERSION="1.0.5"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -29,10 +30,10 @@ if [ ! -t 1 ] || [ "${TIP_UI_NO_COLOR:-}" = "1" ]; then
   CYAN=''; GREEN=''; YELLOW=''; RED=''; BOLD=''; DIM=''; NC=''
 fi
 
-# --- language (fa default) ---------------------------------------------------
+# --- language (English default; saved choice wins) ---------------------------
 LANG_UI="${TIP_UI_LANG:-}"
-if [ -z "$LANG_UI" ] && [ -f "$LANG_FILE" ]; then LANG_UI="$(cat "$LANG_FILE" 2>/dev/null || echo fa)"; fi
-[ "$LANG_UI" = "en" ] || LANG_UI="fa"
+if [ -z "$LANG_UI" ] && [ -f "$LANG_FILE" ]; then LANG_UI="$(cat "$LANG_FILE" 2>/dev/null || echo en)"; fi
+[ "$LANG_UI" = "fa" ] || LANG_UI="en"
 
 declare -A FA EN
 FA=(
@@ -72,7 +73,7 @@ EN=(
  [iplimit]="IP limit & Fail2ban" [firewall]="Firewall management (ufw)"
  [listen_ip]="Localhost-only / SSH forwarding" [backup]="Backup & restore data"
  [bbr]="Enable/disable BBR (TCP optimization)" [public_host]="Public host management"
- [speedtest]="Server internet speed test" [ping]="Ping & DNS test" [language]="Change menu language (فارسی/English)"
+ [speedtest]="Server internet speed test" [ping]="Ping & DNS test" [language]="Change menu language (English/Persian)"
  [select]="Enter your selection" [invalid]="Invalid option"
  [press_enter]="Press Enter to return to menu" [running]="Running" [stopped]="Stopped"
  [panel_url]="Panel URL" [version]="Panel version" [not_installed]="Panel is not installed; choose option 1 first"
@@ -120,10 +121,12 @@ if (!data.admin) data.admin = { username: "admin" };
 if (op === "setPort") data.panelPort = parseInt(process.env.TIP_VALUE, 10);
 else if (op === "setBasePath") data.panelBasePath = process.env.TIP_VALUE || "";
 else if (op === "setPublicHost") data.publicHost = process.env.TIP_VALUE || "";
+else if (op === "setBackendPort") { if (process.env.TIP_VALUE) data.panelBackendPort = parseInt(process.env.TIP_VALUE, 10); else delete data.panelBackendPort; }
 else if (op === "setSsl") data.ssl = JSON.parse(process.env.TIP_VALUE || "{}");
 else if (op === "resetSettings") {
   data.publicHost = ""; data.panelBasePath = "";
-  data.ssl = { domain: "", provider: "caddy", status: "none", expiresAt: null, lastError: null, updatedAt: new Date().toISOString() };
+  data.ssl = { domain: "", provider: "caddy", status: "none", httpsPort: null, expiresAt: null, lastError: null, updatedAt: new Date().toISOString() };
+  delete data.panelBackendPort;
   data.settings = { firewallAuto: false, trafficAccounting: true };
 } else if (op === "setCredentials") {
   const pass = process.env.TIP_NEW_PASS || "";
@@ -161,13 +164,50 @@ server_ip() {
   fi
   echo "${ip:-127.0.0.1}"
 }
+https_port() { local p; p="$(cfg_nested ssl.httpsPort)"; echo "${p:-$(panel_port)}"; }
+backend_port() { cfg_get panelBackendPort; }
+ssl_active() { [ -n "$(cfg_nested ssl.domain)" ] && [ "$(cfg_nested ssl.status)" = "active" ]; }
 panel_url() {
   local domain base; domain="$(cfg_nested ssl.domain)"; base="$(cfg_get panelBasePath)"
   if [ -n "$domain" ] && [ "$(cfg_nested ssl.status)" = "active" ]; then
-    echo "https://${domain}${base}"
+    local hp; hp="$(https_port)"
+    if [ "$hp" = "443" ]; then echo "https://${domain}${base}"; else echo "https://${domain}:${hp}${base}"; fi
   else
     echo "http://$(server_ip):$(panel_port)${base}"
   fi
+}
+# Ensures secret path + internal backend port exist for the x-ui SSL layout.
+# Echoes the generated secret path when one had to be created.
+ensure_ssl_layout() {
+  local base backend hp used
+  base="$(cfg_get panelBasePath)"
+  if [ -z "$base" ]; then
+    base="/tip-$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 12)"
+    TIP_VALUE="$base" cfg_node setBasePath
+    echo "$base"
+  fi
+  hp="$(https_port)"; backend="$(backend_port)"
+  if [ -z "$backend" ] || [ "$backend" = "$hp" ]; then
+    used="$(TIP_CFG_FILE="$CONFIG_FILE" node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.env.TIP_CFG_FILE,"utf8"));console.log((d.configs||[]).map(c=>c.port).join(" "))}catch{console.log("")}' 2>/dev/null)"
+    backend="$(TIP_HP="$hp" TIP_USED="$used" node -e '
+const hp=parseInt(process.env.TIP_HP,10);
+const used=new Set([80,443,hp,...(process.env.TIP_USED||"").split(" ").map(Number).filter(Boolean)]);
+for(const o of [10000,-10000,20000,-20000,30000,12345,-12345]){const c=hp+o;if(c>=1024&&c<=65535&&!used.has(c)){console.log(c);process.exit(0)}}
+for(let c=20000;c<=65535;c++){if(!used.has(c)){console.log(c);process.exit(0)}}')"
+    TIP_VALUE="$backend" cfg_node setBackendPort
+  fi
+}
+# Rewrites systemd listen env: $1 port, $2 bind (empty clears PANEL_BIND)
+set_unit_listen() {
+  [ -f "$SYSTEMD_UNIT" ] || return 0
+  if grep -q "Environment=PORT=" "$SYSTEMD_UNIT"; then
+    sed -i -E "s/^(Environment=PORT=).*/\1$1/" "$SYSTEMD_UNIT"
+  else
+    sed -i -E "/\[Service\]/a Environment=PORT=$1" "$SYSTEMD_UNIT"
+  fi
+  sed -i '/^Environment=PANEL_BIND=/d' "$SYSTEMD_UNIT"
+  [ -n "${2:-}" ] && sed -i -E "/\[Service\]/a Environment=PANEL_BIND=$2" "$SYSTEMD_UNIT"
+  systemctl daemon-reload 2>/dev/null || true
 }
 service_active() { systemctl is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1; }
 require_install() {
@@ -355,14 +395,21 @@ set_port() {
     echo -e "${RED}$(fa_en "پورت نامعتبر است (۱ تا ۶۵۵۳۵)." "Invalid port (1-65535).")${NC}"; pause; return 0
   fi
   TIP_VALUE="$new_port" cfg_node setPort
-  if [ -f "$SYSTEMD_UNIT" ]; then
-    if grep -q "Environment=PORT=" "$SYSTEMD_UNIT"; then
-      sed -i -E "s/^(Environment=PORT=).*/\1${new_port}/" "$SYSTEMD_UNIT"
-    else
-      sed -i -E "/\[Service\]/a Environment=PORT=${new_port}" "$SYSTEMD_UNIT"
-    fi
-    systemctl daemon-reload 2>/dev/null || true
+  if ssl_active && [ -n "$(backend_port)" ]; then
+    # Public HTTPS port moves; internal backend and panel process stay.
+    TIP_HP_OVERRIDE="$new_port" ssl_set_state "$(cfg_nested ssl.domain)" "$(cfg_nested ssl.provider)" "active" "$(cfg_nested ssl.expiresAt)" ""
+    local cert="" key=""
+    case "$(cfg_nested ssl.provider)" in
+      cloudflare|certbot) cert="/etc/letsencrypt/live/$(cfg_nested ssl.domain)/fullchain.pem"; key="/etc/letsencrypt/live/$(cfg_nested ssl.domain)/privkey.pem" ;;
+      acme-ip) cert="/etc/anytls-panel/ip-cert/fullchain.pem"; key="/etc/anytls-panel/ip-cert/key.pem" ;;
+    esac
+    write_caddy_site "$(cfg_nested ssl.domain)" "$cert" "$key"
+    reload_caddy || true
+    command -v ufw >/dev/null 2>&1 && ufw allow "${new_port}/tcp" >/dev/null 2>&1 || true
+    echo -e "${GREEN}$(fa_en "پورت HTTPS پنل شد" "Panel HTTPS port is now") ${new_port}: $(panel_url)${NC}"
+    pause; return 0
   fi
+  set_unit_listen "$new_port" ""
   command -v ufw >/dev/null 2>&1 && ufw allow "${new_port}/tcp" >/dev/null 2>&1 || true
   echo -e "${GREEN}$(fa_en "پورت پنل شد" "Panel port is now") ${new_port}${NC}"
   restart_service; pause
@@ -372,18 +419,38 @@ change_basepath() {
   local cur input value
   cur="$(cfg_get panelBasePath)"
   echo "$(fa_en "مسیر فعلی" "Current path"): ${cur:-$(fa_en "بدون مسیر (ریشه)" "none (root)")}"
-  echo "$(fa_en "مسیر تازه را بدون اسلش بنویسید (مثل my-panel)، random برای ساخت خودکار، یا clear برای حذف:" "Enter new path without slashes (e.g. my-panel), random to generate, or clear to remove:")"
-  read -r -p "> " input || true
-  if [ "$input" = "clear" ] || [ -z "$input" ]; then value=""
-  elif [ "$input" = "random" ]; then value="/tip-$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 10)"
-  else value="/${input#/}"; value="${value%/}"; fi
-  if [ -n "$value" ] && ! [[ "$value" =~ ^/[A-Za-z0-9][A-Za-z0-9_-]{2,47}$ ]]; then
-    echo -e "${RED}$(fa_en "مسیر نامعتبر است؛ فقط حرف/عدد/خط تیره، ۳ تا ۴۸ نویسه، بدون اسلش." "Invalid path; letters/digits/-/_ only, 3-48 chars, no slashes.")${NC}"; pause; return 0
+  echo " - $(t panel_url): $(panel_url)"
+  if [ -n "${1:-}" ]; then
+    input="$1"
+  else
+    echo "$(fa_en "اسم دلخواه مسیر مخفی را بدون اسلش بنویسید (مثل my-panel)، random برای ساخت خودکار، یا clear برای حذف:" "Enter your custom secret path name without slashes (e.g. my-panel), random to generate, or clear to remove:")"
+    read -r -p "> " input || true
   fi
-  case "$value" in /api|/sub|/assets|/login|/admin|/static)
+  if [ "$input" = "clear" ]; then value=""
+  elif [ "$input" = "random" ]; then value="/tip-$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 12)"
+  elif [ -z "$input" ]; then echo "$(t cancelled)"; pause; return 0
+  else value="/${input#/}"; value="${value%/}"; fi
+  if [ -z "$value" ] && ssl_active; then
+    echo -e "${RED}$(fa_en "وقتی HTTPS دامنه فعال است مسیر مخفی نمی‌تواند خالی باشد؛ پنل نباید روی دامنه خالی باز شود." "The secret path cannot be empty while domain HTTPS is active; the panel must not open on the bare domain.")${NC}"; pause; return 0
+  fi
+  if [ -n "$value" ] && ! [[ "$value" =~ ^/[A-Za-z0-9][A-Za-z0-9_-]{2,47}$ ]]; then
+    echo -e "${RED}$(fa_en "مسیر نامعتبر است؛ فقط حرف/عدد/خط تیره/زیرخط، ۳ تا ۴۸ نویسه، بدون اسلش و نقطه و فاصله." "Invalid path; letters/digits/-/_ only, 3-48 chars, no slashes, dots or spaces.")${NC}"; pause; return 0
+  fi
+  case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in /api|/sub|/assets|/login|/admin|/static)
     echo -e "${RED}$(fa_en "این مسیر رزرو شده است." "That path is reserved.")${NC}"; pause; return 0 ;; esac
+  # Preview the exact new address and confirm before applying.
+  local preview
+  if ssl_active; then
+    local hp; hp="$(https_port)"
+    if [ "$hp" = "443" ]; then preview="https://$(cfg_nested ssl.domain)${value}"; else preview="https://$(cfg_nested ssl.domain):${hp}${value}"; fi
+  else
+    preview="http://$(server_ip):$(panel_port)${value}"
+  fi
+  echo "$(fa_en "آدرس تازه ورود به پنل" "New panel address"): ${BOLD}${preview}${NC}"
+  echo "$(fa_en "آدرس قبلی بلافاصله از کار می‌افتد." "The old address stops working immediately.")"
+  confirm || { echo "$(t cancelled)"; pause; return 0; }
   TIP_VALUE="$value" cfg_node setBasePath
-  echo -e "${GREEN}$(fa_en "مسیر پنل شد" "Panel path is now"): ${value:-/}${NC}"
+  echo -e "${GREEN}$(fa_en "مسیر پنل شد" "Panel path is now"): ${value:-/} -> ${preview}${NC}"
   restart_service; pause
 }
 reset_settings() {
@@ -391,6 +458,9 @@ reset_settings() {
   echo "$(fa_en "تنظیمات به پیش‌فرض برمی‌گردد: دامنه عمومی و مسیر مخفی و وضعیت SSL پاک، فایروال خودکار خاموش، شمارش ترافیک روشن. کانفیگ‌ها، رمز ادمین و پورت دست نمی‌خورند." "Settings reset: public host, secret path and SSL state cleared, firewall-auto off, traffic accounting on. Configs, admin password and port are untouched.")"
   confirm || { echo "$(t cancelled)"; pause; return 0; }
   cfg_node resetSettings
+  rm -f "$CADDY_SITE"
+  command -v caddy >/dev/null 2>&1 && reload_caddy || true
+  set_unit_listen "$(panel_port)" ""
   restart_service; pause
 }
 view_settings() {
@@ -403,6 +473,8 @@ view_settings() {
   echo " - $(fa_en "مسیر مخفی" "Secret path"): $(cfg_get panelBasePath)"
   echo " - publicHost: $(cfg_get publicHost)"
   echo " - SSL: $(cfg_nested ssl.domain) [$(cfg_nested ssl.status)/$(cfg_nested ssl.provider)] $(fa_en "انقضا" "expires") $(cfg_nested ssl.expiresAt)"
+  ssl_active && echo " - $(fa_en "آدرس اشتراک" "Subscription address"): https://$(cfg_nested ssl.domain)/sub/..."
+  [ -n "$(backend_port)" ] && echo " - $(fa_en "پورت داخلی بک‌اند (فقط localhost)" "Internal backend port (localhost only)"): $(backend_port)"
   echo " - $(fa_en "تعداد کانفیگ" "Configs"): $(cfg_node count 2>/dev/null || echo 0)"
   echo " - $(fa_en "پوشه پنل" "Panel dir"): ${PANEL_DIR}"
   echo " - $(fa_en "وضعیت سرویس" "Service"): $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive) / $(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || echo disabled)"
@@ -513,16 +585,43 @@ reload_caddy() {
 }
 write_caddy_site() {
   # $1 domain, $2 optional cert, $3 optional key
+  # x-ui layout: https://domain (443) = subscription only, panel 404 there;
+  # https://domain:httpsPort = full panel via internal backend.
   ensure_caddy_import
+  local backend hp; backend="$(backend_port)"; backend="${backend:-$(panel_port)}"; hp="$(https_port)"
   {
     echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
-    echo "$1 {"
-    [ -n "${2:-}" ] && echo "	tls $2 $3"
-    echo "	encode gzip"
-    echo "	reverse_proxy 127.0.0.1:$(panel_port) {"
-    echo "		header_up X-Forwarded-Proto {scheme}"
-    echo "	}"
-    echo "}"
+    if [ "$hp" = "443" ]; then
+      echo "$1 {"
+      [ -n "${2:-}" ] && printf '\ttls %s %s\n' "$2" "$3"
+      printf '\tencode gzip\n'
+      printf '\treverse_proxy 127.0.0.1:%s {\n' "$backend"
+      printf '\t\theader_up X-Forwarded-Proto {scheme}\n'
+      printf '\t}\n'
+      echo "}"
+    else
+      echo "$1 {"
+      [ -n "${2:-}" ] && printf '\ttls %s %s\n' "$2" "$3"
+      printf '\tencode gzip\n'
+      printf '\t@sub path /sub/* /api/sub/* /api/system-info\n'
+      printf '\thandle @sub {\n'
+      printf '\t\treverse_proxy 127.0.0.1:%s {\n' "$backend"
+      printf '\t\t\theader_up X-Forwarded-Proto {scheme}\n'
+      printf '\t\t}\n'
+      printf '\t}\n'
+      printf '\thandle {\n'
+      printf '\t\trespond "Not found" 404\n'
+      printf '\t}\n'
+      echo "}"
+      echo ""
+      echo "$1:${hp} {"
+      [ -n "${2:-}" ] && printf '\ttls %s %s\n' "$2" "$3"
+      printf '\tencode gzip\n'
+      printf '\treverse_proxy 127.0.0.1:%s {\n' "$backend"
+      printf '\t\theader_up X-Forwarded-Proto {scheme}\n'
+      printf '\t}\n'
+      echo "}"
+    fi
   } > "$CADDY_SITE"
 }
 cert_expiry() {
@@ -531,8 +630,9 @@ cert_expiry() {
 }
 ssl_set_state() {
   # $1 domain $2 provider $3 status $4 expires $5 error
-  TIP_VALUE="$(TIP_D="$1" TIP_P="$2" TIP_S="$3" TIP_E="$4" TIP_ERR="$5" node -e '
+  TIP_VALUE="$(TIP_D="$1" TIP_P="$2" TIP_S="$3" TIP_E="$4" TIP_ERR="$5" TIP_HP="${TIP_HP_OVERRIDE:-$(https_port)}" node -e '
 console.log(JSON.stringify({domain:process.env.TIP_D,provider:process.env.TIP_P,status:process.env.TIP_S,
+httpsPort:process.env.TIP_S==="none"?null:parseInt(process.env.TIP_HP,10)||null,
 expiresAt:process.env.TIP_E?new Date(process.env.TIP_E).toISOString():null,
 lastError:process.env.TIP_ERR||null,updatedAt:new Date().toISOString()}))')" cfg_node setSsl
 }
@@ -548,13 +648,30 @@ ssl_verify_and_save() {
     local exp; exp="$(cert_expiry "$domain")"
     TIP_VALUE="$domain" cfg_node setPublicHost
     ssl_set_state "$domain" "$provider" "active" "$exp" ""
-    echo -e "${GREEN}$(fa_en "HTTPS فعال شد" "HTTPS is active"): https://${domain}$(cfg_get panelBasePath)${NC}"
+    echo -e "${GREEN}$(fa_en "HTTPS فعال شد" "HTTPS is active")${NC}"
+    echo " - $(t panel_url): ${BOLD}$(panel_url)${NC}"
+    echo " - $(fa_en "آدرس اشتراک" "Subscription address"): https://${domain}/sub/..."
     echo "$(fa_en "انقضای گواهی" "Certificate expiry"): ${exp:-?} ($(fa_en "تمدید خودکار" "auto-renews"))"
+    curl -fsS -m 8 -o /dev/null "$(panel_url)" 2>/dev/null \
+      || echo -e "${YELLOW}$(fa_en "آدرس پنل هنوز از این سرور جواب نداد؛ باز بودن پورت $(https_port) در فایروال ارائه‌دهنده را بررسی کنید." "Panel address did not answer from this server yet; check port $(https_port) in the provider firewall.")${NC}"
   else
-    ssl_set_state "$domain" "$provider" "error" "" "https://${domain} did not answer yet; check DNS A record and ports 80/443"
-    echo -e "${RED}$(fa_en "https://${domain} هنوز جواب نداد. چک کنید: رکورد A دامنه به IP سرور ($(server_ip))، باز بودن پورت 80 و 443 در فایروال سرور و پنل ارائه‌دهنده. Caddy گرفتن گواهی را خودکار دوباره تلاش می‌کند؛ چند دقیقه بعد وضعیت SSL را ببینید." "https://${domain} did not answer yet. Check: A record -> server IP ($(server_ip)), ports 80/443 open in server + provider firewall. Caddy keeps retrying; check SSL status in a few minutes.")${NC}"
+    ssl_set_state "$domain" "$provider" "error" "" "https://${domain} did not answer yet; check DNS A record and ports 80/443/$(https_port)"
+    echo -e "${RED}$(fa_en "https://${domain} هنوز جواب نداد. چک کنید: رکورد A دامنه به IP سرور ($(server_ip))، باز بودن پورت 80 و 443 و $(https_port) در فایروال سرور و پنل ارائه‌دهنده. Caddy گرفتن گواهی را خودکار دوباره تلاش می‌کند؛ چند دقیقه بعد وضعیت SSL را ببینید." "https://${domain} did not answer yet. Check: A record -> server IP ($(server_ip)), ports 80/443/$(https_port) open in server + provider firewall. Caddy keeps retrying; check SSL status in a few minutes.")${NC}"
   fi
   pause
+}
+# Common tail of every SSL setup: layout fields, move panel to backend,
+# write proxy site, verify. $1 domain $2 provider $3 cert $4 key
+ssl_finish_layout() {
+  local generated; generated="$(ensure_ssl_layout)"
+  [ -n "$generated" ] && echo -e "${YELLOW}$(fa_en "مسیر مخفی ساخته شد" "Secret path generated"): ${BOLD}${generated}${NC}"
+  set_unit_listen "$(backend_port)" "127.0.0.1"
+  systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+  sleep 2
+  write_caddy_site "$1" "${3:-}" "${4:-}"
+  reload_caddy || { echo -e "${RED}Caddy failed: journalctl -u caddy -n 30${NC}"; pause; return 1; }
+  command -v ufw >/dev/null 2>&1 && { ufw allow 80/tcp >/dev/null 2>&1 || true; ufw allow 443/tcp >/dev/null 2>&1 || true; ufw allow "$(https_port)/tcp" >/dev/null 2>&1 || true; }
+  ssl_verify_and_save "$1" "$2"
 }
 ssl_domain_setup() {
   require_install || return 0
@@ -574,17 +691,14 @@ ssl_domain_setup() {
     echo -e "${YELLOW}$(fa_en "DNS دامنه به ${resolved} اشاره می‌کند، نه IP این سرور (${ip})." "Domain DNS points to ${resolved}, not this server (${ip}).")${NC}"
     confirm "$(fa_en "با همین حال ادامه می‌دهید؟" "Continue anyway?") [y/N]" || { pause; return 0; }
   fi
-  echo "$(fa_en "پیش‌نیاز: پورت 80 و 443 باز باشند. Caddy گواهی Let’s Encrypt می‌گیرد و خودکار تمدید می‌کند." "Requirement: ports 80/443 open. Caddy issues a Let's Encrypt cert and auto-renews.")"
+  echo "$(fa_en "پیش‌نیاز: پورت 80 و 443 و پورت پنل ($(panel_port)) باز باشند. آدرس پنل https://${domain}:$(panel_port)/مسیر-مخفی می‌شود و اشتراک روی https://${domain}/sub می‌ماند." "Requirement: ports 80, 443 and the panel port ($(panel_port)) open. Panel address becomes https://${domain}:$(panel_port)/secret-path; subscription stays at https://${domain}/sub/...")"
   confirm || { echo "$(t cancelled)"; pause; return 0; }
   if ! command -v caddy >/dev/null 2>&1; then
     echo "$(fa_en "نصب Caddy..." "Installing Caddy...")"
     apt-get update -y -q && apt-get install -y -q caddy || {
       echo -e "${RED}$(fa_en "نصب Caddy ناموفق بود؛ از داخل پنل (تنظیمات > دامنه و HTTPS) راه certbot هم هست." "Caddy install failed; the panel Settings > Domain & HTTPS also has a certbot fallback.")${NC}"; pause; return 1; }
   fi
-  command -v ufw >/dev/null 2>&1 && { ufw allow 80/tcp >/dev/null 2>&1 || true; ufw allow 443/tcp >/dev/null 2>&1 || true; }
-  write_caddy_site "$domain"
-  reload_caddy || { echo -e "${RED}$(fa_en "Caddy بالا نیامد؛ لاگ: journalctl -u caddy -n 30" "Caddy failed; logs: journalctl -u caddy -n 30")${NC}"; pause; return 1; }
-  ssl_verify_and_save "$domain" "caddy"
+  ssl_finish_layout "$domain" "caddy"
 }
 ssl_cloudflare_setup() {
   require_install || return 0
@@ -610,10 +724,7 @@ ssl_cloudflare_setup() {
   mkdir -p /etc/letsencrypt/renewal-hooks/deploy
   printf '#!/bin/sh\nsystemctl reload caddy || systemctl restart caddy\n' > /etc/letsencrypt/renewal-hooks/deploy/anytls-caddy-reload.sh
   chmod +x /etc/letsencrypt/renewal-hooks/deploy/anytls-caddy-reload.sh
-  command -v ufw >/dev/null 2>&1 && { ufw allow 443/tcp >/dev/null 2>&1 || true; }
-  write_caddy_site "$domain" "/etc/letsencrypt/live/${domain}/fullchain.pem" "/etc/letsencrypt/live/${domain}/privkey.pem"
-  reload_caddy || { echo -e "${RED}Caddy failed${NC}"; pause; return 1; }
-  ssl_verify_and_save "$domain" "cloudflare"
+  ssl_finish_layout "$domain" "cloudflare" "/etc/letsencrypt/live/${domain}/fullchain.pem" "/etc/letsencrypt/live/${domain}/privkey.pem"
 }
 ssl_ip_setup() {
   require_install || return 0
@@ -640,18 +751,15 @@ ssl_ip_setup() {
     --key-file /etc/anytls-panel/ip-cert/key.pem \
     --fullchain-file /etc/anytls-panel/ip-cert/fullchain.pem \
     --reloadcmd "systemctl reload caddy || systemctl restart caddy" || true
-  write_caddy_site "$ip" "/etc/anytls-panel/ip-cert/fullchain.pem" "/etc/anytls-panel/ip-cert/key.pem"
-  reload_caddy || true
-  local exp; exp="$(cert_expiry "$ip")"
-  TIP_VALUE="$ip" cfg_node setPublicHost
-  ssl_set_state "$ip" "acme-ip" "active" "$exp" ""
-  echo -e "${GREEN}https://${ip}$(cfg_get panelBasePath) ($(fa_en "انقضا" "expires"): ${exp:-?})${NC}"
-  pause
+  ssl_finish_layout "$ip" "acme-ip" "/etc/anytls-panel/ip-cert/fullchain.pem" "/etc/anytls-panel/ip-cert/key.pem"
 }
 ssl_status() {
   local domain; domain="$(cfg_nested ssl.domain)"
   echo " - $(fa_en "دامنه" "Domain"): ${domain:-$(fa_en "تنظیم نشده" "not set")}"
   echo " - $(fa_en "وضعیت" "Status"): $(cfg_nested ssl.status) / $(cfg_nested ssl.provider)"
+  echo " - $(t panel_url): $(panel_url)"
+  [ -n "$domain" ] && echo " - $(fa_en "آدرس اشتراک" "Subscription address"): https://${domain}/sub/..."
+  [ -n "$(backend_port)" ] && echo " - $(fa_en "پورت داخلی بک‌اند" "Internal backend port"): $(backend_port) (127.0.0.1)"
   echo " - $(fa_en "انقضای ثبت‌شده" "Recorded expiry"): $(cfg_nested ssl.expiresAt)"
   [ -n "$(cfg_nested ssl.lastError)" ] && echo -e " - ${RED}$(cfg_nested ssl.lastError)${NC}"
   if [ -n "$domain" ]; then
@@ -677,11 +785,15 @@ ssl_renew() {
 }
 ssl_remove() {
   local domain; domain="$(cfg_nested ssl.domain)"
-  confirm "$(fa_en "HTTPS دامنه ${domain} حذف شود؟ پنل روی IP:پورت می‌ماند." "Remove HTTPS for ${domain}? Panel stays on IP:port.") [y/N]" || { echo "$(t cancelled)"; pause; return 0; }
+  confirm "$(fa_en "HTTPS دامنه ${domain} حذف شود؟ پنل روی IP:پورت/مسیر-مخفی می‌ماند و مسیر مخفی حفظ می‌شود." "Remove HTTPS for ${domain}? Panel stays on IP:port/secret-path and the secret path is kept.") [y/N]" || { echo "$(t cancelled)"; pause; return 0; }
   rm -f "$CADDY_SITE"
   command -v caddy >/dev/null 2>&1 && reload_caddy || true
   if [ "$(cfg_get publicHost)" = "$domain" ]; then TIP_VALUE="" cfg_node setPublicHost; fi
+  TIP_VALUE="" cfg_node setBackendPort
   ssl_set_state "" "caddy" "none" "" ""
+  set_unit_listen "$(panel_port)" ""
+  systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+  sleep 2
   echo -e "${GREEN}$(fa_en "HTTPS دامنه حذف شد" "Domain HTTPS removed"): $(panel_url)${NC}"
   pause
 }
@@ -831,6 +943,10 @@ set_bind() {
   fi
 }
 listen_ip_menu() {
+  if ssl_active; then
+    echo -e "${YELLOW}$(fa_en "HTTPS دامنه فعال است؛ پنل روی بک‌اند داخلی localhost است و این گزینه تا حذف HTTPS اعمال نمی‌شود." "Domain HTTPS is active; the panel already runs on a localhost backend and this option does not apply until HTTPS is removed.")${NC}"
+    pause; return 0
+  fi
   local cur=""
   [ -f "$SYSTEMD_UNIT" ] && cur="$(grep -o 'Environment=PANEL_BIND=[^ ]*' "$SYSTEMD_UNIT" | cut -d= -f3 || true)"
   echo "$(fa_en "آدرس گوش‌دادن فعلی پنل" "Current panel listen address"): ${cur:-0.0.0.0}"
@@ -1094,9 +1210,7 @@ if [ $# -gt 0 ]; then
         resolved="$(getent hosts "$domain" 2>/dev/null | awk '{print $1}' | head -1)"
         [ -z "$resolved" ] && { echo -e "${RED}DNS: $domain $(fa_en "جواب نداد" "did not resolve")${NC}"; exit 1; }
         command -v caddy >/dev/null 2>&1 || { apt-get update -y -q && apt-get install -y -q caddy; }
-        command -v ufw >/dev/null 2>&1 && { ufw allow 80/tcp >/dev/null 2>&1 || true; ufw allow 443/tcp >/dev/null 2>&1 || true; }
-        write_caddy_site "$domain"; reload_caddy
-        TIP_UI_NO_PAUSE=1 ssl_verify_and_save "$domain" "caddy"
+        TIP_UI_NO_PAUSE=1 ssl_finish_layout "$domain" "caddy"
       else
         ssl_menu
       fi ;;
@@ -1115,7 +1229,7 @@ if [ $# -gt 0 ]; then
         restart_service
       else set_port; fi ;;
     password|reset-user) reset_user ;;
-    basepath) change_basepath ;;
+    basepath) change_basepath "${2:-}" ;;
     firewall) firewall_menu ;;
     bbr) bbr_menu ;;
     speedtest) TIP_UI_NO_PAUSE=1 speedtest_run ;;

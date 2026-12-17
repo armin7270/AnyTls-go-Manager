@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.4';
+export const PANEL_VERSION = '1.0.5';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -166,6 +166,13 @@ export interface AppData {
   publicHost: string;
   /** Optional secret web base path, e.g. '/my-panel' ('' = panel at root). */
   panelBasePath?: string;
+  /**
+   * Internal HTTP backend port used only while domain HTTPS is active:
+   * Caddy/nginx terminates TLS on the public panel port (x-ui style
+   * https://domain:panelPort/secret-path) and proxies to this port on
+   * 127.0.0.1. Undefined when HTTPS is off (panel listens on panelPort).
+   */
+  panelBackendPort?: number;
   /** Domain HTTPS state managed via Caddy (or certbot fallback). */
   ssl?: SslState;
   settings: {
@@ -186,6 +193,8 @@ export interface SslState {
   domain: string;
   provider: SslProvider;
   status: SslStatus;
+  /** Public TLS port for the panel (x-ui style); null = panelPort. */
+  httpsPort?: number | null;
   /** ISO date the current certificate expires, when known. */
   expiresAt: string | null;
   lastError: string | null;
@@ -196,6 +205,7 @@ export const EMPTY_SSL: SslState = {
   domain: '',
   provider: 'caddy',
   status: 'none',
+  httpsPort: null,
   expiresAt: null,
   lastError: null,
   updatedAt: '',
@@ -235,51 +245,208 @@ export function normalizeBasePath(value: unknown): ValidationResult<string> {
   const trimmed = value.trim().replace(/^\/+|\/+$/g, '');
   if (!trimmed) return { ok: true, value: '' };
   if (trimmed.length < 3 || trimmed.length > 48) {
-    return fail('Base path must be 3 to 48 characters', 'panelBasePath');
+    return fail('Secret path must be 3 to 48 characters', 'panelBasePath');
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(trimmed)) {
-    return fail('Base path may only contain letters, digits, - and _ (no slashes)', 'panelBasePath');
+    return fail(
+      'Secret path may only contain letters, digits, - and _ (no slashes, dots or spaces)',
+      'panelBasePath',
+    );
   }
   const reserved = ['api', 'sub', 'assets', 'login', 'admin', 'static'];
   if (reserved.includes(trimmed.toLowerCase())) {
-    return fail(`Base path "${trimmed}" is reserved`, 'panelBasePath');
+    return fail(`Secret path "${trimmed}" is reserved`, 'panelBasePath');
   }
   return { ok: true, value: `/${trimmed}` };
 }
 
-/** Managed Caddy site block: panel + /sub on https://domain, auto-renewed. */
-export function buildCaddyfile(domain: string, panelPort: number, certPaths?: { cert: string; key: string }): string {
-  const tls = certPaths ? `\n\ttls ${certPaths.cert} ${certPaths.key}` : '';
-  return [
-    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand;',
-    '# use the panel Settings > Domain & HTTPS or the tip-ui menu instead.',
-    `${domain} {${tls}`,
-    '\tencode gzip',
-    `\treverse_proxy 127.0.0.1:${panelPort} {`,
+/**
+ * Validates a user-chosen secret panel path (x-ui style custom name).
+ * Same rules as normalizeBasePath, but empty is rejected when `required`
+ * (domain HTTPS is active, so the panel must never sit on the bare domain).
+ */
+export function validateSecretPath(
+  value: unknown,
+  options: { required?: boolean } = {},
+): ValidationResult<string> {
+  const check = normalizeBasePath(value);
+  if (!check.ok) return check;
+  if (options.required && !check.value) {
+    return fail(
+      'A secret path is required while domain HTTPS is active (the panel must not open on the bare domain)',
+      'panelBasePath',
+    );
+  }
+  return check;
+}
+
+/** Random secret path like '/tip-x7k2p9q4m1za' (12 base36 chars, ~62 bits). */
+export function generateSecretPath(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = crypto.randomBytes(12);
+  let suffix = '';
+  for (const b of bytes) suffix += alphabet[b % alphabet.length];
+  return `/tip-${suffix}`;
+}
+
+/**
+ * Picks the internal backend port used while domain HTTPS is active.
+ * Deterministic offsets from the public panel port, never 80/443, never a
+ * config port, never the public port itself.
+ */
+export function pickBackendPort(panelPort: number, usedPorts: number[] = []): number {
+  const used = new Set<number>([80, 443, panelPort, ...usedPorts]);
+  for (const offset of [10000, -10000, 20000, -20000, 30000, 12345, -12345]) {
+    const candidate = panelPort + offset;
+    if (candidate >= 1024 && candidate <= 65535 && !used.has(candidate)) return candidate;
+  }
+  for (let candidate = 20000; candidate <= 65535; candidate++) {
+    if (!used.has(candidate)) return candidate;
+  }
+  return 20000;
+}
+
+/**
+ * x-ui style panel address after domain HTTPS:
+ * https://domain:PORT/secret-path (port omitted only when it is 443).
+ */
+export function buildPanelHttpsUrl(
+  domain: string,
+  httpsPort: number | null | undefined,
+  basePath: string | null | undefined,
+): string {
+  const portPart = httpsPort && httpsPort !== 443 ? `:${httpsPort}` : '';
+  const path = basePath ? (basePath.startsWith('/') ? basePath : `/${basePath}`) : '';
+  return `https://${domain}${portPart}${path}`;
+}
+
+export interface ProxySiteOptions {
+  cert?: string;
+  key?: string;
+  /** Public TLS port for the panel; omit for the legacy single-block site. */
+  httpsPort?: number | null;
+}
+
+/**
+ * Managed Caddy site. With httpsPort set (1.0.5+, x-ui style):
+ *  - https://domain (443) serves ONLY the public subscription surface
+ *    (/sub/*, /api/sub/*, /api/system-info); everything else is 404, so
+ *    the panel never opens on the bare domain.
+ *  - https://domain:httpsPort serves the full panel (the secret base path
+ *    is enforced by the panel itself) and proxies to the internal
+ *    backend port on 127.0.0.1.
+ * httpsPort 443 collapses to one full block (panel at https://domain/path).
+ */
+export function buildCaddyfile(domain: string, backendPort: number, options: ProxySiteOptions = {}): string {
+  const tls = options.cert && options.key ? `\n\ttls ${options.cert} ${options.key}` : '';
+  const proxy = [
+    `\treverse_proxy 127.0.0.1:${backendPort} {`,
     '\t\theader_up X-Forwarded-Proto {scheme}',
     '\t}',
+  ];
+  const header = [
+    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand;',
+    '# use the panel Settings > Domain & HTTPS or the tip-ui menu instead.',
+  ];
+  const httpsPort = options.httpsPort || null;
+  if (!httpsPort || httpsPort === 443) {
+    return [...header, `${domain} {${tls}`, '\tencode gzip', ...proxy, '}', ''].join('\n');
+  }
+  return [
+    ...header,
+    `${domain} {${tls}`,
+    '\tencode gzip',
+    '\t@sub path /sub/* /api/sub/* /api/system-info',
+    '\thandle @sub {',
+    ...proxy.map((line) => `\t${line}`),
+    '\t}',
+    '\thandle {',
+    '\t\trespond "Not found" 404',
+    '\t}',
+    '}',
+    '',
+    `${domain}:${httpsPort} {${tls}`,
+    '\tencode gzip',
+    ...proxy,
     '}',
     '',
   ].join('\n');
 }
 
-/** Nginx fallback site (used only when Caddy cannot be installed). */
-export function buildNginxSite(domain: string, panelPort: number): string {
-  return [
-    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui).',
-    'server {',
-    '\tlisten 80;',
-    `\tserver_name ${domain};`,
-    '\tlocation / {',
-    `\t\tproxy_pass http://127.0.0.1:${panelPort};`,
+/**
+ * Nginx fallback site (used only when Caddy cannot be installed).
+ * Without cert paths it is the plain HTTP site certbot --nginx upgrades;
+ * with cert paths + httpsPort it mirrors the Caddy layout: 443 serves the
+ * subscription surface only, httpsPort serves the full panel.
+ */
+export function buildNginxSite(domain: string, backendPort: number, options: ProxySiteOptions = {}): string {
+  const proxyLines = [
+    `\t\tproxy_pass http://127.0.0.1:${backendPort};`,
     '\t\tproxy_set_header Host $host;',
     '\t\tproxy_set_header X-Real-IP $remote_addr;',
     '\t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
     '\t\tproxy_set_header X-Forwarded-Proto $scheme;',
+  ];
+  const header = ['# Managed by TipsTopNetwork AnyTLS Panel (tip-ui).'];
+  if (!options.cert || !options.key) {
+    return [
+      ...header,
+      'server {',
+      '\tlisten 80;',
+      `\tserver_name ${domain};`,
+      '\tlocation / {',
+      ...proxyLines,
+      '\t}',
+      '}',
+      '',
+    ].join('\n');
+  }
+  const sslLines = [
+    `\tssl_certificate ${options.cert};`,
+    `\tssl_certificate_key ${options.key};`,
+  ];
+  const httpsPort = options.httpsPort || 443;
+  const blocks: string[] = [
+    ...header,
+    'server {',
+    '\tlisten 80;',
+    `\tserver_name ${domain};`,
+    '\treturn 301 https://$host$request_uri;',
+    '}',
+    'server {',
+    '\tlisten 443 ssl;',
+    `\tserver_name ${domain};`,
+    ...sslLines,
+  ];
+  if (httpsPort === 443) {
+    blocks.push('\tlocation / {', ...proxyLines, '\t}', '}', '');
+    return blocks.join('\n');
+  }
+  blocks.push(
+    '\tlocation /sub/ {',
+    ...proxyLines,
+    '\t}',
+    '\tlocation /api/sub/ {',
+    ...proxyLines,
+    '\t}',
+    '\tlocation = /api/system-info {',
+    ...proxyLines,
+    '\t}',
+    '\tlocation / {',
+    '\t\treturn 404;',
+    '\t}',
+    '}',
+    'server {',
+    `\tlisten ${httpsPort} ssl;`,
+    `\tserver_name ${domain};`,
+    ...sslLines,
+    '\tlocation / {',
+    ...proxyLines,
     '\t}',
     '}',
     '',
-  ].join('\n');
+  );
+  return blocks.join('\n');
 }
 
 /** Parses `openssl x509 -noout -enddate` output into an ISO string. */
@@ -318,10 +485,16 @@ export function normalizeSslState(raw: unknown): SslState {
   const status = ['none', 'pending', 'active', 'error'].includes((raw as any).status)
     ? (raw as any).status
     : 'none';
+  const httpsPortRaw = (raw as any).httpsPort;
+  const httpsPort =
+    typeof httpsPortRaw === 'number' && Number.isInteger(httpsPortRaw) && httpsPortRaw >= 1 && httpsPortRaw <= 65535
+      ? httpsPortRaw
+      : null;
   return {
     domain: domainCheck.ok ? domainCheck.value : '',
     provider,
     status: domainCheck.ok ? status : 'none',
+    httpsPort,
     expiresAt: typeof (raw as any).expiresAt === 'string' ? (raw as any).expiresAt : null,
     lastError: typeof (raw as any).lastError === 'string' ? (raw as any).lastError.slice(0, 500) : null,
     updatedAt: typeof (raw as any).updatedAt === 'string' ? (raw as any).updatedAt : '',
@@ -1257,6 +1430,13 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       isStandalone: (data as any).isStandalone === true,
       publicHost,
       panelBasePath: normalizeBasePath((data as any).panelBasePath).value || '',
+      panelBackendPort:
+        typeof (data as any).panelBackendPort === 'number' &&
+        Number.isInteger((data as any).panelBackendPort) &&
+        (data as any).panelBackendPort >= 1 &&
+        (data as any).panelBackendPort <= 65535
+          ? (data as any).panelBackendPort
+          : undefined,
       ssl: normalizeSslState((data as any).ssl),
       settings,
       configs,

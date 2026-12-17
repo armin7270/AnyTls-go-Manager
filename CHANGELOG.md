@@ -1,5 +1,19 @@
 # Changelog — تغییرات
 
+## 1.0.5 — 2026-12-17
+
+### فارسی
+
+- **منوی `tip-ui` پیش‌فرض انگلیسی شد** چون فارسی در ترمینال به‌هم‌ریخته دیده می‌شد؛ فارسی با گزینه ۳۰ (تغییر زبان) می‌آید و انتخاب ذخیره‌شده کاربر حفظ می‌شود.
+- **آدرس پنل بعد از SSL مثل x-ui شد:** `https://دامنه:پورت‌پنل/مسیر-مخفی`؛ دامنه خالی دیگر پنل را باز نمی‌کند (روی 443 فقط صفحه و API اشتراک جواب می‌دهد و بقیه 404 است) و اشتراک روی `https://دامنه/sub/...` می‌ماند تا لینک Hiddify نشکند. Caddy/nginx روی پورت پنل TLS را خاتمه می‌دهد و به بک‌اند داخلی روی `127.0.0.1` پروکسی می‌کند. اگر مسیر مخفی نداشته باشید هنگام فعال‌سازی SSL خودکار ساخته و نشان داده می‌شود؛ نصب‌های 1.0.4 با SSL فعال هنگام آپدیت خودکار مهاجرت می‌کنند و داده/کانفیگ/رمز/توکن حفظ می‌شود. پیش‌نیاز تازه: پورت پنل هم کنار 80/443 در فایروال ارائه‌دهنده باز باشد. اگر پورت پنل 443 باشد آدرس `https://دامنه/مسیر-مخفی` است و پورت 80 برای پنل HTTPS رد می‌شود با پیام روشن.
+- **مسیر مخفی دلخواه مثل x-ui:** در تنظیمات پنل (فارسی/انگلیسی، همان طراحی برند) و منوی `tip-ui` گزینه ۸ می‌توانید اسم دلخواه مسیر مخفی را بگذارید؛ اعتبارسنجی سرور (حرف/عدد/خط تیره/زیرخط، ۳ تا ۴۸ نویسه، رد مسیر رزروشده و اسلش/نقطه/فاصله)، دکمه ساخت تصادفی، پیش‌نمایش زنده آدرس کامل و تأیید صریح قبل از اعمال هست. تغییر بلافاصله اعمال می‌شود، آدرس قبلی 404 می‌شود و به آدرس تازه هدایت می‌شوید؛ اشتراک `/sub` دست نمی‌خورد. حذف SSL مسیر مخفی را نگه می‌دارد و پنل به `IP:پورت/مسیر-مخفی` برمی‌گردد.
+
+### English
+
+- **`tip-ui` menu defaults to English** (Persian rendered garbled in the terminal); Persian is option 30 and a saved language choice is preserved.
+- **x-ui style panel address after SSL:** `https://domain:panel-port/secret-path`; the bare domain no longer opens the panel (443 serves only the subscription page/API, everything else 404) and subscriptions stay at `https://domain/sub/...` so Hiddify links keep working. Caddy/nginx terminates TLS on the panel port and proxies to an internal backend on `127.0.0.1`. A secret path is generated and shown when none exists; 1.0.4 installs with active SSL migrate automatically on update with data/configs/password/tokens preserved. New requirement: the panel port must be open next to 80/443 in the provider firewall. Panel port 443 yields `https://domain/secret-path`; panel port 80 is rejected for HTTPS with a clear message.
+- **Custom secret path (x-ui style):** Settings (FA/EN, same brand design) and `tip-ui` option 8 let you set your own secret path name, with server validation (letters/digits/-/_ , 3-48 chars, reserved names and slashes/dots/spaces rejected), a random generator, live full-address preview and explicit confirmation before applying. The change applies immediately, the old address 404s and you are taken to the new one; `/sub` is untouched. Removing SSL keeps the secret path and returns the panel to `IP:port/secret-path`.
+
 ## 1.0.4 — 2026-12-17
 
 ### فارسی

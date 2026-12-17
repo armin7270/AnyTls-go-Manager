@@ -434,9 +434,12 @@ fs.writeFileSync(process.argv[1], JSON.stringify(data, null, 2), { encoding: "ut
 ' "$CONFIG_FILE"
 else
     # Existing config: refresh port/IP/standalone flag and fill new defaults,
-    # but never touch credentials or configs.
+    # but never touch credentials or configs. Domain-HTTPS installs are
+    # migrated to the x-ui layout (1.0.5): secret path (generated when
+    # empty), public TLS port = panel port, internal backend port.
     PANEL_PORT="$PANEL_PORT" SERVER_IP="$SERVER_IP" node -e '
 const fs = require("fs");
+const crypto = require("crypto");
 const file = process.argv[1];
 const data = JSON.parse(fs.readFileSync(file, "utf8"));
 const port = parseInt(process.env.PANEL_PORT, 10);
@@ -446,17 +449,64 @@ data.isStandalone = true;
 if (typeof data.publicHost !== "string") data.publicHost = "";
 if (typeof data.panelBasePath !== "string") data.panelBasePath = "";
 if (!data.ssl || typeof data.ssl !== "object") {
-  data.ssl = { domain: "", provider: "caddy", status: "none", expiresAt: null, lastError: null, updatedAt: "" };
+  data.ssl = { domain: "", provider: "caddy", status: "none", httpsPort: null, expiresAt: null, lastError: null, updatedAt: "" };
 }
 if (!data.settings || typeof data.settings !== "object") {
   data.settings = { firewallAuto: false, trafficAccounting: true };
 }
 if (!Array.isArray(data.auditLog)) data.auditLog = [];
+const sslActive = data.ssl.domain && (data.ssl.status === "active" || data.ssl.status === "pending");
+if (sslActive) {
+  if (!data.panelBasePath) {
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const bytes = crypto.randomBytes(12);
+    data.panelBasePath = "/tip-" + [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+    console.log(`Secret panel path generated for domain HTTPS: ${data.panelBasePath}`);
+  }
+  if (!data.ssl.httpsPort) data.ssl.httpsPort = data.panelPort;
+  const used = new Set([80, 443, data.ssl.httpsPort, ...(data.configs || []).map((c) => c.port)]);
+  if (!data.panelBackendPort || data.panelBackendPort === data.ssl.httpsPort) {
+    let backend = null;
+    for (const o of [10000, -10000, 20000, -20000, 30000, 12345, -12345]) {
+      const c = data.ssl.httpsPort + o;
+      if (c >= 1024 && c <= 65535 && !used.has(c)) { backend = c; break; }
+    }
+    if (!backend) { for (let c = 20000; c <= 65535; c++) { if (!used.has(c)) { backend = c; break; } } }
+    data.panelBackendPort = backend;
+  }
+}
 fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
 ' "$CONFIG_FILE"
 fi
 chmod 600 "$CONFIG_FILE"
 chmod 700 "$INSTALL_DIR/data"
+
+# Domain-HTTPS layout (x-ui style): when SSL is active the panel process
+# listens on the internal backend port (localhost) and Caddy owns the
+# public panel port with TLS. Read the preserved layout for the unit,
+# health check and final report.
+SSL_DOMAIN=""; SSL_STATUS=""; SSL_PROVIDER=""; SECRET_PATH=""; HTTPS_PORT=""; BACKEND_PORT=""
+if [ -f "$CONFIG_FILE" ]; then
+    eval "$(CONFIG_FILE="$CONFIG_FILE" node -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.env.CONFIG_FILE, "utf8"));
+  const clean = (v) => String(v ?? "").replace(/[^A-Za-z0-9._:\/-]/g, "");
+  console.log(`SSL_DOMAIN="${clean(d.ssl?.domain)}"`);
+  console.log(`SSL_STATUS="${clean(d.ssl?.status)}"`);
+  console.log(`SSL_PROVIDER="${clean(d.ssl?.provider)}"`);
+  console.log(`SECRET_PATH="${clean(d.panelBasePath)}"`);
+  console.log(`HTTPS_PORT="${clean(d.ssl?.httpsPort || d.panelPort)}"`);
+  console.log(`BACKEND_PORT="${clean(d.panelBackendPort)}"`);
+} catch {}
+' 2>/dev/null || true)"
+fi
+SSL_ACTIVE=false
+if [ -n "$SSL_DOMAIN" ] && { [ "$SSL_STATUS" = "active" ] || [ "$SSL_STATUS" = "pending" ]; } && [ -n "$BACKEND_PORT" ]; then
+    SSL_ACTIVE=true
+fi
+LISTEN_PORT="$PANEL_PORT"
+if [ "$SSL_ACTIVE" = true ]; then LISTEN_PORT="$BACKEND_PORT"; fi
 
 # Ensure standalone environment variables before build
 cat > "$INSTALL_DIR/.env" <<EOF
@@ -479,6 +529,11 @@ fi
 # Allow panel port in UFW firewall if active
 if command -v ufw &> /dev/null; then
     ufw allow ${PANEL_PORT}/tcp >/dev/null 2>&1 || true
+    if [ "$SSL_ACTIVE" = true ]; then
+        ufw allow 80/tcp >/dev/null 2>&1 || true
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        ufw allow ${HTTPS_PORT}/tcp >/dev/null 2>&1 || true
+    fi
 fi
 
 # Step 5: Setup systemd service
@@ -486,7 +541,9 @@ echo -e "${CYAN}Step 5/5: Configuring systemd service...${NC}"
 NODE_BIN=$(command -v node || echo /usr/bin/node)
 SERVICE_FILE="/etc/systemd/system/anytls-panel.service"
 EXISTING_BIND=""
-if [ -f "$SERVICE_FILE" ]; then
+if [ "$SSL_ACTIVE" = true ]; then
+    EXISTING_BIND="Environment=PANEL_BIND=127.0.0.1"
+elif [ -f "$SERVICE_FILE" ]; then
     EXISTING_BIND=$(grep -o 'Environment=PANEL_BIND=[^ ]*' "$SERVICE_FILE" | head -n 1 || true)
 fi
 cat > "$SERVICE_FILE" <<EOF
@@ -504,7 +561,7 @@ RestartSec=3
 LimitNOFILE=65535
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=NODE_ENV=production
-Environment=PORT=${PANEL_PORT}
+Environment=PORT=${LISTEN_PORT}
 Environment=DATA_DIR=${INSTALL_DIR}/data
 Environment=STANDALONE_PANEL=true
 Environment=VITE_STANDALONE=true
@@ -518,19 +575,69 @@ systemctl daemon-reload
 systemctl enable anytls-panel
 systemctl restart anytls-panel
 
+# Refresh the managed Caddy site to the x-ui layout (443 = subscription
+# only, httpsPort = full panel via internal backend) and reload it.
+if [ "$SSL_ACTIVE" = true ] && command -v caddy &> /dev/null; then
+    CADDY_SITE_FILE="/etc/caddy/conf.d/anytls-panel.caddy"
+    mkdir -p "$(dirname "$CADDY_SITE_FILE")"
+    CERT_LINE=""
+    case "$SSL_PROVIDER" in
+        cloudflare|certbot) CERT_LINE=$(printf '\ttls /etc/letsencrypt/live/%s/fullchain.pem /etc/letsencrypt/live/%s/privkey.pem' "$SSL_DOMAIN" "$SSL_DOMAIN") ;;
+        acme-ip) CERT_LINE=$(printf '\ttls /etc/anytls-panel/ip-cert/fullchain.pem /etc/anytls-panel/ip-cert/key.pem') ;;
+    esac
+    if [ "$HTTPS_PORT" = "443" ]; then
+        {
+            echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
+            echo "${SSL_DOMAIN} {"
+            [ -n "$CERT_LINE" ] && echo "$CERT_LINE"
+            printf '\tencode gzip\n'
+            printf '\treverse_proxy 127.0.0.1:%s {\n' "$BACKEND_PORT"
+            printf '\t\theader_up X-Forwarded-Proto {scheme}\n'
+            printf '\t}\n'
+            echo "}"
+        } > "$CADDY_SITE_FILE"
+    else
+        {
+            echo "# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand."
+            echo "${SSL_DOMAIN} {"
+            [ -n "$CERT_LINE" ] && echo "$CERT_LINE"
+            printf '\tencode gzip\n'
+            printf '\t@sub path /sub/* /api/sub/* /api/system-info\n'
+            printf '\thandle @sub {\n'
+            printf '\t\treverse_proxy 127.0.0.1:%s {\n' "$BACKEND_PORT"
+            printf '\t\t\theader_up X-Forwarded-Proto {scheme}\n'
+            printf '\t\t}\n'
+            printf '\t}\n'
+            printf '\thandle {\n'
+            printf '\t\trespond "Not found" 404\n'
+            printf '\t}\n'
+            echo "}"
+            echo ""
+            echo "${SSL_DOMAIN}:${HTTPS_PORT} {"
+            [ -n "$CERT_LINE" ] && echo "$CERT_LINE"
+            printf '\tencode gzip\n'
+            printf '\treverse_proxy 127.0.0.1:%s {\n' "$BACKEND_PORT"
+            printf '\t\theader_up X-Forwarded-Proto {scheme}\n'
+            printf '\t}\n'
+            echo "}"
+        } > "$CADDY_SITE_FILE"
+    fi
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
+fi
+
 # Verify the panel actually answers before claiming success.
 PANEL_OK=false
 for _ in $(seq 1 15); do
-    if curl -fsS -m 2 "http://127.0.0.1:${PANEL_PORT}/api/system-info" > /dev/null 2>&1; then
+    if curl -fsS -m 2 "http://127.0.0.1:${LISTEN_PORT}/api/system-info" > /dev/null 2>&1; then
         PANEL_OK=true
         break
     fi
     sleep 1
 done
 if [ "$PANEL_OK" = true ]; then
-    echo -e "${GREEN}Panel health check passed on port ${PANEL_PORT}.${NC}"
+    echo -e "${GREEN}Panel health check passed on port ${LISTEN_PORT}.${NC}"
 else
-    echo -e "${RED}[Warning] Panel did not answer on port ${PANEL_PORT} yet.${NC}"
+    echo -e "${RED}[Warning] Panel did not answer on port ${LISTEN_PORT} yet.${NC}"
     echo -e "${YELLOW}Check: systemctl status anytls-panel && journalctl -u anytls-panel -n 30 --no-pager${NC}"
     if [ -n "$DATA_BACKUP_DIR" ]; then
         echo -e "${YELLOW}Your pre-update backup is safe at ${DATA_BACKUP_DIR}${NC}"
@@ -542,7 +649,13 @@ echo ""
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 echo -e "${GREEN}${BOLD}   TipsTopNetwork AnyTLS Panel Installed Successfully!          ${NC}"
 echo -e "${GREEN}${BOLD}================================================================${NC}"
-echo -e "${BOLD}Panel URL          :${NC} ${CYAN}http://${SERVER_IP}:${PANEL_PORT}${NC}"
+if [ "$SSL_ACTIVE" = true ]; then
+    if [ "$HTTPS_PORT" = "443" ]; then PANEL_URL="https://${SSL_DOMAIN}${SECRET_PATH}"; else PANEL_URL="https://${SSL_DOMAIN}:${HTTPS_PORT}${SECRET_PATH}"; fi
+    echo -e "${BOLD}Panel URL          :${NC} ${CYAN}${PANEL_URL}${NC}"
+    echo -e "${BOLD}Subscription URL   :${NC} ${CYAN}https://${SSL_DOMAIN}/sub/...${NC}"
+else
+    echo -e "${BOLD}Panel URL          :${NC} ${CYAN}http://${SERVER_IP}:${PANEL_PORT}${SECRET_PATH}${NC}"
+fi
 echo -e "${BOLD}Admin Username     :${NC} ${YELLOW}${ADMIN_USER}${NC}"
 if [ "$EXISTING_DATA" = true ]; then
     echo -e "${BOLD}Admin Password     :${NC} ${YELLOW}(unchanged - existing credentials kept)${NC}"

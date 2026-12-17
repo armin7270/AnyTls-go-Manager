@@ -73,7 +73,7 @@ function authHeaders(): Record<string, string> {
 async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(apiUrl(url), {
       ...options,
       headers: {
         'Content-Type': 'application/json',
@@ -100,7 +100,7 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
 export async function downloadWithAuth(path: string, filename: string): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(path, { headers: authHeaders() });
+    res = await fetch(apiUrl(path), { headers: authHeaders() });
   } catch {
     throw new ApiError('network', 0);
   }
@@ -251,6 +251,16 @@ export const api = {
     return apiRequest('/api/update/check');
   },
 
+  async changeBasePath(payload: {
+    currentPassword: string;
+    newBasePath: string;
+  }): Promise<{ panelBasePath: string; panelUrl: string; message: string }> {
+    return apiRequest('/api/settings/base-path', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, confirm: true }),
+    });
+  },
+
   async getSslStatus(live = false): Promise<SslStatusResponse> {
     return apiRequest<SslStatusResponse>(`/api/ssl/status${live ? '?live=1' : ''}`);
   },
@@ -260,7 +270,7 @@ export const api = {
     provider: 'caddy' | 'cloudflare';
     cloudflareToken?: string;
     confirmDnsMismatch?: boolean;
-  }): Promise<{ message: string }> {
+  }): Promise<{ message: string; panelUrl?: string; panelBasePath?: string; generatedSecretPath?: string | null }> {
     return apiRequest('/api/ssl/setup', {
       method: 'POST',
       body: JSON.stringify({ ...payload, confirm: true }),

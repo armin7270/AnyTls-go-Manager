@@ -29,7 +29,7 @@ rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/An
 - دانلود anytls-go **v0.0.13** (آخرین ریلیز رسمی) و بررسی **SHA-256** آن؛ در صورت عدم تطابق، نصب متوقف می‌شود. باینری قبلی قبل از جایگزینی بکاپ گرفته می‌شود (`/usr/local/bin/anytls-server.bak-<timestamp>`)
 - ساخت رمز ادمین (حداقل ۱۰ کاراکتر یا تولید خودکار ۱۶ کاراکتری) با هش **scrypt** و تغییر اجباری در اولین ورود
 - حفظ داده موجود هنگام نصب مجدد (داده هرگز بدون بکاپ پاک نمی‌شود)
-- راه‌اندازی سرویس systemd و منوی ترمینال با دستور **`tip-ui`** (فارسی پیش‌فرض؛ `anytls` فقط alias فرعی است)
+- راه‌اندازی سرویس systemd و منوی ترمینال با دستور **`tip-ui`** (انگلیسی پیش‌فرض، فارسی با گزینه ۳۰؛ `anytls` فقط alias فرعی است)
 
 The installer sets up Node.js 20, `nftables` (for real traffic accounting),
 downloads anytls-go **v0.0.13** (latest official release) and verifies its
@@ -167,8 +167,12 @@ formats, and its token can be rotated.
 ## دامنه و HTTPS — Domain & HTTPS
 
 از داخل پنل (تنظیمات ← دامنه و HTTPS) یا منوی `tip-ui` (گزینه ۲۰) دامنه را
-وارد کنید تا پنل و صفحه اشتراک روی `https://دامنه` باز شوند و `publicHost`
-خودکار همان دامنه شود تا لینک‌های اشتراک هم HTTPS شوند.
+وارد کنید تا پنل مثل x-ui روی `https://دامنه:پورت‌پنل/مسیر-مخفی` باز شود؛
+دامنه خالی پنل را باز نمی‌کند (روی 443 فقط اشتراک جواب می‌دهد) و صفحه
+اشتراک روی `https://دامنه/sub/...` می‌ماند. `publicHost` خودکار همان دامنه
+می‌شود تا لینک‌های اشتراک HTTPS شوند. اگر مسیر مخفی نداشته باشید خودکار
+ساخته و نشان داده می‌شود و در تنظیمات یا `tip-ui` گزینه ۸ اسم دلخواهتان را
+می‌گذارید.
 
 - روش پیش‌فرض: **Caddy** (اگر نباشد خودکار نصب می‌شود) با گواهی
   Let’s Encrypt و تمدید خودکار؛ فایل مدیریت‌شده جدا:
@@ -178,32 +182,38 @@ formats, and its token can be rotated.
 - اگر نصب Caddy ممکن نباشد، از داخل پنل راه **certbot + nginx** خودکار
   امتحان می‌شود.
 - پیش‌نیاز: رکورد **A** دامنه به IP همین سرور اشاره کند و پورت‌های
-  **80 و 443** در فایروال سرور و پنل ارائه‌دهنده باز باشند. وضعیت و
+  **80 و 443 و پورت پنل** در فایروال سرور و پنل ارائه‌دهنده باز باشند. وضعیت و
   انقضای گواهی در تنظیمات پنل و `tip-ui` ← SSL دیده می‌شود.
 - گواهی IP (گزینه ۶ زیرمنوی SSL در `tip-ui`) کوتاه‌عمر است و با
   acme.sh تمدید می‌شود؛ دامنه همیشه انتخاب پایدارتر است.
 
 In the panel (Settings → Domain & HTTPS) or the `tip-ui` menu (option 20),
-enter your domain to serve the panel and subscription page on
-`https://your-domain`; `publicHost` becomes that domain automatically so
-subscription links are HTTPS too. Default: **Caddy** (auto-installed) with
+enter your domain to serve the panel x-ui style at
+`https://your-domain:panel-port/secret-path`; the bare domain never opens
+the panel (443 serves subscriptions only) and the subscription page stays
+at `https://your-domain/sub/...`. `publicHost` becomes that domain
+automatically so subscription links are HTTPS too. A secret path is
+generated and shown when none exists; set your own name in Settings or
+`tip-ui` option 8. Default: **Caddy** (auto-installed) with
 Let's Encrypt + auto-renewal, managed site file
 `/etc/caddy/conf.d/anytls-panel.caddy`. Cloudflare DNS-01 via certbot is
 available with an API token (stored on-server only, mode 600); if Caddy
 cannot be installed, the panel falls back to certbot+nginx. Requirements:
-the domain **A** record points to this server and ports **80/443** are open
+the domain **A** record points to this server and ports **80/443 plus the panel port** are open
 in the server and provider firewalls. Certificate status/expiry is shown in
 Settings and in `tip-ui` → SSL. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
 
 ## منوی ترمینال tip-ui — Terminal Menu (tip-ui)
 
-با تایپ **`tip-ui`** در SSH سرور، منوی شماره‌دار فارسی (پیش‌فرض) / انگلیسی
-باز می‌شود؛ معادل منوی `x-ui` سنایی (MHSanaei/3x-ui) برای AnyTLS.
+با تایپ **`tip-ui`** در SSH سرور، منوی شماره‌دار انگلیسی (پیش‌فرض، چون
+فارسی در ترمینال به‌هم‌ریخته دیده می‌شود) / فارسی با گزینه ۳۰ باز می‌شود؛
+معادل منوی `x-ui` سنایی (MHSanaei/3x-ui) برای AnyTLS.
 زیرفرمان‌های غیرتعاملی هم هست: `tip-ui status|update|backup|ssl [domain]|port|password|basepath|firewall|bbr|speedtest|ping|version|help`.
 
-Typing **`tip-ui`** in server SSH opens the numbered Persian (default) /
-English menu — the AnyTLS equivalent of the Sanaei `x-ui` menu
+Typing **`tip-ui`** in server SSH opens the numbered English (default;
+Persian renders garbled in many terminals) / Persian (option 30) menu —
+the AnyTLS equivalent of the Sanaei `x-ui` menu
 (MHSanaei/3x-ui). Non-interactive subcommands exist too (see above).
 
 | x-ui (3x-ui) | tip-ui | توضیح / Note |
@@ -262,7 +272,7 @@ reach the panel port).
 
 | Command | Description |
 |---------|-------------|
-| `tip-ui` | Interactive management menu (Persian/English, options 0-30) |
+| `tip-ui` | Interactive management menu (English default/Persian, options 0-30) |
 | `tip-ui status` / `tip-ui update` / `tip-ui ssl` | Non-interactive subcommands |
 | `systemctl status anytls-panel` | Check panel service status |
 | `systemctl restart anytls-panel` | Restart panel service |

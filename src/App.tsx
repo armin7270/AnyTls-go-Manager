@@ -1732,6 +1732,10 @@ function SettingsModal({
   const [sslToken, setSslToken] = useState('');
   const [sslDnsMismatch, setSslDnsMismatch] = useState(false);
   const [sslBusy, setSslBusy] = useState(false);
+  const [secretPath, setSecretPath] = useState((status?.panelBasePath || '').replace(/^\//, ''));
+  const [secretPassword, setSecretPassword] = useState('');
+  const [secretBusy, setSecretBusy] = useState(false);
+  const [secretError, setSecretError] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
   const refreshSsl = async (live = false) => {
@@ -1912,6 +1916,63 @@ function SettingsModal({
     });
   };
 
+  const sslForPreview = sslInfo?.ssl || status?.ssl;
+  const secretPreviewUrl = (() => {
+    const clean = secretPath.trim().replace(/^\/+|\/+$/g, '');
+    const pathPart = clean ? `/${clean}` : '';
+    if (sslForPreview?.domain && (sslForPreview.status === 'active' || sslForPreview.status === 'pending')) {
+      const port = sslForPreview.httpsPort || status?.panelPort;
+      return `https://${sslForPreview.domain}${port && port !== 443 ? `:${port}` : ''}${pathPart}`;
+    }
+    return `${window.location.origin}${pathPart}`;
+  })();
+
+  const randomSecretPath = () => {
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    setSecretPath(`tip-${[...bytes].map((b) => alphabet[b % alphabet.length]).join('')}`);
+    setSecretError('');
+  };
+
+  const saveSecretPath = () => {
+    const clean = secretPath.trim().replace(/^\/+|\/+$/g, '');
+    const sslActive = Boolean(
+      sslForPreview?.domain && (sslForPreview.status === 'active' || sslForPreview.status === 'pending'),
+    );
+    if (!clean && sslActive) return setSecretError(t('basePathRequiredSsl'));
+    if (
+      clean &&
+      (clean.length < 3 ||
+        clean.length > 48 ||
+        !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(clean) ||
+        ['api', 'sub', 'assets', 'login', 'admin', 'static'].includes(clean.toLowerCase()))
+    ) {
+      return setSecretError(t('basePathInvalid'));
+    }
+    if (!secretPassword) return setSecretError(t('currentPassword'));
+    setSecretError('');
+    askConfirm({
+      title: t('basePathConfirmTitle'),
+      message: `${t('basePathConfirmMsg')} ${secretPreviewUrl}`,
+      confirmLabel: t('basePathSave'),
+      onConfirm: async () => {
+        setSecretBusy(true);
+        try {
+          const res = await api.changeBasePath({ currentPassword: secretPassword, newBasePath: clean });
+          toast(res.message);
+          await onSaved();
+          // Take the admin straight to the new address; the old one is dead.
+          window.location.assign(res.panelUrl);
+        } catch (err) {
+          setSecretError(errorMessage(err, t));
+        } finally {
+          setSecretBusy(false);
+        }
+      },
+    });
+  };
+
   const sectionTitle = (icon: ReactNode, label: string) => (
     <h3 className="font-bold flex items-center gap-2 mt-6 mb-3 first:mt-0">
       {icon}
@@ -2074,8 +2135,17 @@ function SettingsModal({
               </span>
               {ssl?.domain && (
                 <span className="mono" dir="ltr">
-                  https://{ssl.domain}
-                  {status?.panelBasePath || ''}
+                  {sslInfo?.panelUrl ||
+                    status?.panelUrl ||
+                    `https://${ssl.domain}${(ssl.httpsPort || status?.panelPort) !== 443 ? `:${ssl.httpsPort || status?.panelPort}` : ''}${status?.panelBasePath || ''}`}
+                </span>
+              )}
+              {ssl?.domain && ssl.status === 'active' && (
+                <span className="badge">
+                  {t('sslSubUrl')}:{' '}
+                  <span className="mono" dir="ltr">
+                    https://{ssl.domain}/sub/…
+                  </span>
                 </span>
               )}
               {ssl?.provider && ssl.status !== 'none' && (
@@ -2150,10 +2220,86 @@ function SettingsModal({
                 </>
               )}
             </div>
-            <p className="text-xs" style={{ color: 'var(--muted)' }}>
-              {t('basePathLabel')}:{' '}
-              <span className="mono" dir="ltr">{status?.panelBasePath || t('basePathNone')}</span> — {t('basePathHint')}
-            </p>
+            <div
+              className="rounded-[20px] p-4 flex flex-col gap-3"
+              style={{
+                background: 'var(--surface2)',
+                border: '1px solid var(--border)',
+                boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+              }}
+            >
+              <p className="text-sm font-bold flex items-center gap-2">
+                <span
+                  className="inline-flex items-center justify-center shrink-0"
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: 10,
+                    color: '#fff',
+                    background: 'linear-gradient(135deg, #2196F3 0%, #22D3EE 100%)',
+                    boxShadow: '0 6px 16px rgba(33,150,243,0.35), inset 0 1px 0 rgba(255,255,255,0.35)',
+                  }}
+                >
+                  <Lock size={16} />
+                </span>
+                {t('basePathLabel')}:{' '}
+                <span className="mono" dir="ltr">
+                  {status?.panelBasePath || t('basePathNone')}
+                </span>
+              </p>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <Field label={t('basePathCustom')}>
+                  <div className="flex gap-2">
+                    <input
+                      className="input mono flex-1"
+                      dir="ltr"
+                      placeholder="my-panel"
+                      value={secretPath}
+                      onChange={(e) => setSecretPath(e.target.value)}
+                    />
+                    <button type="button" className="btn btn-sm" onClick={randomSecretPath}>
+                      <Dices size={15} style={{ color: '#F59E0B' }} />
+                      {t('basePathRandom')}
+                    </button>
+                  </div>
+                </Field>
+                <Field label={t('currentPassword')}>
+                  <input
+                    className="input mono"
+                    dir="ltr"
+                    type="password"
+                    autoComplete="current-password"
+                    value={secretPassword}
+                    onChange={(e) => setSecretPassword(e.target.value)}
+                  />
+                </Field>
+              </div>
+              <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                {t('basePathPreview')}:{' '}
+                <span className="mono font-bold" dir="ltr" style={{ color: 'var(--accent)' }}>
+                  {secretPreviewUrl}
+                </span>
+              </p>
+              <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+                {t('basePathHint')}
+              </p>
+              {secretError && (
+                <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+                  {secretError}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn btn-primary" onClick={saveSecretPath} disabled={secretBusy}>
+                  {secretBusy && <Loader2 size={16} className="spin" />}
+                  <Lock size={16} />
+                  {t('basePathSave')}
+                </button>
+                <button type="button" className="btn" onClick={() => copyText(secretPreviewUrl)}>
+                  <Copy size={15} />
+                  {t('copy')}
+                </button>
+              </div>
+            </div>
           </div>
         );
       })()}
@@ -2931,7 +3077,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.4';
+    : 'v1.0.5';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

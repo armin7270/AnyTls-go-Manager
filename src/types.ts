@@ -37,6 +37,7 @@ export interface SslState {
   domain: string;
   provider: 'caddy' | 'cloudflare' | 'certbot' | 'acme-ip';
   status: 'none' | 'pending' | 'active' | 'error';
+  httpsPort?: number | null;
   expiresAt: string | null;
   lastError: string | null;
   updatedAt: string;
@@ -48,6 +49,8 @@ export interface SslStatusResponse {
   publicHost: string;
   serverIp: string;
   panelPort: number;
+  panelBasePath?: string;
+  panelUrl?: string;
   isStandalone: boolean;
   jobRunning: boolean;
   live: { reachable: boolean; expiresAt: string | null; error: string | null } | null;
@@ -159,6 +162,7 @@ export interface ServerStatus {
   panelVersion: string;
   settings?: { firewallAuto: boolean; trafficAccounting: boolean };
   panelBasePath?: string;
+  panelUrl?: string;
   ssl?: SslState;
   warnings: ServerWarnings;
 }

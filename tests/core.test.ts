@@ -32,6 +32,10 @@ import {
   isPrivateOrReservedIp,
   validateSslDomain,
   normalizeBasePath,
+  validateSecretPath,
+  generateSecretPath,
+  pickBackendPort,
+  buildPanelHttpsUrl,
   normalizeSslState,
   buildCaddyfile,
   buildNginxSite,
@@ -668,8 +672,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.4 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.4');
+test('panel version is 1.0.5 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.5');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -745,4 +749,98 @@ test('validateBackup preserves panelBasePath and ssl, defaults legacy data', () 
   assert.equal(legacy.ok, true);
   assert.equal(legacy.value.panelBasePath, '');
   assert.equal(legacy.value.ssl?.status, 'none');
+});
+
+
+// --- 1.0.5: English tip-ui default, x-ui SSL address, custom secret path --
+
+test('buildPanelHttpsUrl is x-ui style domain:port/secret-path', () => {
+  assert.equal(
+    buildPanelHttpsUrl('panel.example.com', 2053, '/my-panel'),
+    'https://panel.example.com:2053/my-panel',
+  );
+  assert.equal(buildPanelHttpsUrl('panel.example.com', 443, '/my-panel'), 'https://panel.example.com/my-panel');
+  assert.equal(buildPanelHttpsUrl('panel.example.com', null, ''), 'https://panel.example.com');
+  assert.equal(buildPanelHttpsUrl('panel.example.com', 2053, 'my-panel'), 'https://panel.example.com:2053/my-panel');
+});
+
+test('validateSecretPath: custom name ok, reserved/invalid rejected, required under SSL', () => {
+  assert.equal(validateSecretPath('armin-panel_1').value, '/armin-panel_1');
+  assert.equal(validateSecretPath('/armin-panel/').value, '/armin-panel');
+  for (const bad of ['api', 'SUB', 'assets', 'a/b', 'a.b', 'a b', 'ab', 'x'.repeat(49), '-abc']) {
+    assert.equal(validateSecretPath(bad).ok, false, bad);
+  }
+  assert.equal(validateSecretPath('').ok, true);
+  assert.equal(validateSecretPath('', { required: true }).ok, false);
+  assert.equal(validateSecretPath('my-panel', { required: true }).ok, true);
+});
+
+test('generateSecretPath produces a valid random secret path', () => {
+  const a = generateSecretPath();
+  const b = generateSecretPath();
+  assert.match(a, /^\/tip-[a-z0-9]{12}$/);
+  assert.equal(validateSecretPath(a, { required: true }).ok, true);
+  assert.notEqual(a, b);
+});
+
+test('pickBackendPort avoids public/config/80/443 ports', () => {
+  assert.equal(pickBackendPort(2053, [8443, 9443]), 12053);
+  assert.equal(pickBackendPort(2053, [12053]), 22053);
+  assert.equal(pickBackendPort(443, []), 10443);
+  assert.equal(pickBackendPort(65000, []), 55000);
+  const p = pickBackendPort(2053, [12053, 14543, 22053, 253, 32053, 14398, 608]);
+  assert.ok(![80, 443, 2053, 12053, 14543].includes(p));
+});
+
+test('buildCaddyfile x-ui layout: 443 subscription-only, httpsPort full panel', () => {
+  const site = buildCaddyfile('panel.example.com', 12053, { httpsPort: 2053 });
+  assert.match(site, /^panel\.example\.com \{/m);
+  assert.match(site, /@sub path \/sub\/\* \/api\/sub\/\* \/api\/system-info/);
+  assert.match(site, /respond "Not found" 404/);
+  assert.match(site, /^panel\.example\.com:2053 \{/m);
+  assert.equal((site.match(/reverse_proxy 127\.0\.0\.1:12053/g) || []).length, 2);
+  const cf = buildCaddyfile('panel.example.com', 12053, {
+    httpsPort: 2053,
+    cert: '/c/fullchain.pem',
+    key: '/c/privkey.pem',
+  });
+  assert.equal((cf.match(/tls \/c\/fullchain\.pem \/c\/privkey\.pem/g) || []).length, 2);
+  const single = buildCaddyfile('panel.example.com', 10443, { httpsPort: 443 });
+  assert.ok(!single.includes(':443'));
+  assert.ok(!single.includes('@sub'));
+});
+
+test('buildNginxSite x-ui layout with cert paths', () => {
+  const site = buildNginxSite('panel.example.com', 12053, {
+    httpsPort: 2053,
+    cert: '/c/fullchain.pem',
+    key: '/c/privkey.pem',
+  });
+  assert.match(site, /listen 443 ssl;/);
+  assert.match(site, /listen 2053 ssl;/);
+  assert.match(site, /location \/sub\/ \{/);
+  assert.match(site, /return 404;/);
+  assert.equal((site.match(/proxy_pass http:\/\/127\.0\.0\.1:12053;/g) || []).length, 4);
+});
+
+test('normalizeSslState keeps httpsPort and validateBackup keeps backend port', () => {
+  const ssl = normalizeSslState({
+    domain: 'panel.example.com', provider: 'caddy', status: 'active', httpsPort: 2053,
+    expiresAt: null, lastError: null, updatedAt: '',
+  });
+  assert.equal(ssl.httpsPort, 2053);
+  assert.equal(normalizeSslState({ domain: 'panel.example.com', httpsPort: 99999 }).httpsPort, null);
+  const base = {
+    admin: { username: 'admin', passwordHash: 'h', salt: 's', passwordAlgo: 'scrypt', mustChangePassword: false },
+    serverIp: '203.0.113.10', panelPort: 2053, publicHost: 'panel.example.com', configs: [], auditLog: [],
+  };
+  const restored = validateBackup({
+    ...base,
+    panelBasePath: '/my-panel',
+    panelBackendPort: 12053,
+    ssl: { domain: 'panel.example.com', provider: 'caddy', status: 'active', httpsPort: 2053, expiresAt: null, lastError: null, updatedAt: '' },
+  });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.value.panelBackendPort, 12053);
+  assert.equal(restored.value.ssl?.httpsPort, 2053);
 });

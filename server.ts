@@ -58,6 +58,10 @@ import {
   type LogLevel,
   validateSslDomain,
   normalizeBasePath,
+  validateSecretPath,
+  generateSecretPath,
+  pickBackendPort,
+  buildPanelHttpsUrl,
   normalizeSslState,
   buildCaddyfile,
   buildNginxSite,
@@ -267,6 +271,13 @@ function normalizeData(data: AppData): boolean {
   }
   if (!Number.isInteger(d.panelPort) || d.panelPort < 1 || d.panelPort > 65535) {
     d.panelPort = 3000;
+    changed = true;
+  }
+  if (
+    d.panelBackendPort !== undefined &&
+    (!Number.isInteger(d.panelBackendPort) || d.panelBackendPort < 1 || d.panelBackendPort > 65535)
+  ) {
+    delete d.panelBackendPort;
     changed = true;
   }
 
@@ -1453,20 +1464,184 @@ function getAnytlsVersion(): Promise<string> {
 async function startServer() {
   const app = express();
   const api = express.Router();
-  const BASE_PATH = normalizeBasePath(appData.panelBasePath).value || '';
+  // Secret base path is dynamic since 1.0.5: changing it in Settings takes
+  // effect immediately (old path 404s at once), no panel restart needed.
+  let currentBasePath = normalizeBasePath(appData.panelBasePath).value || '';
+  const basePath = () => currentBasePath;
   app.set('trust proxy', 'loopback');
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
 
   const envPort = Number(process.env.PORT);
+  const sslLayoutActive = Boolean(
+    appData.ssl?.domain && (appData.ssl.status === 'active' || appData.ssl.status === 'pending'),
+  );
   const PORT =
     Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535
       ? envPort
       : isStandalone()
-        ? appData.panelPort
+        ? sslLayoutActive && appData.panelBackendPort
+          ? appData.panelBackendPort
+          : appData.panelPort
         : 3000;
 
   detectServerIp().catch(() => {});
+
+  /** x-ui style public panel address (https domain:port/secret when SSL). */
+  function panelPublicUrl(): string {
+    const ssl = appData.ssl;
+    if (ssl?.domain && (ssl.status === 'active' || ssl.status === 'pending')) {
+      return buildPanelHttpsUrl(ssl.domain, ssl.httpsPort || appData.panelPort, basePath());
+    }
+    const host = appData.publicHost || cachedServerIp || appData.serverIp || '127.0.0.1';
+    return `http://${host}:${appData.panelPort}${basePath()}`;
+  }
+
+  /**
+   * Ensures the x-ui SSL layout fields exist: a secret path (generated
+   * when empty, so the panel never sits on the bare domain), the public
+   * TLS port (= panel port) and an internal backend port for the proxy.
+   * Returns what was created so callers can show it to the admin.
+   */
+  function ensureSslLayoutFields(): { generatedPath: string | null; httpsPort: number; backendPort: number } {
+    let generatedPath: string | null = null;
+    if (!basePath()) {
+      generatedPath = generateSecretPath();
+      currentBasePath = generatedPath;
+      appData.panelBasePath = generatedPath;
+    }
+    const httpsPort = appData.ssl?.httpsPort || appData.panelPort;
+    if (!appData.panelBackendPort || appData.panelBackendPort === httpsPort) {
+      appData.panelBackendPort = pickBackendPort(
+        httpsPort,
+        appData.configs.map((c) => c.port),
+      );
+    }
+    return { generatedPath, httpsPort, backendPort: appData.panelBackendPort };
+  }
+
+  /** Rewrites the systemd unit listen env (PORT + optional PANEL_BIND). */
+  function updateUnitListen(port: number, bind: string | null): boolean {
+    if (!fs.existsSync(SYSTEMD_UNIT)) return false;
+    try {
+      let content = fs.readFileSync(SYSTEMD_UNIT, 'utf8');
+      if (content.includes('Environment=PORT=')) {
+        content = content.replace(/Environment=PORT=\d+/, `Environment=PORT=${port}`);
+      } else {
+        content = content.replace(/\[Service\]/, `[Service]\nEnvironment=PORT=${port}`);
+      }
+      content = content.replace(/^Environment=PANEL_BIND=.*\n?/m, '');
+      if (bind) {
+        content = content.replace(/\[Service\]/, `[Service]\nEnvironment=PANEL_BIND=${bind}`);
+      }
+      fs.writeFileSync(SYSTEMD_UNIT, content, 'utf8');
+      execFile('systemctl', ['daemon-reload'], () => {});
+      return true;
+    } catch (err: any) {
+      console.error(`[Panel] Error updating systemd unit listen env: ${err.message}`);
+      return false;
+    }
+  }
+
+  const CADDY_SITE = process.env.TIP_CADDY_SITE || '/etc/caddy/conf.d/anytls-panel.caddy';
+  const CADDY_MAIN = process.env.TIP_CADDY_MAIN || '/etc/caddy/Caddyfile';
+  const NGINX_SITE = process.env.TIP_NGINX_SITE || '/etc/nginx/sites-available/anytls-panel';
+
+  function certPathsFor(domain: string, provider: SslState['provider']): { cert: string; key: string } | undefined {
+    if (provider === 'cloudflare' || provider === 'certbot') {
+      return {
+        cert: `/etc/letsencrypt/live/${domain}/fullchain.pem`,
+        key: `/etc/letsencrypt/live/${domain}/privkey.pem`,
+      };
+    }
+    if (provider === 'acme-ip') {
+      return { cert: '/etc/anytls-panel/ip-cert/fullchain.pem', key: '/etc/anytls-panel/ip-cert/key.pem' };
+    }
+    return undefined;
+  }
+
+  function ensureCaddyImport(): void {
+    fs.mkdirSync(path.dirname(CADDY_SITE), { recursive: true });
+    let main = '';
+    try {
+      main = fs.readFileSync(CADDY_MAIN, 'utf8');
+    } catch {}
+    if (!main.includes('conf.d/*.caddy')) {
+      if (main.trim()) {
+        try {
+          fs.copyFileSync(CADDY_MAIN, `${CADDY_MAIN}.bak-tip`);
+        } catch {}
+      }
+      fs.mkdirSync(path.dirname(CADDY_MAIN), { recursive: true });
+      fs.writeFileSync(CADDY_MAIN, `${main.trimEnd()}\n\nimport ${path.dirname(CADDY_SITE)}/*.caddy\n`, 'utf8');
+    }
+  }
+
+  async function reloadCaddy(): Promise<void> {
+    await execFileAsync('systemctl', ['enable', 'caddy'], 30000).catch(() => {});
+    try {
+      await execFileAsync('systemctl', ['reload', 'caddy'], 60000);
+    } catch {
+      await execFileAsync('systemctl', ['restart', 'caddy'], 60000);
+    }
+  }
+
+  /**
+   * Writes the managed reverse-proxy site for the x-ui SSL layout and
+   * reloads it. `subOnly` writes the interim site used while the panel
+   * still occupies the public port (443 subscription surface only).
+   */
+  async function writeProxySite(
+    domain: string,
+    provider: SslState['provider'],
+    backendPort: number,
+    httpsPort: number,
+    options: { subOnly?: boolean } = {},
+  ): Promise<void> {
+    const certPaths = certPathsFor(domain, provider);
+    if (provider === 'certbot') {
+      fs.mkdirSync(path.dirname(NGINX_SITE), { recursive: true });
+      fs.writeFileSync(
+        NGINX_SITE,
+        buildNginxSite(domain, backendPort, {
+          httpsPort: options.subOnly ? 443 : httpsPort,
+          ...(certPaths || {}),
+        }),
+        'utf8',
+      );
+      const enabled = '/etc/nginx/sites-enabled/anytls-panel';
+      try {
+        fs.unlinkSync(enabled);
+      } catch {}
+      try {
+        fs.symlinkSync(NGINX_SITE, enabled);
+      } catch {}
+      await execFileAsync('nginx', ['-t'], 30000);
+      await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(async () => {
+        await execFileAsync('systemctl', ['restart', 'nginx'], 60000);
+      });
+      return;
+    }
+    ensureCaddyImport();
+    fs.writeFileSync(
+      CADDY_SITE,
+      buildCaddyfile(domain, backendPort, {
+        httpsPort: options.subOnly ? 443 : httpsPort,
+        ...(certPaths || {}),
+      }),
+      'utf8',
+    );
+    await reloadCaddy();
+  }
+
+  function canManageSystem(): boolean {
+    return (
+      isStandalone() &&
+      os.platform() === 'linux' &&
+      fs.existsSync(SYSTEMD_UNIT) &&
+      (typeof process.getuid !== 'function' || process.getuid() === 0)
+    );
+  }
 
   // -------------------------------------------------- Auth
   api.post('/auth/login', (req: Request, res: Response) => {
@@ -1572,7 +1747,8 @@ async function startServer() {
       mustChangePassword: appData.admin.mustChangePassword,
       isStandalone: isStandalone(),
       panelVersion: PANEL_VERSION,
-      panelBasePath: appData.panelBasePath || '',
+      panelBasePath: basePath(),
+      panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
       updateCommand: UPDATE_COMMAND,
     });
@@ -1682,24 +1858,32 @@ async function startServer() {
 
     // Port change only restarts the panel on a real standalone systemd
     // install. In local/dev/test runs the process is never exited here.
+    // With domain HTTPS active the panel port is the public TLS port
+    // (x-ui style): the backend stays put and only the proxy site moves.
     let restartScheduled = false;
-    if (portChanged && isStandalone() && os.platform() === 'linux' && fs.existsSync(SYSTEMD_UNIT)) {
-      try {
-        let serviceContent = fs.readFileSync(SYSTEMD_UNIT, 'utf8');
-        if (serviceContent.includes('Environment=PORT=')) {
-          serviceContent = serviceContent.replace(/Environment=PORT=\d+/, `Environment=PORT=${targetPort}`);
-        } else {
-          serviceContent = serviceContent.replace(/\[Service\]/, `[Service]\nEnvironment=PORT=${targetPort}`);
+    const sslActiveForPort = Boolean(
+      appData.ssl?.domain && appData.ssl.status === 'active' && appData.panelBackendPort,
+    );
+    if (portChanged && sslActiveForPort && appData.ssl) {
+      appData.ssl = { ...appData.ssl, httpsPort: targetPort, updatedAt: new Date().toISOString() };
+      saveData(appData);
+      if (canManageSystem()) {
+        try {
+          await writeProxySite(appData.ssl.domain, appData.ssl.provider, appData.panelBackendPort!, targetPort);
+          if (commandExists('ufw')) {
+            execFile('ufw', ['allow', `${targetPort}/tcp`], () => {});
+          }
+        } catch (err: any) {
+          console.error(`[Panel] Error moving HTTPS panel port: ${err.message}`);
         }
-        fs.writeFileSync(SYSTEMD_UNIT, serviceContent, 'utf8');
-        execFile('systemctl', ['daemon-reload'], () => {});
+      }
+    } else if (portChanged && isStandalone() && os.platform() === 'linux' && fs.existsSync(SYSTEMD_UNIT)) {
+      if (updateUnitListen(targetPort, null)) {
         if (appData.settings.firewallAuto && commandExists('ufw')) {
           execFile('ufw', ['allow', `${targetPort}/tcp`], () => {});
         }
         restartScheduled = true;
         setTimeout(() => process.exit(0), 1200);
-      } catch (err: any) {
-        console.error(`[Panel] Error updating systemd service port: ${err.message}`);
       }
     }
 
@@ -1711,11 +1895,50 @@ async function startServer() {
       publicHost: appData.publicHost,
       settings: appData.settings,
       restartScheduled,
+      panelUrl: panelPublicUrl(),
       message: portChanged
-        ? restartScheduled
-          ? `Settings saved. Panel is restarting on port ${targetPort}.`
-          : `Settings saved. New panel port ${targetPort} takes effect after a panel restart.`
+        ? sslActiveForPort
+          ? `Settings saved. Panel HTTPS address is now ${panelPublicUrl()}.`
+          : restartScheduled
+            ? `Settings saved. Panel is restarting on port ${targetPort}.`
+            : `Settings saved. New panel port ${targetPort} takes effect after a panel restart.`
         : 'Settings saved successfully.',
+    });
+  });
+
+  // Secret panel path (x-ui style custom name). Takes effect immediately:
+  // the old path 404s at once and the subscription surface never moves.
+  api.post('/settings/base-path', requireAuth, (req: Request, res: Response) => {
+    const { currentPassword, newBasePath, confirm } = req.body || {};
+    if (confirm !== true) {
+      res.status(400).json({ error: 'Changing the secret path requires { confirm: true }' });
+      return;
+    }
+    if (typeof currentPassword !== 'string' || !currentPassword) {
+      res.status(400).json({ error: 'Current password is required to change the secret path' });
+      return;
+    }
+    if (!verifyAdminPassword(currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    const sslActive = Boolean(
+      appData.ssl?.domain && (appData.ssl.status === 'active' || appData.ssl.status === 'pending'),
+    );
+    const check = validateSecretPath(newBasePath, { required: sslActive });
+    if (!check.ok) {
+      res.status(400).json({ error: check.error, field: check.field || 'panelBasePath' });
+      return;
+    }
+    currentBasePath = check.value;
+    appData.panelBasePath = check.value;
+    addAudit(appData, 'settings.base-path', 'Secret panel path changed');
+    saveData(appData);
+    res.json({
+      success: true,
+      panelBasePath: currentBasePath,
+      panelUrl: panelPublicUrl(),
+      message: `Secret path updated. Open the panel at ${panelPublicUrl()} — the old address no longer works.`,
     });
   });
 
@@ -1727,8 +1950,6 @@ async function startServer() {
   // rate-limited, and secrets (Cloudflare token) are never logged.
   const sslHits = new Map<string, number[]>();
   let sslJobRunning = false;
-  const CADDY_SITE = process.env.TIP_CADDY_SITE || '/etc/caddy/conf.d/anytls-panel.caddy';
-  const CADDY_MAIN = process.env.TIP_CADDY_MAIN || '/etc/caddy/Caddyfile';
 
   function sslGate(req: Request, res: Response): boolean {
     if (!req.body || req.body.confirm !== true) {
@@ -1769,38 +1990,13 @@ async function startServer() {
     await execFileAsync('apt-get', ['install', '-y', '-q', ...packages], 600000);
   }
 
-  function ensureCaddyImport(): void {
-    fs.mkdirSync(path.dirname(CADDY_SITE), { recursive: true });
-    let main = '';
-    try {
-      main = fs.readFileSync(CADDY_MAIN, 'utf8');
-    } catch {}
-    if (!main.includes('conf.d/*.caddy')) {
-      if (main.trim()) {
-        try {
-          fs.copyFileSync(CADDY_MAIN, `${CADDY_MAIN}.bak-tip`);
-        } catch {}
-      }
-      fs.mkdirSync(path.dirname(CADDY_MAIN), { recursive: true });
-      fs.writeFileSync(CADDY_MAIN, `${main.trimEnd()}\n\nimport ${path.dirname(CADDY_SITE)}/*.caddy\n`, 'utf8');
-    }
-  }
 
-  async function reloadCaddy(): Promise<void> {
-    await execFileAsync('systemctl', ['enable', 'caddy'], 30000).catch(() => {});
-    try {
-      await execFileAsync('systemctl', ['reload', 'caddy'], 60000);
-    } catch {
-      await execFileAsync('systemctl', ['restart', 'caddy'], 60000);
-    }
-  }
-
-  async function verifyHttps(domain: string): Promise<boolean> {
-    for (let i = 0; i < 18; i++) {
+  async function verifyHttpsUrl(url: string, attempts = 18): Promise<boolean> {
+    for (let i = 0; i < attempts; i++) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 8000);
-        const r = await fetch(`https://${domain}/api/system-info`, { signal: controller.signal });
+        const r = await fetch(url, { signal: controller.signal });
         clearTimeout(timer);
         if (r.ok) return true;
       } catch {}
@@ -1828,6 +2024,64 @@ async function startServer() {
     });
   }
 
+  /**
+   * Startup reconciliation for the x-ui SSL layout (also migrates 1.0.4
+   * installs where the panel sat on the bare domain): ensure secret path +
+   * backend port, move the panel process to the internal backend when it
+   * still occupies the public port (systemd restart), then write the full
+   * proxy site and verify both the subscription surface and the panel URL.
+   */
+  async function reconcileSslLayout(): Promise<void> {
+    const ssl = appData.ssl;
+    if (!ssl?.domain || (ssl.status !== 'active' && ssl.status !== 'pending')) return;
+    if (!canManageSystem()) return;
+    const { generatedPath, httpsPort, backendPort } = ensureSslLayoutFields();
+    if (generatedPath) {
+      console.log(`[Panel] Secret panel path generated for domain HTTPS: ${generatedPath}`);
+    }
+    appData.ssl = { ...ssl, httpsPort };
+    saveData(appData);
+    if (PORT !== backendPort) {
+      // Panel still occupies the public port; move to the internal backend
+      // and let systemd restart us, then the next start finishes the layout.
+      if (updateUnitListen(backendPort, '127.0.0.1')) {
+        console.log(
+          `[Panel] Moving panel to internal backend 127.0.0.1:${backendPort} so HTTPS can own port ${httpsPort}; restarting.`,
+        );
+        setTimeout(() => process.exit(0), 800);
+      }
+      return;
+    }
+    try {
+      await writeProxySite(ssl.domain, ssl.provider, backendPort, httpsPort);
+      if (commandExists('ufw')) {
+        for (const p of ['80/tcp', '443/tcp', `${httpsPort}/tcp`]) {
+          await execFileAsync('ufw', ['allow', p], 15000).catch(() => {});
+        }
+      }
+      const subOk = await verifyHttpsUrl(`https://${ssl.domain}/api/system-info`, 6);
+      const panelOk = await verifyHttpsUrl(`${panelPublicUrl()}`, 6);
+      const expiresAt = await certExpiry(ssl.domain);
+      if (subOk && panelOk) {
+        appData.publicHost = ssl.domain;
+        setSsl({ status: 'active', httpsPort, expiresAt: expiresAt || ssl.expiresAt, lastError: null });
+        console.log(`[Panel] HTTPS layout active: panel ${panelPublicUrl()}, subscription https://${ssl.domain}/sub/...`);
+      } else {
+        setSsl({
+          httpsPort,
+          expiresAt: expiresAt || ssl.expiresAt,
+          lastError:
+            `HTTPS layout written but verification failed (subscription ${subOk ? 'ok' : 'no answer'}, ` +
+            `panel ${panelOk ? 'ok' : 'no answer'}). Check DNS A record, ports 80/443/${httpsPort} ` +
+            'in the server firewall AND the provider panel, then use "Check status" or sudo tip-ui (SSL menu).',
+        });
+      }
+    } catch (err: any) {
+      console.error(`[Panel] SSL layout reconciliation failed: ${err.message}`);
+      setSsl({ httpsPort, lastError: `SSL layout failed: ${String(err.message || err).slice(0, 300)}` });
+    }
+  }
+
   async function runSslSetup(
     domain: string,
     provider: 'caddy' | 'cloudflare',
@@ -1841,7 +2095,17 @@ async function startServer() {
       saveData(appData);
     };
     try {
-      setSsl({ domain, provider, status: 'pending', lastError: null });
+      if (appData.panelPort === 80) {
+        fail(
+          'Panel port 80 cannot be the HTTPS panel port (port 80 is needed for certificate issuance). Change the panel port in Settings first, then enable HTTPS.',
+        );
+        return;
+      }
+      const { generatedPath, httpsPort, backendPort } = ensureSslLayoutFields();
+      if (generatedPath) {
+        addAudit(appData, 'ssl.secret-path-generated', 'Secret panel path generated for domain HTTPS');
+      }
+      setSsl({ domain, provider, status: 'pending', httpsPort, lastError: null });
       // DNS pre-check: honest error instead of a cryptic ACME failure.
       let addresses: string[] = [];
       try {
@@ -1866,10 +2130,17 @@ async function startServer() {
         return;
       }
       if (commandExists('ufw')) {
-        await execFileAsync('ufw', ['allow', '80/tcp'], 15000).catch(() => {});
-        await execFileAsync('ufw', ['allow', '443/tcp'], 15000).catch(() => {});
+        for (const p of ['80/tcp', '443/tcp', `${httpsPort}/tcp`]) {
+          await execFileAsync('ufw', ['allow', p], 15000).catch(() => {});
+        }
       }
 
+      // Interim proxy target: while this process still occupies the public
+      // panel port, the proxy can only own 443 (subscription surface) and
+      // must proxy to the current panel port. After verification the panel
+      // restarts on the internal backend and reconciliation writes the
+      // full x-ui layout (domain:httpsPort/secret-path).
+      const interimBackend = PORT;
       let effectiveProvider: SslState['provider'] = provider;
       if (provider === 'cloudflare') {
         if (!commandExists('caddy')) await aptInstall(['caddy']);
@@ -1877,7 +2148,7 @@ async function startServer() {
         const credDir = '/etc/anytls-panel';
         fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });
         const credFile = path.join(credDir, 'cloudflare.ini');
-        fs.writeFileSync(credFile, `dns_cloudflare_api_token = ${cloudflareToken}\n`, { mode: 0o600 });
+        fs.writeFileSync(credFile, `dns_cloudflare_api_token=${cloudflareToken}\n`, { mode: 0o600 });
         try {
           fs.chmodSync(credFile, 0o600);
         } catch {}
@@ -1894,16 +2165,7 @@ async function startServer() {
         const hookDir = '/etc/letsencrypt/renewal-hooks/deploy';
         fs.mkdirSync(hookDir, { recursive: true });
         fs.writeFileSync(path.join(hookDir, 'anytls-caddy-reload.sh'), '#!/bin/sh\nsystemctl reload caddy || systemctl restart caddy\n', { mode: 0o755 });
-        ensureCaddyImport();
-        fs.writeFileSync(
-          CADDY_SITE,
-          buildCaddyfile(domain, appData.panelPort, {
-            cert: `/etc/letsencrypt/live/${domain}/fullchain.pem`,
-            key: `/etc/letsencrypt/live/${domain}/privkey.pem`,
-          }),
-          'utf8',
-        );
-        await reloadCaddy();
+        await writeProxySite(domain, 'cloudflare', interimBackend, httpsPort, { subOnly: true });
       } else {
         let caddyOk = commandExists('caddy');
         if (!caddyOk) {
@@ -1915,19 +2177,17 @@ async function startServer() {
           }
         }
         if (caddyOk) {
-          ensureCaddyImport();
-          fs.writeFileSync(CADDY_SITE, buildCaddyfile(domain, appData.panelPort), 'utf8');
-          await reloadCaddy();
+          await writeProxySite(domain, 'caddy', interimBackend, httpsPort, { subOnly: true });
         } else {
           effectiveProvider = 'certbot';
           await aptInstall(['nginx', 'certbot', 'python3-certbot-nginx']);
-          const siteAvail = '/etc/nginx/sites-available/anytls-panel';
-          fs.writeFileSync(siteAvail, buildNginxSite(domain, appData.panelPort), 'utf8');
+          fs.mkdirSync(path.dirname(NGINX_SITE), { recursive: true });
+          fs.writeFileSync(NGINX_SITE, buildNginxSite(domain, interimBackend), 'utf8');
           const siteEnabled = '/etc/nginx/sites-enabled/anytls-panel';
           try {
             fs.unlinkSync(siteEnabled);
           } catch {}
-          fs.symlinkSync(siteAvail, siteEnabled);
+          fs.symlinkSync(NGINX_SITE, siteEnabled);
           await execFileAsync('nginx', ['-t'], 30000);
           await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(async () => {
             await execFileAsync('systemctl', ['restart', 'nginx'], 60000);
@@ -1937,22 +2197,33 @@ async function startServer() {
             ['--nginx', '-d', domain, '--non-interactive', '--agree-tos', '--register-unsafely-without-email', '--redirect'],
             600000,
           );
+          await writeProxySite(domain, 'certbot', interimBackend, httpsPort, { subOnly: true });
         }
       }
 
-      const ok = await verifyHttps(domain);
+      const ok = await verifyHttpsUrl(`https://${domain}/api/system-info`);
       if (!ok) {
         fail(
-          `Certificate/proxy configured for ${domain} but https://${domain} did not answer yet. Check: DNS A record -> ${cachedServerIp}, ports 80 and 443 open in the server firewall AND the provider panel, then use "Check status" or run: sudo tip-ui (SSL menu). Caddy keeps retrying issuance automatically.`,
+          `Certificate/proxy configured for ${domain} but https://${domain} did not answer yet. Check: DNS A record -> ${cachedServerIp}, ports 80, 443 and ${httpsPort} open in the server firewall AND the provider panel, then use "Check status" or run: sudo tip-ui (SSL menu). Caddy keeps retrying issuance automatically.`,
         );
         return;
       }
       const expiresAt = await certExpiry(domain);
       appData.publicHost = domain;
-      setSsl({ domain, provider: effectiveProvider, status: 'active', expiresAt, lastError: null });
-      addAudit(appData, 'ssl.setup', `${domain} via ${effectiveProvider}, expires ${expiresAt || 'unknown'}`);
+      setSsl({ domain, provider: effectiveProvider, status: 'active', httpsPort, expiresAt, lastError: null });
+      addAudit(
+        appData,
+        'ssl.setup',
+        `${domain} via ${effectiveProvider}, panel ${buildPanelHttpsUrl(domain, httpsPort, basePath())}, expires ${expiresAt || 'unknown'}`,
+      );
       saveData(appData);
-      console.log(`[Panel] HTTPS active for ${domain} via ${effectiveProvider}.`);
+      console.log(`[Panel] HTTPS active for ${domain} via ${effectiveProvider}; panel ${panelPublicUrl()}.`);
+      // Move this process to the internal backend so the proxy can own the
+      // public HTTPS port; startup reconciliation finishes the layout.
+      if (PORT !== backendPort && canManageSystem() && updateUnitListen(backendPort, '127.0.0.1')) {
+        console.log('[Panel] Restarting on internal backend to finish the HTTPS layout.');
+        setTimeout(() => process.exit(0), 1500);
+      }
     } catch (err: any) {
       const detail = redactLogText(String(err?.stderr || err?.message || err), [cloudflareToken]).slice(0, 400);
       fail(`SSL setup error: ${detail}`);
@@ -1989,6 +2260,8 @@ async function startServer() {
       publicHost: appData.publicHost,
       serverIp: cachedServerIp,
       panelPort: appData.panelPort,
+      panelBasePath: basePath(),
+      panelUrl: panelPublicUrl(),
       isStandalone: isStandalone(),
       jobRunning: sslJobRunning,
       live,
@@ -2007,11 +2280,21 @@ async function startServer() {
       res.status(400).json({ error: 'Cloudflare API token (Zone:DNS:Edit) is required for the Cloudflare method', field: 'cloudflareToken' });
       return;
     }
+    if (appData.panelPort === 80) {
+      res.status(400).json({
+        error:
+          'Panel port 80 cannot be the HTTPS panel port (port 80 is needed for certificate issuance). Change the panel port in Settings first.',
+        field: 'panelPort',
+      });
+      return;
+    }
     if (!sslGate(req, res)) return;
     if (sslJobRunning) {
       res.status(409).json({ error: 'An SSL setup is already running. Wait for it to finish.' });
       return;
     }
+    const layout = ensureSslLayoutFields();
+    saveData(appData);
     sslJobRunning = true;
     addAudit(appData, 'ssl.setup-started', `${domainCheck.value} via ${provider}`);
     saveData(appData);
@@ -2020,7 +2303,13 @@ async function startServer() {
       success: true,
       started: true,
       domain: domainCheck.value,
-      message: 'SSL setup started. It can take a minute; status refreshes in Settings.',
+      panelBasePath: basePath(),
+      generatedSecretPath: layout.generatedPath,
+      panelUrl: buildPanelHttpsUrl(domainCheck.value, layout.httpsPort, basePath()),
+      message:
+        `SSL setup started. When it finishes the panel opens at ` +
+        `${buildPanelHttpsUrl(domainCheck.value, layout.httpsPort, basePath())} ` +
+        `(subscription stays at https://${domainCheck.value}/sub/...). The panel restarts once during setup.`,
     });
   });
 
@@ -2035,12 +2324,16 @@ async function startServer() {
       if (ssl.provider === 'cloudflare' || ssl.provider === 'certbot') {
         await execFileAsync('certbot', ['renew', '--cert-name', ssl.domain], 600000);
       }
-      if (commandExists('caddy')) await reloadCaddy();
+      if (appData.panelBackendPort) {
+        await writeProxySite(ssl.domain, ssl.provider, appData.panelBackendPort, ssl.httpsPort || appData.panelPort);
+      } else if (commandExists('caddy')) {
+        await reloadCaddy();
+      }
       const expiresAt = await certExpiry(ssl.domain);
       setSsl({ expiresAt: expiresAt || ssl.expiresAt, lastError: null });
       addAudit(appData, 'ssl.renew', ssl.domain);
       saveData(appData);
-      res.json({ success: true, ssl: appData.ssl, message: 'Renewal check done. Caddy/certbot renew automatically before expiry.' });
+      res.json({ success: true, ssl: appData.ssl, panelUrl: panelPublicUrl(), message: 'Renewal check done. Caddy/certbot renew automatically before expiry.' });
     } catch (err: any) {
       res.status(500).json({ error: `Renew failed: ${String(err?.stderr || err?.message || err).slice(0, 300)}` });
     }
@@ -2054,11 +2347,32 @@ async function startServer() {
         fs.unlinkSync(CADDY_SITE);
       } catch {}
       if (commandExists('caddy')) await reloadCaddy().catch(() => {});
+      if (ssl.provider === 'certbot') {
+        try {
+          fs.unlinkSync(NGINX_SITE);
+          fs.unlinkSync('/etc/nginx/sites-enabled/anytls-panel');
+        } catch {}
+        await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(() => {});
+      }
       if (appData.publicHost === ssl.domain) appData.publicHost = '';
+      const hadBackend = Boolean(appData.panelBackendPort);
+      delete appData.panelBackendPort;
       setSsl({ ...EMPTY_SSL });
       addAudit(appData, 'ssl.remove', ssl.domain || '(none)');
       saveData(appData);
-      res.json({ success: true, message: 'Domain HTTPS removed. Panel stays available on its IP:port.' });
+      // Secret path is kept; the panel returns to IP:panelPort/secret-path.
+      let restartScheduled = false;
+      if (hadBackend && canManageSystem() && updateUnitListen(appData.panelPort, null)) {
+        restartScheduled = true;
+        setTimeout(() => process.exit(0), 1500);
+      }
+      res.json({
+        success: true,
+        restartScheduled,
+        panelBasePath: basePath(),
+        panelUrl: panelPublicUrl(),
+        message: `Domain HTTPS removed. Panel stays at ${panelPublicUrl()} (secret path kept).`,
+      });
     } catch (err: any) {
       res.status(500).json({ error: `Remove failed: ${String(err?.message || err).slice(0, 300)}` });
     }
@@ -2073,6 +2387,8 @@ async function startServer() {
       publicHost: appData.publicHost,
       panelPort: appData.panelPort,
       settings: appData.settings,
+      panelBasePath: basePath(),
+      panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
     });
@@ -3157,15 +3473,23 @@ async function startServer() {
   api.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'Not found' });
   });
-  app.use(`${BASE_PATH}/api`, api);
-  if (BASE_PATH) {
-    // Admin API is hidden from the root when a base path is set; only the
-    // public subscription endpoints stay at /api/sub/...
-    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-      if (req.path.startsWith('/sub/') || req.path === '/system-info') return next();
+  // Dynamic secret-path dispatcher (1.0.5): the admin API lives under
+  // <secret>/api when a secret path is set and 404s at the root; the
+  // public subscription endpoints (/api/sub/..., /api/system-info) are
+  // registered on `app` above and always stay at the root. Changing the
+  // secret path in Settings applies immediately, old path included.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const bp = basePath();
+    if (bp && (req.path === bp || req.path.startsWith(`${bp}/`))) {
+      req.url = req.url.slice(bp.length) || '/';
+      (req as any).__tipUnderBase = true;
+    } else if (bp && req.path.startsWith('/api/')) {
       res.status(404).json({ error: 'Not found' });
-    });
-  }
+      return;
+    }
+    next();
+  });
+  app.use('/api', api);
 
   // -------------------------------------------------- Frontend serving
   if (process.env.NODE_ENV !== 'production') {
@@ -3183,13 +3507,16 @@ async function startServer() {
     const distPath = path.join(process.cwd(), 'dist');
     const indexPath = path.join(distPath, 'index.html');
     if (fs.existsSync(indexPath)) {
-      const indexHtml = fs
-        .readFileSync(indexPath, 'utf8')
-        .replace('</head>', `<script>window.__TIP_BASE__=${JSON.stringify(BASE_PATH)};</script></head>`);
+      const indexTemplate = fs.readFileSync(indexPath, 'utf8');
       const sendIndex = (_req: Request, res: Response) => {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.send(indexHtml);
+        res.send(
+          indexTemplate.replace(
+            '</head>',
+            `<script>window.__TIP_BASE__=${JSON.stringify(basePath())};</script></head>`,
+          ),
+        );
       };
       app.use(
         express.static(distPath, {
@@ -3208,15 +3535,14 @@ async function startServer() {
       );
       // Public subscription page always at root /sub/:token.
       app.get('/sub/:token', sendIndex);
-      if (BASE_PATH) {
-        app.get(BASE_PATH, sendIndex);
-        app.get(`${BASE_PATH}/*`, sendIndex);
-        app.get('*', (_req: Request, res: Response) => {
-          res.status(404).send('Not found');
-        });
-      } else {
-        app.get('*', sendIndex);
-      }
+      app.get('*', (req: Request, res: Response) => {
+        const bp = basePath();
+        if (!bp || (req as any).__tipUnderBase) {
+          sendIndex(req, res);
+          return;
+        }
+        res.status(404).send('Not found');
+      });
     } else {
       app.get('*', (_req: Request, res: Response) => {
         res.status(503).send('Panel frontend is not built yet. Run: npm run build');
@@ -3236,10 +3562,12 @@ async function startServer() {
 
   const BIND_HOST = ['127.0.0.1', '0.0.0.0', '::'].includes(process.env.PANEL_BIND || '')
     ? (process.env.PANEL_BIND as string)
-    : '0.0.0.0';
+    : sslLayoutActive && appData.panelBackendPort && PORT === appData.panelBackendPort
+      ? '127.0.0.1'
+      : '0.0.0.0';
   const server = app.listen(PORT, BIND_HOST, async () => {
     console.log(
-      `TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${BASE_PATH}`,
+      `TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${basePath()}`,
     );
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
     try {
@@ -3247,6 +3575,9 @@ async function startServer() {
       await syncAllAnyTlsProcesses();
       startWatchdog();
       syncTrafficCounters().catch(() => {});
+      reconcileSslLayout().catch((err) =>
+        console.error(`[Panel] SSL layout reconciliation error: ${err.message}`),
+      );
     } catch (err: any) {
       console.error(`[Panel] Failed to sync AnyTLS processes on startup: ${err.message}`);
     }
