@@ -68,6 +68,13 @@ import {
   filterLogEntries,
   buildDiagnosticReport,
   effectiveHysteriaServerName,
+  normalizeTlsSource,
+  isTlsSourceProtocol,
+  normalizeTlsCenter,
+  validateTlsCenterInput,
+  buildTlsCenterView,
+  resolveTlsLinkParams,
+  defaultTlsCenter,
   parseSsUdpListening,
   parseUfwUdpRule,
   DEFAULT_SNI,
@@ -288,8 +295,9 @@ function freshData(): AppData {
     ssl: { ...EMPTY_SSL },
     settings: { firewallAuto: false, trafficAccounting: true },
     configs: [],
+    tlsCenter: defaultTlsCenter(),
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center'],
   };
 }
 
@@ -416,6 +424,7 @@ function normalizeData(data: AppData): boolean {
     // used on next start; the link then carries the real server_name.
     if (
       cfg.protocol === 'hysteria2' &&
+      normalizeTlsSource((cfg as any).tlsSource) !== 'self-signed' &&
       cfg.sni &&
       (d.ssl?.domain || '').trim() !== '' &&
       cfg.sni !== (d.ssl?.domain || '').trim().toLowerCase()
@@ -499,6 +508,37 @@ function normalizeData(data: AppData): boolean {
     }
     d.migrations.push('1.0.2-sni-insecure');
     changed = true;
+  }
+
+  // 1.2.0 TLS center migration (safe, behaviour-preserving): seed the
+  // central Reality/AnyTLS catalogs from presets + destinations/SNIs
+  // already in use, and stamp the historical 'auto' certificate source
+  // on Hysteria2/Trojan rows that predate the choice. SSL state, ports,
+  // passwords, subscription tokens and processes are untouched.
+  {
+    const center = normalizeTlsCenter(d.tlsCenter, d.configs as StoredConfig[]);
+    if (JSON.stringify(d.tlsCenter || null) !== JSON.stringify(center)) {
+      d.tlsCenter = center;
+      changed = true;
+    }
+    for (const cfg of d.configs as StoredConfig[]) {
+      if (isTlsSourceProtocol(cfg.protocol)) {
+        const source = normalizeTlsSource((cfg as any).tlsSource);
+        if ((cfg as any).tlsSource !== source) {
+          cfg.tlsSource = source;
+          changed = true;
+        }
+      } else if ((cfg as any).tlsSource !== undefined) {
+        delete (cfg as any).tlsSource;
+        changed = true;
+      }
+    }
+    if (!d.migrations.includes('1.2.0-tls-center')) {
+      d.migrations.push('1.2.0-tls-center');
+      changed = true;
+      console.warn('[Panel] Migration 1.2.0: TLS center catalogs seeded; existing configs keep auto TLS source.');
+      addAudit(data, 'panel.tls-center-migrated', 'TLS center seeded from presets and in-use SNI/destinations');
+    }
   }
   return changed;
 }
@@ -1082,7 +1122,22 @@ async function ensureHysteria2SelfSigned(
   const key = path.join(dir, 'key.pem');
   const serverName =
     config.sni && /^[a-z0-9.-]+$/i.test(config.sni) ? config.sni : 'hysteria2.local';
-  if (!fs.existsSync(cert) || !fs.existsSync(key)) {
+  // TLS center (1.2.0): if the user picked a different self-signed name,
+  // the old certificate no longer matches it — regenerate so the pin and
+  // server_name in the subscription describe the real certificate.
+  let nameMatches = false;
+  if (fs.existsSync(cert) && fs.existsSync(key)) {
+    try {
+      const existing = new crypto.X509Certificate(fs.readFileSync(cert));
+      const san = String(existing.subjectAltName || '');
+      nameMatches =
+        san.split(',').map((x) => x.trim().toLowerCase()).includes(`dns:${serverName.toLowerCase()}`) ||
+        existing.subject.toLowerCase().includes(`cn=${serverName.toLowerCase()}`);
+    } catch {
+      nameMatches = false;
+    }
+  }
+  if (!fs.existsSync(cert) || !fs.existsSync(key) || !nameMatches) {
     await execFileAsync(
       'openssl',
       [
@@ -1175,9 +1230,17 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     await ufwAllow(config.port, protocol, config.portRangeEnd);
     let child: ReturnType<typeof spawn>;
     if (protocol === 'hysteria2') {
-      // Certificate: active panel domain cert when the server_name matches
-      // it (or is empty); otherwise a per-config self-signed cert + pin.
-      const domainCert = findDomainCert();
+      // Certificate (TLS center 1.2.0): 'auto' keeps the historical rule
+      // (active panel domain cert wins, else self-signed + pin); 'panel'
+      // requires the panel certificate and fails honestly without it;
+      // 'self-signed' always uses the per-config cert + pin.
+      const tlsSource = normalizeTlsSource(config.tlsSource);
+      const domainCert = tlsSource === 'self-signed' ? null : findDomainCert();
+      if (tlsSource === 'panel' && !domainCert) {
+        throw new Error(
+          'TLS source is set to the panel certificate, but domain SSL is not active (or its certificate files were not found). Enable domain SSL in Settings, or switch this config to Auto / Self-signed in the TLS center.',
+        );
+      }
       let certFile: string;
       let keyFile: string;
       if (domainCert) {
@@ -1202,6 +1265,11 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
         }
         addProcessLog(config.id, `Using panel domain certificate for ${domainCert.domain}`);
       } else {
+        // A leftover panel-domain name is not a self-signed identity.
+        if (!config.sni || config.sni === (appData.ssl?.domain || '').trim().toLowerCase()) {
+          config.sni = 'hysteria2.local';
+          config.sniList = [config.sni];
+        }
         const selfSigned = await ensureHysteria2SelfSigned(config);
         certFile = selfSigned.cert;
         keyFile = selfSigned.key;
@@ -1209,8 +1277,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
           config.certPinSha256 = selfSigned.pin;
           saveData(appData);
         }
-        if (!config.sni) config.sni = 'hysteria2.local';
-        addProcessLog(config.id, 'Using self-signed certificate (clients pin it via pinSHA256)');
+        addProcessLog(config.id, `Using self-signed certificate for ${config.sni} (clients pin it via pinSHA256)`);
       }
       const yamlPath = path.join(DATA_DIR, 'hysteria2', `${config.id}.yaml`);
       fs.mkdirSync(path.dirname(yamlPath), { recursive: true, mode: 0o700 });
@@ -1254,17 +1321,28 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     } else if (isSingBoxProtocol(protocol)) {
       let certFile = ''; let keyFile = ''; let serverName = '';
       if (protocol === 'trojan') {
-        const domainCert = findDomainCert();
+        // TLS center (1.2.0) source choice, same rules as Hysteria2.
+        const tlsSource = normalizeTlsSource(config.tlsSource);
+        const domainCert = tlsSource === 'self-signed' ? null : findDomainCert();
+        if (tlsSource === 'panel' && !domainCert) {
+          throw new Error(
+            'TLS source is set to the panel certificate, but domain SSL is not active (or its certificate files were not found). Enable domain SSL in Settings, or switch this config to Auto / Self-signed in the TLS center.',
+          );
+        }
         if (domainCert) {
           certFile = domainCert.cert; keyFile = domainCert.key; serverName = domainCert.domain;
           if (config.sni !== domainCert.domain || config.certPinSha256) {
-            config.sni = domainCert.domain; config.certPinSha256 = undefined; saveData(appData);
+            config.sni = domainCert.domain; config.sniList = [domainCert.domain]; config.certPinSha256 = undefined; saveData(appData);
           }
+          addProcessLog(config.id, `Using panel domain certificate for ${domainCert.domain}`);
         } else {
-          if (!config.sni) config.sni = 'trojan.local';
+          if (!config.sni || config.sni === (appData.ssl?.domain || '').trim().toLowerCase()) {
+            config.sni = 'trojan.local'; config.sniList = [config.sni];
+          }
           const selfSigned = await ensureHysteria2SelfSigned(config);
           certFile = selfSigned.cert; keyFile = selfSigned.key; serverName = config.sni;
           if (config.certPinSha256 !== selfSigned.pin) { config.certPinSha256 = selfSigned.pin; saveData(appData); }
+          addProcessLog(config.id, `Using self-signed certificate for ${config.sni} (clients pin it via pinSHA256)`);
         }
       }
       if (protocol === 'ss2022' && !isValidSs2022Key(config.password)) {
@@ -1371,22 +1449,13 @@ function processStatusFor(cfg: StoredConfig): ProcessStatus {
 function toAdminConfig(cfg: StoredConfig) {
   const proc = activeProcesses.get(cfg.id);
   const { realityPrivateKey: _realityPrivateKey, ...safeCfg } = cfg;
+  const tlsResolved = isTlsSourceProtocol(cfg.protocol)
+    ? resolveTlsLinkParams(cfg, appData.ssl, effectiveHost())
+    : null;
   return {
     ...safeCfg,
-    sni:
-      normalizeProtocol(cfg.protocol) === 'hysteria2' || normalizeProtocol(cfg.protocol) === 'trojan'
-        ? effectiveHysteriaServerName({
-            host: effectiveHost(),
-            protocol: 'hysteria2',
-            port: cfg.port,
-            password: '',
-            remark: cfg.remark,
-            sni: cfg.sni,
-            certPinSha256: cfg.certPinSha256,
-            certDomain:
-              appData.ssl?.status === 'active' && !cfg.certPinSha256 ? appData.ssl.domain : undefined,
-          })
-        : cfg.sni,
+    tlsSource: tlsResolved ? tlsResolved.tlsSource : undefined,
+    sni: tlsResolved ? tlsResolved.serverName : cfg.sni,
     processRunning: proc?.status === 'running',
     processPid: proc?.pid ?? null,
     processStatus: processStatusFor(cfg),
@@ -1863,6 +1932,7 @@ function createStoredConfig(
         : undefined,
     portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
     hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
+    tlsSource: isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined,
     ...(v.protocol === 'vless' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
@@ -2482,6 +2552,7 @@ async function startServer() {
       panelBasePath: basePath(),
       panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
+      tlsCenter: normalizeTlsCenter(appData.tlsCenter, appData.configs),
       updateCommand: UPDATE_COMMAND,
     });
   });
@@ -3326,6 +3397,42 @@ async function startServer() {
   };
 
   // -------------------------------------------------- Configs CRUD
+  // TLS center (1.2.0): panel certificate + Reality destinations + AnyTLS
+  // SNIs + every config's current TLS/SNI selection, in one place.
+  api.get('/tls-center', requireAuth, (_req: Request, res: Response) => {
+    res.json(
+      buildTlsCenterView({
+        ssl: appData.ssl,
+        tlsCenter: appData.tlsCenter,
+        configs: appData.configs,
+      }),
+    );
+  });
+
+  api.put('/tls-center', requireAuth, (req: Request, res: Response) => {
+    const validated = validateTlsCenterInput(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    // Catalog only: existing configs keep their stored SNI/dest even if
+    // an entry is removed here; nothing running is restarted or broken.
+    appData.tlsCenter = validated.value;
+    addAudit(
+      appData,
+      'tls-center.update',
+      `realityDests=${validated.value.realityDests.length} anytlsSnis=${validated.value.anytlsSnis.length}`,
+    );
+    saveData(appData);
+    res.json(
+      buildTlsCenterView({
+        ssl: appData.ssl,
+        tlsCenter: appData.tlsCenter,
+        configs: appData.configs,
+      }),
+    );
+  });
+
   api.get('/configs', requireAuth, async (_req: Request, res: Response) => {
     await expireOverdueConfigs();
     res.json({
@@ -3337,6 +3444,7 @@ async function startServer() {
       panelBasePath: basePath(),
       panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
+      tlsCenter: normalizeTlsCenter(appData.tlsCenter, appData.configs),
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
       hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
       sshInstalled: Boolean(getSshdBinaryPath()),
@@ -3469,8 +3577,21 @@ async function startServer() {
       protocol,
       port,
       password: isUuidProtocol(protocol) || protocol === 'ss2022' ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
-      sni: protocol === 'anytls' ? DEFAULT_SNI : protocol === 'vless' ? DEFAULT_REALITY_SNI : '',
-      sniList: protocol === 'anytls' ? [DEFAULT_SNI] : protocol === 'vless' ? [DEFAULT_REALITY_SNI] : [],
+      sni:
+        protocol === 'anytls'
+          ? normalizeTlsCenter(appData.tlsCenter, appData.configs).anytlsSnis[0] || DEFAULT_SNI
+          : protocol === 'vless'
+            ? normalizeTlsCenter(appData.tlsCenter, appData.configs).realityDests[0] || DEFAULT_REALITY_SNI
+            : typeof body.sni === 'string'
+              ? body.sni
+              : '',
+      sniList:
+        protocol === 'anytls'
+          ? [normalizeTlsCenter(appData.tlsCenter, appData.configs).anytlsSnis[0] || DEFAULT_SNI]
+          : protocol === 'vless'
+            ? [normalizeTlsCenter(appData.tlsCenter, appData.configs).realityDests[0] || DEFAULT_REALITY_SNI]
+            : [],
+      tlsSource: body.tlsSource,
       trafficLimitGB: base.trafficLimitGB,
       expireDays: base.expireDays,
       notes: base.notes,
@@ -3540,6 +3661,7 @@ async function startServer() {
       obfsEnabled: body.obfsEnabled,
       portHopping: body.portHopping,
       hopIntervalSec: body.hopIntervalSec,
+      tlsSource: body.tlsSource,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -3663,6 +3785,7 @@ async function startServer() {
         body.portHopping !== undefined ? body.portHopping : Boolean(cfg.portRangeEnd),
       portRangeEnd: body.portRangeEnd !== undefined ? body.portRangeEnd : cfg.portRangeEnd,
       hopIntervalSec: body.hopIntervalSec !== undefined ? body.hopIntervalSec : cfg.hopIntervalSec,
+      tlsSource: body.tlsSource !== undefined ? body.tlsSource : cfg.tlsSource,
     };
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
@@ -3699,6 +3822,8 @@ async function startServer() {
       (v.obfsEnabled ? v.obfsPassword || cfg.obfsPassword : undefined) !== cfg.obfsPassword ||
       (v.portHopping ? v.portRangeEnd : undefined) !== cfg.portRangeEnd;
     const passwordChanged = v.password !== cfg.password;
+    const tlsSourceChanged =
+      isTlsSourceProtocol(v.protocol) && v.tlsSource !== normalizeTlsSource(cfg.tlsSource);
     const expireDaysProvided = body.expireDays !== undefined && body.expireDays !== null;
 
     cfg.remark = v.remark;
@@ -3733,6 +3858,8 @@ async function startServer() {
         : undefined;
     cfg.portRangeEnd = v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined;
     cfg.hopIntervalSec = v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined;
+    cfg.tlsSource = isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined;
+    if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
     if (expireDaysProvided) {
       cfg.expireDays = v.expireDays;
       cfg.expireAt =
@@ -3762,7 +3889,7 @@ async function startServer() {
     if (cfg.status === 'active') {
       if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-      if (portChanged || passwordChanged || hy2OptionsChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running') {
+      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running') {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
@@ -4014,29 +4141,21 @@ async function startServer() {
     const members = groupMembers(appData.configs, cfg);
     const liveMembers = members.filter((m) => m.status === 'active' && !isExpired(m));
     const emitMembers = liveMembers.length ? liveMembers : members;
-    const toParams = (m: StoredConfig) => ({
+    const toParams = (m: StoredConfig) => {
+      const tls = isTlsSourceProtocol(m.protocol)
+        ? resolveTlsLinkParams(m, appData.ssl, host)
+        : null;
+      return {
       host,
       protocol: normalizeProtocol(m.protocol),
       port: m.port,
       password: m.password,
-      sni:
-        normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
-          ? effectiveHysteriaServerName({
-              host,
-              protocol: 'hysteria2',
-              port: m.port,
-              password: '',
-              remark: m.remark,
-              sni: m.sni,
-              certPinSha256: m.certPinSha256,
-              certDomain:
-                appData.ssl?.status === 'active' && !m.certPinSha256 ? appData.ssl.domain : undefined,
-            })
-          : m.sni,
+      sni: tls ? tls.serverName : m.sni,
       sniList: m.sniList,
-      insecure: normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan' ? Boolean(m.certPinSha256) : m.insecure,
+      insecure: tls ? tls.certMode === 'pinSHA256' : m.insecure,
       remark: m.remark,
-      certPinSha256: m.certPinSha256,
+      tlsSource: tls ? tls.tlsSource : undefined,
+      certPinSha256: tls ? tls.certPinSha256 : m.certPinSha256,
       obfsPassword: m.obfsPassword,
       portRangeEnd: m.portRangeEnd,
       hopIntervalSec: m.hopIntervalSec,
@@ -4046,13 +4165,9 @@ async function startServer() {
       realityShortId: m.realityShortId,
       wsPath: m.wsPath,
       grpcServiceName: m.grpcServiceName,
-      certDomain:
-        (normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan') &&
-        appData.ssl?.status === 'active' &&
-        !m.certPinSha256
-          ? appData.ssl.domain
-          : undefined,
-    });
+      certDomain: tls ? tls.certDomain : undefined,
+      };
+    };
     const paramsList = emitMembers.map(toParams);
     const params = paramsList[0] || toParams(cfg);
     const format =
@@ -4144,28 +4259,15 @@ async function startServer() {
           trafficUsedBytes: ms.trafficUsedBytes,
           trafficLimitBytes: ms.trafficLimitBytes,
           expireAt: m.expireAt,
-          sni:
-            normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
-              ? effectiveHysteriaServerName({
-                  host,
-                  protocol: 'hysteria2',
-                  port: m.port,
-                  password: '',
-                  remark: m.remark,
-                  sni: m.sni,
-                  certPinSha256: m.certPinSha256,
-                  certDomain:
-                    appData.ssl?.status === 'active' && !m.certPinSha256
-                      ? appData.ssl.domain
-                      : undefined,
-                })
-              : effectiveSni(m.sni),
-          certMode:
-            normalizeProtocol(m.protocol) === 'hysteria2' || normalizeProtocol(m.protocol) === 'trojan'
-              ? m.certPinSha256
-                ? 'pinSHA256'
-                : 'domain'
-              : undefined,
+          sni: isTlsSourceProtocol(m.protocol)
+            ? resolveTlsLinkParams(m, appData.ssl, host).serverName
+            : effectiveSni(m.sni),
+          certMode: isTlsSourceProtocol(m.protocol)
+            ? resolveTlsLinkParams(m, appData.ssl, host).certMode
+            : undefined,
+          tlsSource: isTlsSourceProtocol(m.protocol)
+            ? normalizeTlsSource(m.tlsSource)
+            : undefined,
         };
       }),
       formats: {
@@ -4492,30 +4594,16 @@ async function startServer() {
         status: processStatusFor(c),
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
-        sni:
-          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan'
-            ? effectiveHysteriaServerName({
-                host: effectiveHost(),
-                protocol: 'hysteria2',
-                port: c.port,
-                password: '',
-                remark: c.remark,
-                sni: c.sni,
-                certPinSha256: c.certPinSha256,
-                certDomain:
-                  appData.ssl?.status === 'active' && !c.certPinSha256
-                    ? appData.ssl.domain
-                    : undefined,
-              })
-            : effectiveSni(c.sni),
-        insecure:
-          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan' ? Boolean(c.certPinSha256) : true,
-        certMode:
-          normalizeProtocol(c.protocol) === 'hysteria2' || normalizeProtocol(c.protocol) === 'trojan'
-            ? c.certPinSha256
-              ? 'pinSHA256'
-              : 'domain'
-            : undefined,
+        sni: isTlsSourceProtocol(c.protocol)
+          ? resolveTlsLinkParams(c, appData.ssl, effectiveHost()).serverName
+          : effectiveSni(c.sni),
+        insecure: isTlsSourceProtocol(c.protocol)
+          ? resolveTlsLinkParams(c, appData.ssl, effectiveHost()).certMode === 'pinSHA256'
+          : true,
+        certMode: isTlsSourceProtocol(c.protocol)
+          ? resolveTlsLinkParams(c, appData.ssl, effectiveHost()).certMode
+          : undefined,
+        tlsSource: isTlsSourceProtocol(c.protocol) ? normalizeTlsSource(c.tlsSource) : undefined,
         uptimeSeconds: (() => {
           const startedAt = activeProcesses.get(c.id)?.startedAt;
           return startedAt ? Math.max(0, Math.round((Date.now() - new Date(startedAt).getTime()) / 1000)) : null;

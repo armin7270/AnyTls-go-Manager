@@ -3,6 +3,49 @@
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
 export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022';
+/** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
+export type TlsSource = 'auto' | 'panel' | 'self-signed';
+
+export interface TlsCenter {
+  realityDests: string[];
+  anytlsSnis: string[];
+}
+
+export interface TlsCenterEntry {
+  domain: string;
+  usedBy: Array<{ remark: string; protocol: ConfigProtocol; port: number }>;
+}
+
+export interface TlsSelection {
+  id: string;
+  remark: string;
+  protocol: ConfigProtocol;
+  port: number;
+  status: ConfigStatus;
+  tlsSource?: TlsSource;
+  serverName: string;
+  sniList?: string[];
+  certMode?: 'domain' | 'pinSHA256' | 'none';
+}
+
+export interface TlsCenterView {
+  panelCert: {
+    domain: string;
+    status: SslState['status'];
+    active: boolean;
+    provider: SslState['provider'];
+    acmeMethod: string;
+    issuer: string | null;
+    issuedAt: string | null;
+    expiresAt: string | null;
+    daysLeft: number | null;
+    certDomains: string[];
+    httpsPort: number | null;
+  };
+  realityDests: TlsCenterEntry[];
+  anytlsSnis: TlsCenterEntry[];
+  selections: TlsSelection[];
+}
 
 export interface TrafficPoint {
   t: string;
@@ -34,6 +77,7 @@ export interface AnyTlsConfig {
   processError: string | null;
   trafficHistory: TrafficPoint[];
   certPinSha256?: string;
+  tlsSource?: TlsSource;
   obfsPassword?: string;
   portRangeEnd?: number;
   hopIntervalSec?: number;
@@ -96,6 +140,7 @@ export interface ConfigsResponse {
   serverIp: string;
   publicHost: string;
   ssl?: SslState;
+  tlsCenter?: TlsCenter;
   binaryInstalled: boolean;
   hysteriaInstalled?: boolean;
   sshInstalled?: boolean;
@@ -116,6 +161,7 @@ export interface ConfigPayload {
   notes: string;
   tags: string[];
   groupId?: string;
+  tlsSource?: TlsSource;
   confirmProtocolChange?: boolean;
   obfsEnabled?: boolean;
   obfsPassword?: string;
@@ -156,6 +202,7 @@ export interface BulkCreatePayload {
   obfsEnabled?: boolean;
   portHopping?: boolean;
   hopIntervalSec?: number;
+  tlsSource?: TlsSource;
 }
 
 export interface BulkCreateResponse {
@@ -323,6 +370,7 @@ export interface SubInfo {
     expireAt: string | null;
     sni: string;
     certMode?: string;
+    tlsSource?: TlsSource;
   }>;
 }
 

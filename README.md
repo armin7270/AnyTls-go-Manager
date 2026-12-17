@@ -199,6 +199,33 @@ x-ui فقط سرویس پنل را ری‌استارت می‌کند و به ه�
   می‌شود و هیچ پروسسی کشته نمی‌شود.
 - گواهی IP (گزینه ۶ زیرمنوی SSL در `tip-ui`) کوتاه‌عمر است و با
   acme.sh تمدید می‌شود؛ دامنه همیشه انتخاب پایدارتر است.
+- **مرکز TLS (از 1.2.0):** بخش جدا در پنل که گواهی پنل (دامنه،
+  صادرکننده، صدور/انقضا و روزهای مانده، روش ACME و دامنه‌های گواهی)،
+  فهرست مرکزی مقصدها و SNIهای Reality و فهرست مرکزی SNIهای AnyTLS و
+  انتخاب فعلی هر کانفیگ را یک جا نشان می‌دهد. فهرست‌ها قابل ویرایش‌اند
+  و حذف یک گزینه کانفیگ‌های موجود را خراب نمی‌کند. در فرم ساخت/ویرایش/
+  گروهی، Hysteria2 و Trojan منبع TLS را از مرکز انتخاب می‌کنند:
+  **خودکار** (همان رفتار قبلی: گواهی پنل اگر SSL فعال باشد، وگرنه
+  خودامضا با pin)، **گواهی پنل** (فقط گواهی دامنه؛ بدون SSL فعال صادقانه
+  خطا می‌دهد) یا **خودامضا با pin** (همیشه خودامضا، با نام قابل انتخاب
+  از فهرست مرکزی). مقصد Reality و SNI AnyTLS هم از همان فهرست‌های
+  مرکزی انتخاب می‌شوند. انتخاب‌ها در داده کانفیگ ذخیره و در کانفیگ
+  سرور و همه خروجی‌های اشتراک اعمال می‌شوند؛ مهاجرت امن است و SSL و
+  کانفیگ‌های موجود دست نمی‌خورند.
+
+**TLS Center (since 1.2.0):** a dedicated panel section showing the
+panel certificate (domain, issuer, issued/expiry with days left, ACME
+method, certificate domains), the central editable Reality
+destination/SNI catalog and AnyTLS SNI catalog, and every config's
+current TLS/SNI selection in one place. Removing a catalog entry never
+breaks existing configs. In the create/edit/bulk forms, Hysteria2 and
+Trojan choose their TLS source from the center — **Auto** (the previous
+behaviour), **Panel certificate** only (honest failure without active
+SSL), or **Self-signed with pin** (name pickable from the central
+catalog) — and Reality destinations / AnyTLS SNIs come from the central
+catalogs. Choices are stored in the config data and applied to the
+server config and every subscription output; migration is safe and
+leaves existing SSL and configs untouched.
 
 In the panel (Settings → Domain & HTTPS) or the `tip-ui` menu (option 20),
 enter your domain to serve the panel x-ui style at
@@ -316,6 +343,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.0
+
+**مرکز TLS و گواهی** آمد: بخش جدا در پنل (ناوبری کناری و موبایل) با گواهی پنل (دامنه SSL، صادرکننده، صدور/انقضا و روزهای مانده، روش ACME، دامنه‌های گواهی)، فهرست مرکزی قابل ویرایش مقصدها و SNIهای Reality و SNIهای AnyTLS با شمارش استفاده هر گزینه، و انتخاب فعلی TLS/SNI هر کانفیگ یک جا. Hysteria2 و Trojan در فرم ساخت/ویرایش/گروهی منبع TLS را انتخاب می‌کنند: خودکار (همان رفتار قبلی)، فقط گواهی پنل (بدون SSL فعال صادقانه خطا، بدون pin کهنه در خروجی) یا خودامضا با pin (حتی با SSL فعال، با نام از فهرست مرکزی و بازسازی گواهی هنگام تغییر نام). مقصد Reality و SNI AnyTLS از فهرست‌های مرکزی انتخاب می‌شوند؛ انتخاب‌ها در داده کانفیگ ذخیره و در کانفیگ سرور و همه خروجی‌های اشتراک (لینک مستقیم، sing-box/Hiddify، Mihomo) اعمال می‌شوند. مهاجرت امن: SSL و کانفیگ و توکن اشتراک موجود دست نمی‌خورد و پیش‌فرض همان رفتار قبلی است.
 
 ## نسخه 1.1.9
 

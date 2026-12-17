@@ -16,6 +16,8 @@ import type {
   ServerStatus,
   SniProbeResult,
   SslStatusResponse,
+  TlsCenter,
+  TlsCenterView,
   SettingsUpdatePayload,
   SettingsUpdateResponse,
   SubInfo,
@@ -273,6 +275,17 @@ export const api = {
     return apiRequest('/api/settings/restart', {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
+    });
+  },
+
+  async getTlsCenter(): Promise<TlsCenterView> {
+    return apiRequest<TlsCenterView>('/api/tls-center');
+  },
+
+  async updateTlsCenter(payload: TlsCenter): Promise<TlsCenterView> {
+    return apiRequest<TlsCenterView>('/api/tls-center', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     });
   },
 

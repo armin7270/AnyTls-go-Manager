@@ -1,5 +1,36 @@
 # Changelog — تغییرات
 
+## 1.2.0 — 2026-12-18
+
+- **TLS & Certificate Center (مرکز TLS)**: a dedicated panel section
+  (sidebar + mobile bottom nav) showing the panel certificate in one
+  place — SSL domain, issuer, issued/expiry dates with days left, ACME
+  method/provider and certificate domains — next to the central,
+  editable Reality destination/SNI catalog and AnyTLS SNI catalog, each
+  entry showing how many configs use it, plus every config's current
+  TLS/SNI selection. Removing a catalog entry never breaks existing
+  configs; they keep their stored SNI.
+- Per-protocol TLS/SNI choice from the center: Hysteria2 and Trojan pick
+  a certificate source in the create/edit/bulk forms — **Auto** (the
+  exact previous behaviour: panel domain certificate when SSL is
+  active, otherwise self-signed with pin), **Panel certificate** only
+  (honest failure when domain SSL is not active, never a silent
+  self-signed fallback, stale pins are never emitted), or
+  **Self-signed with pin** (always self-signed even with active SSL;
+  the certificate name can be picked from the central AnyTLS catalog
+  and the certificate is regenerated when the name changes so the pin
+  matches). Reality destinations and AnyTLS SNIs in the forms now come
+  from the central catalogs. Choices are stored in the config data and
+  applied to the server config and every subscription output (direct
+  links, sing-box/Hiddify, Mihomo/Clash).
+- Safe migration: existing SSL state, configs, ports, passwords and
+  subscription tokens are untouched; the catalogs are seeded from the
+  presets plus destinations/SNIs already in use, and pre-1.2.0
+  Hysteria2/Trojan rows keep the historical `auto` source. New API:
+  `GET/PUT /api/tls-center` (authenticated). Panel name stays TipUI
+  with the TipsTopNetwork identity; FA/EN, dark/light, zero mobile
+  horizontal overflow.
+
 ## 1.1.9 — 2026-12-18
 
 - The panel is now named **TipUI** everywhere it shows: header, login,

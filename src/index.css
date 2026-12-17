@@ -838,3 +838,16 @@ button.badge:hover { filter: brightness(1.2); }
 
 .proto-trojan { color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); background: rgba(251, 191, 36, 0.12); }
 .proto-ss2022 { color: #34d399; border-color: rgba(52, 211, 153, 0.5); background: rgba(52, 211, 153, 0.12); }
+
+/* TLS center (1.2.0): 6-item bottom nav + catalog rows fit mobile. */
+@media (max-width: 640px) {
+  .bottom-nav button {
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.68rem;
+    line-height: 1.25;
+    padding: 7px 1px;
+    min-height: 52px;
+    border-radius: 18px;
+  }
+}

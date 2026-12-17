@@ -68,6 +68,9 @@ import type {
   ServerStatus,
   SslState,
   SslStatusResponse,
+  TlsCenter,
+  TlsCenterView,
+  TlsSource,
   SubInfo,
   UpdateCheckResponse,
   PanelUpdateState,
@@ -1189,23 +1192,86 @@ function ProtocolField({
   );
 }
 
-function PanelCertField({ ssl }: { ssl?: SslState }) {
+/** TLS center (1.2.0) certificate-source picker for Hysteria2/Trojan:
+ *  Auto (historical behaviour), panel certificate, or self-signed + pin
+ *  with a name picked from the central AnyTLS catalog. */
+function TlsSourceField({
+  ssl,
+  tlsSource,
+  setTlsSource,
+  selfSignedName,
+  setSelfSignedName,
+  anytlsSnis,
+}: {
+  ssl?: SslState;
+  tlsSource: TlsSource;
+  setTlsSource: (value: TlsSource) => void;
+  selfSignedName: string;
+  setSelfSignedName: (value: string) => void;
+  anytlsSnis?: string[];
+}) {
   const { t } = useUi();
   const active = ssl?.status === 'active' && ssl.domain;
+  const options: Array<{ id: TlsSource; label: string; hint: string }> = [
+    { id: 'auto', label: t('tlsSourceAuto'), hint: t('tlsSourceAutoHint') },
+    { id: 'panel', label: t('tlsSourcePanel'), hint: t('tlsSourcePanelHint') },
+    { id: 'self-signed', label: t('tlsSourceSelfSigned'), hint: t('tlsSourceSelfSignedHint') },
+  ];
+  const current = options.find((o) => o.id === tlsSource) || options[0];
+  const names = anytlsSnis && anytlsSnis.length ? anytlsSnis : [...SNI_PRESETS];
   return (
-    <Field label={t('fieldServerName')}>
+    <Field label={t('tlsSource')}>
       <div
-        className="rounded-xl p-3 flex flex-col gap-1"
+        className="rounded-xl p-3 flex flex-col gap-2 min-w-0"
         style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
       >
-        {active ? (
+        <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={t('tlsSource')}>
+          {options.map((o) => (
+            <button
+              key={o.id}
+              type="button"
+              role="radio"
+              aria-checked={tlsSource === o.id}
+              className={`tab-btn ${tlsSource === o.id ? 'active' : ''}`}
+              onClick={() => setTlsSource(o.id)}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        {active && tlsSource !== 'self-signed' ? (
           <span className="mono font-bold break-all" dir="ltr" style={{ textAlign: 'start' }}>
             {ssl.domain}
           </span>
         ) : null}
         <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
-          {active ? t('serverNameHint') : t('panelCertNone')}
+          {current.hint}
+          {!active && tlsSource !== 'self-signed' ? ` ${t('panelCertNone')}` : ''}
         </span>
+        {tlsSource === 'self-signed' && (
+          <span className="flex flex-col gap-2 min-w-0">
+            <span className="text-xs font-bold">{t('tlsSelfSignedName')}</span>
+            <input
+              className="input mono"
+              dir="ltr"
+              placeholder="cloudflare.com"
+              value={selfSignedName}
+              onChange={(e) => setSelfSignedName(e.target.value)}
+            />
+            <span className="flex flex-wrap gap-1.5">
+              {names.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  className={`tab-btn mono ${selfSignedName.trim().toLowerCase() === d ? 'active' : ''}`}
+                  onClick={() => setSelfSignedName(d)}
+                >
+                  {d}
+                </button>
+              ))}
+            </span>
+          </span>
+        )}
       </div>
     </Field>
   );
@@ -1283,12 +1349,14 @@ function ConfigFormModal({
   editing,
   configs,
   ssl,
+  tlsCenter,
   onClose,
   onSaved,
 }: {
   editing: AnyTlsConfig | null;
   configs: AnyTlsConfig[];
   ssl?: SslState;
+  tlsCenter?: TlsCenter;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -1319,6 +1387,10 @@ function ConfigFormModal({
       : String(Math.min((editing?.port ?? Number(port) ?? 20000) + 99, 65535)),
   );
   const [hopInterval, setHopInterval] = useState(String(editing?.hopIntervalSec ?? 30));
+  const [tlsSource, setTlsSource] = useState<TlsSource>(editing?.tlsSource ?? 'auto');
+  const [selfSignedName, setSelfSignedName] = useState(
+    editing?.tlsSource === 'self-signed' && editing?.sni ? editing.sni : '',
+  );
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
 
   const applyTemplate = (d: number, gb: number) => {
@@ -1340,6 +1412,13 @@ function ConfigFormModal({
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if ((protocol === 'anytls' || protocol === 'vless') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    if (
+      (protocol === 'hysteria2' || protocol === 'trojan') &&
+      tlsSource === 'self-signed' &&
+      selfSignedName.trim() &&
+      !HOSTNAME_RE.test(selfSignedName.trim())
+    )
+      nextErrors.sni = t('errSni');
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length) return;
 
@@ -1348,9 +1427,16 @@ function ConfigFormModal({
       protocol,
       port: portNum,
       password,
-      // Hysteria2 has no user-chosen SNI: the panel certificate domain
-      // (or the self-signed pin) is set by the server.
-      sni: protocol === 'anytls' || protocol === 'vless' ? sni.trim().toLowerCase() : '',
+      // TLS center (1.2.0): Hysteria2/Trojan carry the chosen source;
+      // a self-signed name may be picked from the central catalog.
+      sni:
+        protocol === 'anytls' || protocol === 'vless'
+          ? sni.trim().toLowerCase()
+          : (protocol === 'hysteria2' || protocol === 'trojan') && tlsSource === 'self-signed'
+            ? selfSignedName.trim().toLowerCase()
+            : '',
+      tlsSource:
+        protocol === 'hysteria2' || protocol === 'trojan' ? tlsSource : undefined,
       sniList:
         protocol === 'anytls' || (protocol === 'vless' && !editing)
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1478,11 +1564,34 @@ function ConfigFormModal({
             </span>
           </Field>
           {protocol === 'hysteria2' || protocol === 'trojan' ? (
-            <PanelCertField ssl={ssl} />
+            <TlsSourceField
+              ssl={ssl}
+              tlsSource={tlsSource}
+              setTlsSource={setTlsSource}
+              selfSignedName={selfSignedName}
+              setSelfSignedName={setSelfSignedName}
+              anytlsSnis={tlsCenter?.anytlsSnis}
+            />
           ) : protocol === 'ssh' ? (
             <SshField username={editing?.sshUsername} />
           ) : protocol === 'anytls' || protocol === 'vless' ? (
-            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} reality={protocol === 'vless'} />
+            <SniField
+              sni={sni}
+              setSni={setSni}
+              sniList={sniList}
+              setSniList={setSniList}
+              error={errors.sni}
+              presets={
+                protocol === 'vless'
+                  ? tlsCenter?.realityDests?.length
+                    ? tlsCenter.realityDests
+                    : REALITY_SNI_PRESETS
+                  : tlsCenter?.anytlsSnis?.length
+                    ? tlsCenter.anytlsSnis
+                    : undefined
+              }
+              reality={protocol === 'vless'}
+            />
           ) : null}
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
@@ -1531,10 +1640,12 @@ function ConfigFormModal({
 
 function BulkCreateModal({
   ssl,
+  tlsCenter,
   onClose,
   onSaved,
 }: {
   ssl?: SslState;
+  tlsCenter?: TlsCenter;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -1552,6 +1663,8 @@ function BulkCreateModal({
   const [portHopping, setPortHopping] = useState(true);
   const [tags, setTags] = useState('');
   const [notes, setNotes] = useState('');
+  const [tlsSource, setTlsSource] = useState<TlsSource>('auto');
+  const [selfSignedName, setSelfSignedName] = useState('');
   const [error, setError] = useState('');
   const [result, setResult] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -1576,7 +1689,14 @@ function BulkCreateModal({
         ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
-        sni: protocol === 'anytls' || protocol === 'vless' ? sni.trim().toLowerCase() : '',
+        sni:
+          protocol === 'anytls' || protocol === 'vless'
+            ? sni.trim().toLowerCase()
+            : (protocol === 'hysteria2' || protocol === 'trojan') && tlsSource === 'self-signed'
+              ? selfSignedName.trim().toLowerCase()
+              : '',
+        tlsSource:
+          protocol === 'hysteria2' || protocol === 'trojan' ? tlsSource : undefined,
         sniList:
           protocol === 'anytls'
             ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1630,11 +1750,33 @@ function BulkCreateModal({
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
           {protocol === 'hysteria2' || protocol === 'trojan' ? (
-            <PanelCertField ssl={ssl} />
+            <TlsSourceField
+              ssl={ssl}
+              tlsSource={tlsSource}
+              setTlsSource={setTlsSource}
+              selfSignedName={selfSignedName}
+              setSelfSignedName={setSelfSignedName}
+              anytlsSnis={tlsCenter?.anytlsSnis}
+            />
           ) : protocol === 'ssh' ? (
             <SshField />
           ) : protocol === 'anytls' || protocol === 'vless' ? (
-            <SniField sni={sni} setSni={setSni} sniList={protocol === 'vless' ? undefined : sniList} setSniList={protocol === 'vless' ? undefined : setSniList} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} reality={protocol === 'vless'} />
+            <SniField
+              sni={sni}
+              setSni={setSni}
+              sniList={protocol === 'vless' ? undefined : sniList}
+              setSniList={protocol === 'vless' ? undefined : setSniList}
+              presets={
+                protocol === 'vless'
+                  ? tlsCenter?.realityDests?.length
+                    ? tlsCenter.realityDests
+                    : REALITY_SNI_PRESETS
+                  : tlsCenter?.anytlsSnis?.length
+                    ? tlsCenter.anytlsSnis
+                    : undefined
+              }
+              reality={protocol === 'vless'}
+            />
           ) : null}
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
@@ -3682,6 +3824,328 @@ async function shareOrDownload(title: string, text: string, filename: string): P
   return false;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* TLS center (1.2.0): panel certificate + Reality destinations +      */
+/* AnyTLS SNIs + per-config TLS/SNI selections, in one place.          */
+/* ------------------------------------------------------------------ */
+
+function TlsCatalogCard({
+  title,
+  entries,
+  domains,
+  setDomains,
+}: {
+  title: string;
+  entries: TlsCenterView['realityDests'];
+  domains: string[];
+  setDomains: (value: string[]) => void;
+}) {
+  const { t, lang, toast } = useUi();
+  const [draft, setDraft] = useState('');
+  const usedCount = (domain: string) =>
+    entries.find((e) => e.domain === domain)?.usedBy.length || 0;
+  const add = () => {
+    const d = draft.trim().toLowerCase();
+    if (!HOSTNAME_RE.test(d)) return toast(t('tlsInvalidDomain'), 'error');
+    if (domains.includes(d)) return toast(t('tlsDuplicateDomain'), 'error');
+    if (domains.length >= 24) return toast(t('tlsCatalogFull'), 'error');
+    setDomains([...domains, d]);
+    setDraft('');
+  };
+  return (
+    <section className="card p-4 flex flex-col gap-3 min-w-0">
+      <h2 className="text-base font-bold flex items-center gap-2 min-w-0">
+        <ShieldCheck size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+        <span className="min-w-0">{title}</span>
+        <span className="badge badge-blue mono" dir="ltr">{formatNumber(domains.length, lang)}</span>
+      </h2>
+      <ul className="flex flex-col gap-1.5 min-w-0">
+        {domains.map((d) => (
+          <li
+            key={d}
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl px-3 py-2 min-w-0"
+            style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+          >
+            <span className="mono font-bold text-sm break-all min-w-0" dir="ltr" style={{ textAlign: 'start' }}>
+              {d}
+            </span>
+            <span
+              className={`badge ${usedCount(d) > 0 ? 'badge-green' : ''}`}
+              style={{ marginInlineStart: 'auto' }}
+            >
+              {usedCount(d) > 0
+                ? t('tlsUsedBy', { count: formatNumber(usedCount(d), lang) })
+                : t('tlsNotUsed')}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`${t('tlsRemove')}: ${d}`}
+              title={t('tlsRemove')}
+              onClick={() => {
+                if (domains.length <= 1) return toast(t('tlsCatalogEmpty'), 'error');
+                setDomains(domains.filter((x) => x !== d));
+              }}
+            >
+              <X size={15} />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex gap-2 min-w-0">
+        <input
+          className="input mono min-w-0"
+          dir="ltr"
+          placeholder={t('tlsDomainPlaceholder')}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              add();
+            }
+          }}
+          aria-label={t('tlsAddDomain')}
+        />
+        <button type="button" className="btn btn-sm shrink-0" onClick={add}>
+          <Plus size={15} />
+          {t('tlsAddDomain')}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function TlsCenterSection({ onOpenSettings }: { onOpenSettings: () => void }) {
+  const { t, lang, toast } = useUi();
+  const [view, setView] = useState<TlsCenterView | null>(null);
+  const [realityDests, setRealityDests] = useState<string[]>([]);
+  const [anytlsSnis, setAnytlsSnis] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const apply = useCallback((next: TlsCenterView) => {
+    setView(next);
+    setRealityDests(next.realityDests.map((e) => e.domain));
+    setAnytlsSnis(next.anytlsSnis.map((e) => e.domain));
+  }, []);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      apply(await api.getTlsCenter());
+      setError('');
+    } catch (err) {
+      setError(errorMessage(err, t) || t('tlsLoadFailed'));
+    } finally {
+      setBusy(false);
+    }
+  }, [apply, t]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const dirty =
+    view !== null &&
+    (JSON.stringify(realityDests) !== JSON.stringify(view.realityDests.map((e) => e.domain)) ||
+      JSON.stringify(anytlsSnis) !== JSON.stringify(view.anytlsSnis.map((e) => e.domain)));
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      apply(await api.updateTlsCenter({ realityDests, anytlsSnis }));
+      toast(t('tlsSaved'));
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const cert = view?.panelCert;
+  const sourceLabel = (source?: TlsSource) =>
+    source === 'panel'
+      ? t('tlsSourcePanel')
+      : source === 'self-signed'
+        ? t('tlsSourceSelfSigned')
+        : t('tlsSourceAuto');
+  const certModeLabel = (mode?: string) =>
+    mode === 'domain'
+      ? t('tlsCertModeDomain')
+      : mode === 'pinSHA256'
+        ? t('tlsCertModePin')
+        : t('tlsCertModeNone');
+
+  return (
+    <div className="flex flex-col gap-4 min-w-0">
+      <section className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1>{t('tlsCenterTitle')}</h1>
+          <p className="subtitle">{t('tlsCenterSubtitle')}</p>
+        </div>
+        <button type="button" className="btn" onClick={() => void load()} disabled={busy}>
+          <RefreshCw size={16} className={busy ? 'spin' : ''} />
+          {t('refresh')}
+        </button>
+      </section>
+
+      {error && (
+        <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--error)' }} role="alert">
+          <AlertTriangle size={18} style={{ color: 'var(--error)' }} />
+          <p className="text-sm font-semibold flex-1 min-w-0">{error}</p>
+          <button type="button" className="btn btn-sm" onClick={() => void load()}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
+
+      {!view && !error && (
+        <section className="card p-6 flex items-center gap-3">
+          <Loader2 size={18} className="spin" />
+          <span className="text-sm font-semibold">{t('loading')}</span>
+        </section>
+      )}
+
+      {view && cert && (
+        <>
+          <section className="card p-4 flex flex-col gap-3 min-w-0">
+            <h2 className="text-base font-bold flex flex-wrap items-center gap-2 min-w-0">
+              <Lock size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+              <span>{t('tlsPanelCert')}</span>
+              <span className={`badge ${cert.active ? 'badge-green' : 'badge-red'}`}>
+                {cert.active ? t('tlsCertActive') : t('tlsCertNone')}
+              </span>
+            </h2>
+            {cert.domain ? (
+              <div className="grid sm:grid-cols-2 gap-x-4 gap-y-2 text-sm min-w-0">
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('sslDomain')}: </span>
+                  <span className="mono font-bold break-all" dir="ltr">{cert.domain}</span>
+                </p>
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('sslIssuer')}: </span>
+                  <span className="break-all">{cert.issuer || '—'}</span>
+                </p>
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('sslIssued')}: </span>
+                  {formatDate(cert.issuedAt, lang)}
+                </p>
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('sslExpires')}: </span>
+                  {formatDate(cert.expiresAt, lang)}
+                  {cert.daysLeft !== null && (
+                    <span className="badge badge-blue" style={{ marginInlineStart: 6 }}>
+                      {t('sslDaysLeft', { days: formatNumber(cert.daysLeft, lang) })}
+                    </span>
+                  )}
+                </p>
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('tlsAcmeMethod')}: </span>
+                  <span className="mono break-all" dir="ltr">{cert.provider}</span>
+                  <span className="block text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+                    {cert.acmeMethod}
+                  </span>
+                </p>
+                <p className="min-w-0">
+                  <span style={{ color: 'var(--muted)' }}>{t('sslCertDomains')}: </span>
+                  <span className="mono break-all" dir="ltr">
+                    {cert.certDomains.length ? cert.certDomains.join(', ') : cert.domain}
+                  </span>
+                </p>
+              </div>
+            ) : (
+              <p className="text-sm leading-7" style={{ color: 'var(--muted)' }}>
+                {t('tlsCertNoneHint')}
+              </p>
+            )}
+            <div>
+              <button type="button" className="btn btn-sm" onClick={onOpenSettings}>
+                <Settings size={15} />
+                {t('tlsOpenSettings')}
+              </button>
+            </div>
+          </section>
+
+          <div className="grid lg:grid-cols-2 gap-4 min-w-0">
+            <TlsCatalogCard
+              title={t('tlsRealityDests')}
+              entries={view.realityDests}
+              domains={realityDests}
+              setDomains={setRealityDests}
+            />
+            <TlsCatalogCard
+              title={t('tlsAnytlsSnis')}
+              entries={view.anytlsSnis}
+              domains={anytlsSnis}
+              setDomains={setAnytlsSnis}
+            />
+          </div>
+          <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+            {t('tlsCatalogHint')}
+          </p>
+          {dirty && (
+            <button
+              type="button"
+              className="btn btn-primary w-full"
+              onClick={() => void save()}
+              disabled={saving}
+            >
+              {saving && <Loader2 size={16} className="spin" />}
+              {t('save')}
+            </button>
+          )}
+
+          <section className="card p-4 flex flex-col gap-3 min-w-0">
+            <h2 className="text-base font-bold flex items-center gap-2 min-w-0">
+              <List size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+              <span className="min-w-0">{t('tlsSelections')}</span>
+            </h2>
+            {view.selections.length === 0 ? (
+              <p className="text-sm" style={{ color: 'var(--muted)' }}>
+                {t('tlsSelectionsEmpty')}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-1.5 min-w-0">
+                {view.selections.map((sel) => (
+                  <li
+                    key={sel.id}
+                    className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl px-3 py-2 min-w-0"
+                    style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+                  >
+                    <span className="font-bold text-sm break-all min-w-0">{sel.remark}</span>
+                    <span className={`badge proto-badge proto-${sel.protocol}`}>
+                      {PROTOCOL_LABEL[sel.protocol]}
+                    </span>
+                    <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+                      :{sel.port}
+                    </span>
+                    <span className="mono text-sm break-all min-w-0" dir="ltr" style={{ textAlign: 'start' }}>
+                      {(sel.sniList && sel.sniList.length > 1
+                        ? sel.sniList.join(' · ')
+                        : sel.serverName) || '—'}
+                    </span>
+                    {sel.tlsSource && (
+                      <span
+                        className={`badge ${sel.certMode === 'domain' ? 'badge-green' : sel.certMode === 'pinSHA256' ? 'badge-blue' : 'badge-red'}`}
+                        style={{ marginInlineStart: 'auto' }}
+                      >
+                        {sourceLabel(sel.tlsSource)} · {certModeLabel(sel.certMode)}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
 function LiveLogsSection() {
   const { t, lang, toast, copyText } = useUi();
   const [entries, setEntries] = useState<LiveLogEntry[]>([]);
@@ -3910,6 +4374,7 @@ function Dashboard({
   serverIp,
   publicHost,
   binaryInstalled,
+  tlsCenter,
   loading,
   loadError,
   onReload,
@@ -3921,6 +4386,7 @@ function Dashboard({
   serverIp: string;
   publicHost: string;
   binaryInstalled: boolean;
+  tlsCenter?: TlsCenter;
   loading: boolean;
   loadError: string;
   onReload: () => Promise<void>;
@@ -3936,10 +4402,10 @@ function Dashboard({
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls') => {
     setNavSection(id);
-    if (id === 'logs') {
+    if (id === 'logs' || id === 'tls') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -3955,7 +4421,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.9';
+    : 'v1.2.0';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4145,6 +4611,10 @@ function Dashboard({
           <span className="nav-icon"><ScrollText size={18} /></span>
           {t('navLogs')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'tls' ? 'active' : ''}`} onClick={() => goSection('tls')}>
+          <span className="nav-icon"><ShieldCheck size={18} /></span>
+          {t('navTls')}
+        </button>
         <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
@@ -4239,6 +4709,8 @@ function Dashboard({
       <main className="page-wrap" id="dashboard">
         {navSection === 'logs' ? (
           <LiveLogsSection />
+        ) : navSection === 'tls' ? (
+          <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
         ) : (
           <>
         <section className="card page-head">
@@ -4584,6 +5056,10 @@ function Dashboard({
           <ScrollText size={17} />
           {t('navLogs')}
         </button>
+        <button type="button" className={navSection === 'tls' ? 'active' : ''} onClick={() => goSection('tls')}>
+          <ShieldCheck size={17} />
+          {t('navTls')}
+        </button>
         <button type="button" onClick={() => setModal({ kind: 'settings' })}>
           <Settings size={17} />
           {t('settings')}
@@ -4592,13 +5068,13 @@ function Dashboard({
 
       {/* Modals */}
       {modal?.kind === 'create' && (
-        <ConfigFormModal editing={null} configs={configs} ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
+        <ConfigFormModal editing={null} configs={configs} ssl={status?.ssl} tlsCenter={tlsCenter} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'edit' && (
-        <ConfigFormModal editing={modal.config} configs={configs} ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
+        <ConfigFormModal editing={modal.config} configs={configs} ssl={status?.ssl} tlsCenter={tlsCenter} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'bulkCreate' && (
-        <BulkCreateModal ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
+        <BulkCreateModal ssl={status?.ssl} tlsCenter={tlsCenter} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'qr' && (
         <QrShareModal
@@ -4667,6 +5143,7 @@ function PanelApp() {
   const [serverIp, setServerIp] = useState('');
   const [publicHost, setPublicHost] = useState('');
   const [binaryInstalled, setBinaryInstalled] = useState(true);
+  const [tlsCenter, setTlsCenter] = useState<TlsCenter | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
 
@@ -4681,6 +5158,7 @@ function PanelApp() {
       setServerIp(configsRes.serverIp || statusRes?.serverIp || '');
       setPublicHost(configsRes.publicHost || statusRes?.publicHost || '');
       setBinaryInstalled(configsRes.binaryInstalled ?? statusRes?.anytlsInstalled ?? true);
+      if (configsRes.tlsCenter) setTlsCenter(configsRes.tlsCenter);
       if (statusRes) setStatus(statusRes);
       setLoadError('');
     } catch (err) {
@@ -4744,6 +5222,7 @@ function PanelApp() {
           setServerIp(res.serverIp || '');
           setPublicHost(res.publicHost || '');
           setBinaryInstalled(res.binaryInstalled ?? true);
+          if (res.tlsCenter) setTlsCenter(res.tlsCenter);
         })
         .catch(() => undefined);
     }, 45000);
@@ -4795,6 +5274,7 @@ function PanelApp() {
       serverIp={serverIp}
       publicHost={publicHost}
       binaryInstalled={binaryInstalled}
+      tlsCenter={tlsCenter}
       loading={loading}
       loadError={loadError}
       onReload={loadData}

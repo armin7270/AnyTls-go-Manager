@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.9';
+export const PANEL_VERSION = '1.2.0';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -83,6 +83,278 @@ export const SNI_SCAN_CANDIDATES: string[] = [
   'www.amazon.com',
 ];
 export const SNI_SCAN_MAX_CANDIDATES = 12;
+
+// ---------------------------------------------------------------------------
+// TLS center (1.2.0): one place for the panel certificate, Reality
+// destinations and AnyTLS SNIs, plus the per-config TLS source choice for
+// Hysteria2/Trojan. Defaults reproduce the pre-1.2.0 behaviour exactly:
+// 'auto' = panel domain certificate when SSL is active, otherwise a
+// per-config self-signed certificate pinned by the client.
+// ---------------------------------------------------------------------------
+
+/** Where a Hysteria2/Trojan config gets its TLS certificate. */
+export type TlsSource = 'auto' | 'panel' | 'self-signed';
+export function normalizeTlsSource(value: unknown): TlsSource {
+  return value === 'panel' || value === 'self-signed' ? value : 'auto';
+}
+/** Protocols whose certificate source can be chosen in the TLS center. */
+export function isTlsSourceProtocol(p: unknown): boolean {
+  const v = normalizeProtocol(p);
+  return v === 'hysteria2' || v === 'trojan';
+}
+
+/** Central, user-editable catalogs shown in the TLS center. */
+export interface TlsCenter {
+  /** Reality destination/SNI candidates (real TLS 1.3 + HTTP/2 sites). */
+  realityDests: string[];
+  /** AnyTLS camouflage SNI candidates. */
+  anytlsSnis: string[];
+}
+export const TLS_CENTER_MAX = 24;
+export function defaultTlsCenter(): TlsCenter {
+  return { realityDests: [...REALITY_SNI_PRESETS], anytlsSnis: [...SNI_PRESETS] };
+}
+
+function cleanHostnameList(raw: unknown, max: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const d = item.trim().toLowerCase();
+    if (d && isValidHostname(d) && !out.includes(d)) out.push(d);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/**
+ * Normalizes stored TLS-center data (safe migration): a missing center is
+ * seeded from the presets, a stored catalog is kept as the user left it,
+ * and destinations/SNIs already used by existing configs are merged in so
+ * nothing Armin already runs disappears from the center. Configs
+ * themselves are never rewritten here.
+ */
+export function normalizeTlsCenter(
+  raw: unknown,
+  configs: Array<Pick<StoredConfig, 'protocol' | 'sni' | 'sniList'>> = [],
+): TlsCenter {
+  const stored = isPlainObject(raw) ? raw : null;
+  const realityDests = stored && Array.isArray((stored as any).realityDests)
+    ? cleanHostnameList((stored as any).realityDests, TLS_CENTER_MAX)
+    : [...REALITY_SNI_PRESETS];
+  const anytlsSnis = stored && Array.isArray((stored as any).anytlsSnis)
+    ? cleanHostnameList((stored as any).anytlsSnis, TLS_CENTER_MAX)
+    : [...SNI_PRESETS];
+  for (const cfg of configs || []) {
+    const proto = normalizeProtocol(cfg.protocol);
+    const used = [cfg.sni, ...(Array.isArray(cfg.sniList) ? cfg.sniList : [])];
+    for (const item of used) {
+      const d = typeof item === 'string' ? item.trim().toLowerCase() : '';
+      if (!d || !isValidHostname(d)) continue;
+      if (proto === 'vless' && !realityDests.includes(d) && realityDests.length < TLS_CENTER_MAX) {
+        realityDests.push(d);
+      }
+      if (proto === 'anytls' && !anytlsSnis.includes(d) && anytlsSnis.length < TLS_CENTER_MAX) {
+        anytlsSnis.push(d);
+      }
+    }
+  }
+  return { realityDests, anytlsSnis };
+}
+
+/** Validates a TLS-center catalog update from the panel UI. */
+export function validateTlsCenterInput(input: unknown): ValidationResult<TlsCenter> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object');
+  const check = (value: unknown, field: string): ValidationResult<string[]> => {
+    if (!Array.isArray(value)) return fail(`${field} must be an array of hostnames`, field);
+    if (value.length < 1 || value.length > TLS_CENTER_MAX) {
+      return fail(`${field} must contain 1 to ${TLS_CENTER_MAX} hostnames`, field);
+    }
+    const out: string[] = [];
+    for (const item of value) {
+      if (typeof item !== 'string' || !isValidHostname(item.trim().toLowerCase())) {
+        return fail(`${field} entries must be valid hostnames`, field);
+      }
+      const d = item.trim().toLowerCase();
+      if (!out.includes(d)) out.push(d);
+    }
+    return { ok: true, value: out };
+  };
+  const reality = check((input as any).realityDests, 'realityDests');
+  if (!reality.ok) return fail(reality.error || 'Invalid realityDests', reality.field);
+  const anytls = check((input as any).anytlsSnis, 'anytlsSnis');
+  if (!anytls.ok) return fail(anytls.error || 'Invalid anytlsSnis', anytls.field);
+  return { ok: true, value: { realityDests: reality.value, anytlsSnis: anytls.value } };
+}
+
+export interface TlsCenterUsage {
+  remark: string;
+  protocol: ConfigProtocol;
+  port: number;
+}
+export interface TlsCenterEntry {
+  domain: string;
+  usedBy: TlsCenterUsage[];
+}
+export interface TlsSelection {
+  id: string;
+  remark: string;
+  protocol: ConfigProtocol;
+  port: number;
+  status: ConfigStatus;
+  /** Hysteria2/Trojan only: chosen certificate source. */
+  tlsSource?: TlsSource;
+  /** Effective TLS server_name / Reality dest / AnyTLS SNI. */
+  serverName: string;
+  /** AnyTLS/Reality rotating list, when present. */
+  sniList?: string[];
+  /** Hysteria2/Trojan: how the client verifies the certificate now. */
+  certMode?: 'domain' | 'pinSHA256' | 'none';
+}
+export interface TlsCenterView {
+  panelCert: {
+    domain: string;
+    status: SslStatus;
+    active: boolean;
+    provider: SslProvider;
+    /** Human ACME method for the stored provider. */
+    acmeMethod: string;
+    issuer: string | null;
+    issuedAt: string | null;
+    expiresAt: string | null;
+    daysLeft: number | null;
+    certDomains: string[];
+    httpsPort: number | null;
+  };
+  realityDests: TlsCenterEntry[];
+  anytlsSnis: TlsCenterEntry[];
+  selections: TlsSelection[];
+}
+
+/**
+ * Resolves what a Hysteria2/Trojan config actually presents to clients
+ * under its chosen TLS source. 'auto' keeps the historical rule (pin
+ * wins while present, else the active panel domain). 'panel' never emits
+ * a pin; 'self-signed' never emits the panel domain. No secrets: the pin
+ * is the public certificate fingerprint already sent in subscriptions.
+ */
+export function resolveTlsLinkParams(
+  cfg: Pick<StoredConfig, 'protocol' | 'sni' | 'certPinSha256' | 'tlsSource'>,
+  ssl?: SslState | null,
+  host = '',
+): {
+  tlsSource: TlsSource;
+  certDomain?: string;
+  certPinSha256?: string;
+  serverName: string;
+  certMode: 'domain' | 'pinSHA256' | 'none';
+} {
+  const tlsSource = normalizeTlsSource(cfg.tlsSource);
+  const proto = normalizeProtocol(cfg.protocol);
+  const sslDomain = typeof ssl?.domain === 'string' ? ssl.domain.trim().toLowerCase() : '';
+  const sslActive = ssl?.status === 'active' && isValidHostname(sslDomain);
+  const storedSni = typeof cfg.sni === 'string' ? cfg.sni.trim().toLowerCase() : '';
+  const localName = proto === 'trojan' ? 'trojan.local' : 'hysteria2.local';
+  if (tlsSource === 'self-signed') {
+    const serverName =
+      storedSni && isValidHostname(storedSni) && storedSni !== sslDomain ? storedSni : localName;
+    return {
+      tlsSource,
+      certPinSha256: cfg.certPinSha256 || undefined,
+      serverName,
+      certMode: cfg.certPinSha256 ? 'pinSHA256' : 'none',
+    };
+  }
+  if (tlsSource === 'panel') {
+    return {
+      tlsSource,
+      certDomain: sslActive ? sslDomain : undefined,
+      serverName: sslActive ? sslDomain : storedSni && isValidHostname(storedSni) ? storedSni : '',
+      certMode: sslActive ? 'domain' : 'none',
+    };
+  }
+  if (cfg.certPinSha256) {
+    return {
+      tlsSource,
+      certPinSha256: cfg.certPinSha256,
+      serverName:
+        storedSni && isValidHostname(storedSni)
+          ? storedSni
+          : isValidHostname(host)
+            ? host.toLowerCase()
+            : localName,
+      certMode: 'pinSHA256',
+    };
+  }
+  if (sslActive) {
+    return { tlsSource, certDomain: sslDomain, serverName: sslDomain, certMode: 'domain' };
+  }
+  return {
+    tlsSource,
+    serverName: storedSni && isValidHostname(storedSni) ? storedSni : '',
+    certMode: 'none',
+  };
+}
+
+/** One-screen TLS center view: panel cert + catalogs + live selections. */
+export function buildTlsCenterView(input: {
+  ssl?: SslState | null;
+  tlsCenter?: unknown;
+  configs: StoredConfig[];
+  now?: Date;
+}): TlsCenterView {
+  const ssl = normalizeSslState(input.ssl);
+  const configs = Array.isArray(input.configs) ? input.configs : [];
+  const center = normalizeTlsCenter(input.tlsCenter, configs);
+  const method = ACME_METHODS.find((m) => m.id === ssl.provider);
+  const usageFor = (domain: string, proto: ConfigProtocol): TlsCenterUsage[] =>
+    configs
+      .filter((c) => {
+        if (normalizeProtocol(c.protocol) !== proto) return false;
+        const used = [c.sni, ...(Array.isArray(c.sniList) ? c.sniList : [])]
+          .map((d) => (typeof d === 'string' ? d.trim().toLowerCase() : ''));
+        return used.includes(domain);
+      })
+      .map((c) => ({ remark: c.remark, protocol: proto, port: c.port }));
+  const selections: TlsSelection[] = configs
+    .filter((c) => ['anytls', 'vless', 'hysteria2', 'trojan'].includes(normalizeProtocol(c.protocol)))
+    .map((c) => {
+      const proto = normalizeProtocol(c.protocol);
+      if (isTlsSourceProtocol(proto)) {
+        const resolved = resolveTlsLinkParams(c, ssl);
+        return {
+          id: c.id, remark: c.remark, protocol: proto, port: c.port, status: c.status,
+          tlsSource: resolved.tlsSource, serverName: resolved.serverName,
+          certMode: resolved.certMode,
+        };
+      }
+      const list = effectiveSniList({ sni: c.sni, sniList: c.sniList });
+      return {
+        id: c.id, remark: c.remark, protocol: proto, port: c.port, status: c.status,
+        serverName: proto === 'vless' ? (c.sni || DEFAULT_REALITY_SNI) : list[0],
+        sniList: list,
+      };
+    })
+    .sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol) || a.port - b.port);
+  return {
+    panelCert: {
+      domain: ssl.domain,
+      status: ssl.status,
+      active: ssl.status === 'active' && Boolean(ssl.domain),
+      provider: ssl.provider,
+      acmeMethod: method ? method.challenge : ssl.provider,
+      issuer: ssl.issuer ?? null,
+      issuedAt: ssl.issuedAt ?? null,
+      expiresAt: ssl.expiresAt,
+      daysLeft: sslDaysLeft(ssl.expiresAt, input.now || new Date()),
+      certDomains: ssl.certDomains || [],
+      httpsPort: ssl.httpsPort ?? null,
+    },
+    realityDests: center.realityDests.map((domain) => ({ domain, usedBy: usageFor(domain, 'vless') })),
+    anytlsSnis: center.anytlsSnis.map((domain) => ({ domain, usedBy: usageFor(domain, 'anytls') })),
+    selections,
+  };
+}
 
 /** Private/reserved IP check so the server-side scan can never be aimed
  *  at internal addresses (SSRF guard). */
@@ -255,6 +527,9 @@ export interface StoredConfig {
   processError?: string;
   /** Hysteria2 self-signed cert SHA-256 fingerprint (pinSHA256), when used. */
   certPinSha256?: string;
+  /** TLS center (1.2.0): certificate source for Hysteria2/Trojan.
+   *  Missing on pre-1.2.0 rows = 'auto' (historical behaviour). */
+  tlsSource?: TlsSource;
   /** Hysteria2 Salamander obfs password (1.1.4); absent = obfs off. */
   obfsPassword?: string;
   /** Hysteria2 port-hopping range end (port..portRangeEnd UDP); absent = off. */
@@ -314,6 +589,8 @@ export interface AppData {
   panelBackendPort?: number;
   /** Domain HTTPS state managed via Caddy (or certbot fallback). */
   ssl?: SslState;
+  /** TLS center catalogs (1.2.0); missing = seeded from presets + in-use. */
+  tlsCenter?: TlsCenter;
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -1182,6 +1459,8 @@ export interface NormalizedConfigInput {
   portHopping: boolean;
   portRangeEnd?: number;
   hopIntervalSec: number;
+  /** TLS center (1.2.0) certificate source; Hysteria2/Trojan only. */
+  tlsSource: TlsSource;
 }
 
 export function validateConfigInput(
@@ -1239,11 +1518,29 @@ export function validateConfigInput(
   // without a clean camouflage SNI the client TLS handshake is rejected
   // (Hiddify never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
+  // TLS center (1.2.0): certificate source for Hysteria2/Trojan.
+  // Missing = 'auto', the exact pre-1.2.0 behaviour.
+  let tlsSource: TlsSource = 'auto';
+  if (input.tlsSource !== undefined && input.tlsSource !== null && input.tlsSource !== '') {
+    if (!['auto', 'panel', 'self-signed'].includes(input.tlsSource as string)) {
+      return fail("tlsSource must be 'auto', 'panel' or 'self-signed'", 'tlsSource');
+    }
+    tlsSource = input.tlsSource as TlsSource;
+  }
+
   let sni = '';
-  if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022') {
-    // Hysteria2/SSH/WS/gRPC/VMess/Trojan/SS2022 have no user-chosen SNI. Any supplied value is
-    // ignored; the server always uses the panel certificate domain or
-    // the self-signed pin in outputs.
+  if (protocol === 'hysteria2' || protocol === 'trojan') {
+    // With an explicit self-signed source the user may pick the
+    // certificate name from the TLS center; panel/auto keep the
+    // historical rule (panel domain wins, supplied SNI ignored).
+    if (tlsSource === 'self-signed' && input.sni !== undefined && input.sni !== null && input.sni !== '') {
+      if (typeof input.sni !== 'string' || !isValidHostname(input.sni.trim().toLowerCase())) {
+        return fail('sni must be a valid hostname', 'sni');
+      }
+      sni = input.sni.trim().toLowerCase();
+    }
+  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022') {
+    // SSH/WS/gRPC/VMess/SS2022 have no user-chosen SNI.
     sni = '';
   } else if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
@@ -1382,7 +1679,7 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,6 +1886,9 @@ export interface LinkParams {
   certPinSha256?: string;
   /** Active panel certificate domain; wins over any stored Hysteria2 SNI. */
   certDomain?: string;
+  /** TLS center (1.2.0) chosen source; 'panel' suppresses any stale pin,
+   *  'self-signed' suppresses the panel domain in outputs. */
+  tlsSource?: TlsSource;
   obfsPassword?: string;
   portRangeEnd?: number;
   hopIntervalSec?: number;
@@ -1606,9 +1906,21 @@ export interface LinkParams {
  * even when an older stored SNI is empty or a leftover AnyTLS camouflage
  * name. With a pin, the self-signed certificate name is used.
  */
+/** Pin actually emitted: an explicit panel-cert choice never carries one. */
+export function effectiveCertPin(params: Pick<LinkParams, 'certPinSha256' | 'tlsSource'>): string | undefined {
+  return normalizeTlsSource(params.tlsSource) === 'panel' ? undefined : params.certPinSha256 || undefined;
+}
+
 export function effectiveHysteriaServerName(params: LinkParams): string {
   const certDomain = typeof params.certDomain === 'string' ? params.certDomain.trim().toLowerCase() : '';
-  if (!params.certPinSha256 && certDomain && isValidHostname(certDomain)) return certDomain;
+  if (
+    normalizeTlsSource(params.tlsSource) !== 'self-signed' &&
+    !effectiveCertPin(params) &&
+    certDomain &&
+    isValidHostname(certDomain)
+  ) {
+    return certDomain;
+  }
   const sni = typeof params.sni === 'string' ? params.sni.trim().toLowerCase() : '';
   if (sni && isValidHostname(sni)) return sni;
   return isValidHostname(params.host) ? params.host.toLowerCase() : '';
@@ -1668,8 +1980,9 @@ export function generateHysteria2Link(params: LinkParams): string {
   const serverName = effectiveHysteriaServerName(params);
   if (serverName) query.set('sni', serverName);
   query.set('alpn', 'h3');
-  if (params.certPinSha256) {
-    query.set('pinSHA256', params.certPinSha256);
+  const pin = effectiveCertPin(params);
+  if (pin) {
+    query.set('pinSHA256', pin);
     query.set('insecure', '1');
   }
   // Domain-certificate Hysteria2 is never insecure, even if an old stored
@@ -1866,7 +2179,7 @@ export function generateTrojanLink(params: LinkParams): string {
   const query = new URLSearchParams();
   const serverName = effectiveHysteriaServerName(params);
   if (serverName) query.set('sni', serverName);
-  query.set('allowInsecure', params.certPinSha256 ? '1' : '0');
+  query.set('allowInsecure', effectiveCertPin(params) ? '1' : '0');
   query.set('type', 'tcp');
   return `trojan://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
@@ -2025,7 +2338,7 @@ export function singBoxOutbounds(
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
           alpn: ['h3'],
-          insecure: Boolean(params.certPinSha256),
+          insecure: Boolean(effectiveCertPin(params)),
         },
         ...(options.hiddify
           ? {}
@@ -2095,7 +2408,7 @@ export function singBoxOutbounds(
         tls: {
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
-          insecure: Boolean(params.certPinSha256),
+          insecure: Boolean(effectiveCertPin(params)),
         },
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
@@ -2397,9 +2710,9 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `    port: ${item.port}`,
         `    password: ${yamlString(item.password)}`,
         ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
-        `    skip-cert-verify: ${item.certPinSha256 ? 'true' : 'false'}`,
+        `    skip-cert-verify: ${effectiveCertPin(item) ? 'true' : 'false'}`,
         '    alpn: [h3]',
-        ...(item.certPinSha256 ? [`    fingerprint: ${yamlString(item.certPinSha256)}`] : []),
+        ...(effectiveCertPin(item) ? [`    fingerprint: ${yamlString(effectiveCertPin(item) as string)}`] : []),
         ...(item.portRangeEnd && item.portRangeEnd > item.port
           ? [`    ports: ${yamlString(`${item.port}-${item.portRangeEnd}`)}`, `    hop-interval: ${item.hopIntervalSec || 30}`]
           : []),
@@ -2463,7 +2776,7 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `    port: ${item.port}`,
         `    password: ${yamlString(item.password)}`,
         ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
-        `    skip-cert-verify: ${item.certPinSha256 ? 'true' : 'false'}`,
+        `    skip-cert-verify: ${effectiveCertPin(item) ? 'true' : 'false'}`,
         '    udp: true',
       );
     } else if (proto === 'ss2022') {
@@ -2652,6 +2965,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       portHopping: raw.portRangeEnd ? true : raw.portHopping,
       portRangeEnd: raw.portRangeEnd,
       hopIntervalSec: raw.hopIntervalSec,
+      tlsSource: raw.tlsSource,
     },
     { passwordRequired: true, allowEmptySni: true },
   );
@@ -2704,6 +3018,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
         typeof raw.certPinSha256 === 'string' && /^[0-9a-fA-F:]{32,128}$/.test(raw.certPinSha256)
           ? raw.certPinSha256
           : undefined,
+      tlsSource: isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined,
       trafficLimitGB: v.trafficLimitGB,
       trafficUsedBytes,
       expireDays: v.expireDays,
@@ -2839,6 +3154,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
           ? (data as any).panelBackendPort
           : undefined,
       ssl: normalizeSslState((data as any).ssl),
+      tlsCenter: normalizeTlsCenter((data as any).tlsCenter, configs),
       settings,
       configs,
       auditLog,

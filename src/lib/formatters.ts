@@ -1,4 +1,10 @@
 import type { AnyTlsConfig } from '../types';
+
+/** TLS center (1.2.0): an explicit panel-certificate choice never emits
+ *  a stale self-signed pin in client outputs. */
+export function effectiveCertPin(config: Pick<AnyTlsConfig, 'certPinSha256' | 'tlsSource'>): string | undefined {
+  return config.tlsSource === 'panel' ? undefined : config.certPinSha256 || undefined;
+}
 import type { Lang } from './i18n';
 
 export function formatBytes(bytes: number): string {
@@ -180,7 +186,7 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     return `vmess://${btoa(JSON.stringify(payload))}`;
   }
   if (config.protocol === 'trojan') {
-    const q = new URLSearchParams({ type: 'tcp', allowInsecure: config.certPinSha256 ? '1' : '0' });
+    const q = new URLSearchParams({ type: 'tcp', allowInsecure: effectiveCertPin(config) ? '1' : '0' });
     if (config.sni) q.set('sni', config.sni);
     return `trojan://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
@@ -191,8 +197,8 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
     if (config.sni) query.set('sni', config.sni);
-    if (config.certPinSha256) {
-      query.set('pinSHA256', config.certPinSha256);
+    if (effectiveCertPin(config)) {
+      query.set('pinSHA256', effectiveCertPin(config) as string);
       query.set('insecure', '1');
     }
     query.set('alpn', 'h3');
@@ -294,7 +300,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
             tls: {
               enabled: true,
               ...(config.sni ? { server_name: config.sni } : {}),
-              insecure: Boolean(config.certPinSha256 || config.insecure),
+              insecure: config.tlsSource === 'panel' ? false : Boolean(effectiveCertPin(config) || config.insecure),
             },
             domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
           },
@@ -426,8 +432,8 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       `    port: ${config.port}`,
       `    password: ${yamlQuote(config.password)}`,
       ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
-      `    skip-cert-verify: ${config.certPinSha256 || config.insecure ? 'true' : 'false'}`,
-      ...(config.certPinSha256 ? [`    fingerprint: ${yamlQuote(config.certPinSha256)}`] : []),
+      `    skip-cert-verify: ${config.tlsSource !== 'panel' && (effectiveCertPin(config) || config.insecure) ? 'true' : 'false'}`,
+      ...(effectiveCertPin(config) ? [`    fingerprint: ${yamlQuote(effectiveCertPin(config) as string)}`] : []),
       ...(config.portRangeEnd && config.portRangeEnd > config.port
         ? [`    ports: ${yamlQuote(`${config.port}-${config.portRangeEnd}`)}`, `    hop-interval: ${config.hopIntervalSec || 30}`]
         : []),
