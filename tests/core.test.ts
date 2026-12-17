@@ -290,6 +290,10 @@ test('parseCoreVersion never returns v0.0.0 from the listen address', () => {
     null,
   );
   assert.equal(parseCoreVersion('anytls-server version 0.0.13'), 'v0.0.13');
+  // Panel/Hysteria2 log versions must never pose as the anytls-go core.
+  assert.equal(parseCoreVersion('[Panel] TipsTopNetwork AnyTLS Panel v1.1.1'), null);
+  assert.equal(parseCoreVersion('version 1.1.1'), null);
+  assert.equal(parseCoreVersion('hysteria version v2.14.1'), null);
   assert.equal(parseCoreVersion('listening on 127.0.0.1:8443'), null);
 });
 
@@ -695,7 +699,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.1');
+  assert.equal(PANEL_VERSION, '1.1.2');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1138,6 +1142,9 @@ test('1.1.0 protocol validation: legacy missing = anytls, bad value rejected', (
   assert.ok(legacy.ok && legacy.value.protocol === 'anytls');
   const hy2 = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 8444 });
   assert.ok(hy2.ok && hy2.value.protocol === 'hysteria2' && hy2.value.sni === '' && hy2.value.sniList.length === 0);
+  // 1.1.2: a user-supplied Hysteria2 SNI is ignored, never stored.
+  const hy2sni = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 8445, sni: 'www.amazon.com', sniList: ['www.amazon.com'] });
+  assert.ok(hy2sni.ok && hy2sni.value.sni === '' && hy2sni.value.sniList.length === 0);
   const bad = validateConfigInput({ remark: 'x', protocol: 'tuic', port: 8445, sni: 'cloudflare.com' });
   assert.ok(!bad.ok);
   assert.equal(normalizeProtocol(undefined), 'anytls');

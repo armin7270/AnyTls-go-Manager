@@ -1,5 +1,18 @@
 # Changelog — تغییرات
 
+## 1.1.2 — 2026-12-18
+
+- Hysteria2 forms no longer show an optional SNI input: a "Panel
+  certificate" section shows the active SSL domain (the Hysteria2 SNI is
+  that certificate domain; camouflage SNI scanning is AnyTLS-only), or
+  honestly says a self-signed pinSHA256 cert will be used until domain
+  SSL is enabled. The server ignores any user-supplied Hysteria2 SNI.
+- Diagnostics no longer report the panel version as the anytls-go core
+  version: only an explicitly anytls-named version is parsed, otherwise
+  it stays honestly unknown.
+- Single-protocol config cards show a prominent full-width "Add second
+  protocol to this user" button so it cannot be missed.
+
 
 ## 1.1.1 — 2026-12-18
 

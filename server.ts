@@ -1124,8 +1124,10 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       for (const rawLine of data.toString().split(/\r?\n/)) {
         const msg = maskSecret(stripAnsi(rawLine).trim(), config.password);
         if (!msg) continue;
-        const seenVersion = parseCoreVersion(msg);
-        if (seenVersion) observedCoreVersion = seenVersion;
+        if (protocol === 'anytls') {
+          const seenVersion = parseCoreVersion(msg);
+          if (seenVersion) observedCoreVersion = seenVersion;
+        }
         const level = classifyLogLevel(msg, fallback);
         addProcessLog(config.id, msg, level);
         if (level === 'error') console.error(`[AnyTLS ${config.port}] ${msg}`);

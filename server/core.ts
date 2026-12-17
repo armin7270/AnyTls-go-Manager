@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.1';
+export const PANEL_VERSION = '1.1.2';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -1133,7 +1133,12 @@ export function validateConfigInput(
   // (Hiddify never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
-  if (input.sni !== undefined && input.sni !== null) {
+  if (protocol === 'hysteria2') {
+    // 1.1.2: Hysteria2 has no user-chosen SNI. Any supplied value is
+    // ignored; the server always uses the panel certificate domain or
+    // the self-signed pin in outputs.
+    sni = '';
+  } else if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
     sni = input.sni.trim().toLowerCase();
   }
@@ -1217,7 +1222,7 @@ export function validateConfigInput(
     sniList = [...(sni ? [sni] : []), ...cleaned.filter((d) => d !== sni)].slice(0, 4);
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? (sni ? [sni] : []) : sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? [] : sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
 }
 
 // ---------------------------------------------------------------------------
@@ -2296,14 +2301,12 @@ export function filterLogEntries(entries: LogEntry[], filter: LogFilter = {}): L
  */
 export function parseCoreVersion(text: string): string | null {
   const t = String(text ?? '');
-  const named = /anytls[/\s_-]*v?(\d+)\.(\d+)\.(\d+)/i.exec(t);
-  if (named) return `v${named[1]}.${named[2]}.${named[3]}`;
-  const labelled = /\bversion[:\s]+v?(\d+)\.(\d+)\.(\d+)/i.exec(t);
-  if (labelled) return `v${labelled[1]}.${labelled[2]}.${labelled[3]}`;
-  // Bare x.y.z, but never an IP fragment (0.0.0.0, 127.0.0.1, ...).
-  const bare = /(?<![\d.])v?(\d+)\.(\d+)\.(\d+)(?![\d.])/.exec(t);
-  if (bare && !(bare[1] === '0' && bare[2] === '0' && bare[3] === '0')) {
-    return `v${bare[1]}.${bare[2]}.${bare[3]}`;
+  // Only an explicitly anytls-named version counts. A bare x.y.z in panel
+  // or Hysteria2 logs (e.g. the panel's own v1.1.1) must never be reported
+  // as the anytls-go core version; unknown stays honest.
+  const named = /anytls(?:\/|[-_\s]server(?:\s+version)?[\s:]+)v?(\d+)\.(\d+)\.(\d+)/i.exec(t);
+  if (named && !(named[1] === '0' && named[2] === '0' && named[3] === '0')) {
+    return `v${named[1]}.${named[2]}.${named[3]}`;
   }
   return null;
 }

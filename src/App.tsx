@@ -66,6 +66,7 @@ import type {
   ProcessStatus,
   RenewOptions,
   ServerStatus,
+  SslState,
   SslStatusResponse,
   SubInfo,
   UpdateCheckResponse,
@@ -1092,14 +1093,38 @@ function ProtocolField({
   );
 }
 
+function PanelCertField({ ssl }: { ssl?: SslState }) {
+  const { t } = useUi();
+  const active = ssl?.status === 'active' && ssl.domain;
+  return (
+    <Field label={t('fieldServerName')}>
+      <div
+        className="rounded-xl p-3 flex flex-col gap-1"
+        style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+      >
+        {active ? (
+          <span className="mono font-bold break-all" dir="ltr" style={{ textAlign: 'start' }}>
+            {ssl.domain}
+          </span>
+        ) : null}
+        <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+          {active ? t('serverNameHint') : t('panelCertNone')}
+        </span>
+      </div>
+    </Field>
+  );
+}
+
 function ConfigFormModal({
   editing,
   configs,
+  ssl,
   onClose,
   onSaved,
 }: {
   editing: AnyTlsConfig | null;
   configs: AnyTlsConfig[];
+  ssl?: SslState;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -1142,7 +1167,6 @@ function ConfigFormModal({
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
-    if (protocol === 'hysteria2' && sni.trim() && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length) return;
 
@@ -1151,12 +1175,12 @@ function ConfigFormModal({
       protocol,
       port: portNum,
       password,
-      sni: protocol === 'hysteria2' ? sni.trim().toLowerCase() : sni.trim().toLowerCase(),
+      // Hysteria2 has no user-chosen SNI: the panel certificate domain
+      // (or the self-signed pin) is set by the server.
+      sni: protocol === 'hysteria2' ? '' : sni.trim().toLowerCase(),
       sniList:
         protocol === 'hysteria2'
-          ? sni.trim()
-            ? [sni.trim().toLowerCase()]
-            : []
+          ? []
           : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
       trafficLimitGB: trafficNum,
       expireDays: daysNum,
@@ -1255,16 +1279,7 @@ function ConfigFormModal({
             </span>
           </Field>
           {protocol === 'hysteria2' ? (
-            <Field label={t('fieldServerName')} error={errors.sni}>
-              <input
-                className="input mono"
-                dir="ltr"
-                value={sni}
-                onChange={(e) => setSni(e.target.value)}
-                placeholder="api.example.com"
-              />
-              <span className="text-xs" style={{ color: 'var(--muted)' }}>{t('serverNameHint')}</span>
-            </Field>
+            <PanelCertField ssl={ssl} />
           ) : (
             <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
           )}
@@ -1304,9 +1319,11 @@ function ConfigFormModal({
 }
 
 function BulkCreateModal({
+  ssl,
   onClose,
   onSaved,
 }: {
+  ssl?: SslState;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -1334,7 +1351,6 @@ function BulkCreateModal({
     if (!Number.isInteger(countNum) || countNum < 1 || countNum > 500) return setError(t('errBulkCount'));
     if (!prefix.trim()) return setError(t('errBulkPrefix'));
     if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
-    if (protocol === 'hysteria2' && sni.trim() && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
     const startPortNum = startPort.trim() ? Number(startPort) : undefined;
     if (startPortNum !== undefined && (!Number.isInteger(startPortNum) || startPortNum < 1 || startPortNum > 65535))
       return setError(t('errPort'));
@@ -1398,9 +1414,7 @@ function BulkCreateModal({
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
           {protocol === 'hysteria2' ? (
-            <Field label={t('fieldServerName')}>
-              <span className="text-xs" style={{ color: 'var(--muted)' }}>{t('serverNameHint')}</span>
-            </Field>
+            <PanelCertField ssl={ssl} />
           ) : (
             <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
           )}
@@ -3144,11 +3158,13 @@ function ConfigCard({
   selected,
   onSelect,
   actions,
+  singleProtocol,
 }: {
   config: AnyTlsConfig;
   selected: boolean;
   onSelect: (id: string, checked: boolean) => void;
   actions: ConfigActions;
+  singleProtocol?: boolean;
 }) {
   const { t } = useUi();
   return (
@@ -3167,7 +3183,7 @@ function ConfigCard({
           <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
             :{config.port}
             {config.protocol === 'hysteria2'
-              ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''} · ${config.certPinSha256 ? t('certPin') : t('certDomain')}`
+              ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
               : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
@@ -3221,6 +3237,12 @@ function ConfigCard({
         {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
       </p>
 
+      {singleProtocol && (
+        <button type="button" className="btn btn-primary w-full" onClick={() => actions.onAddProtocol(config)}>
+          <Plus size={16} />
+          {t('addSecondProtocol')}
+        </button>
+      )}
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.65rem' }}>
         <ActionButtons config={config} actions={actions} />
       </div>
@@ -3553,7 +3575,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.1';
+    : 'v1.1.2';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4036,6 +4058,14 @@ function Dashboard({
                   selected={selected.has(config.id)}
                   onSelect={toggleSelect}
                   actions={actions}
+                  singleProtocol={
+                    !configs.some(
+                      (c) =>
+                        c.id !== config.id &&
+                        ((config.groupId && c.groupId === config.groupId) ||
+                          c.remark.trim().toLowerCase() === config.remark.trim().toLowerCase()),
+                    )
+                  }
                 />
               ))}
             </section>
@@ -4102,7 +4132,7 @@ function Dashboard({
                       {config.port}
                       <span style={{ color: 'var(--muted)' }}>
                         {config.protocol === 'hysteria2'
-                          ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''} · ${config.certPinSha256 ? t('certPin') : t('certDomain')}`
+                          ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
                           : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
                       </span>
                     </td>
@@ -4151,13 +4181,13 @@ function Dashboard({
 
       {/* Modals */}
       {modal?.kind === 'create' && (
-        <ConfigFormModal editing={null} configs={configs} onClose={() => setModal(null)} onSaved={onReload} />
+        <ConfigFormModal editing={null} configs={configs} ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'edit' && (
-        <ConfigFormModal editing={modal.config} configs={configs} onClose={() => setModal(null)} onSaved={onReload} />
+        <ConfigFormModal editing={modal.config} configs={configs} ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'bulkCreate' && (
-        <BulkCreateModal onClose={() => setModal(null)} onSaved={onReload} />
+        <BulkCreateModal ssl={status?.ssl} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'qr' && (
         <QrShareModal
