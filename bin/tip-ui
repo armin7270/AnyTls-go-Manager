@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.0.9"
+TIP_UI_VERSION="1.1.0"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -68,7 +68,7 @@ EN=(
  [reset_settings]="Reset panel settings" [set_port]="Change panel port"
  [view_settings]="View current settings & panel link"
  [start]="Start panel" [stop]="Stop panel" [restart]="Restart panel & processes"
- [restart_tunnels]="Restart AnyTLS processes only" [status]="Panel & process status"
+ [restart_tunnels]="Restart tunnel processes only (AnyTLS/Hysteria2)" [status]="Panel & process status"
  [logs]="Logs management" [enable]="Enable autostart" [disable]="Disable autostart"
  [ssl]="SSL & domain management (HTTPS)" [ssl_cf]="SSL certificate via Cloudflare DNS"
  [iplimit]="IP limit & Fail2ban" [firewall]="Firewall management (ufw)"
@@ -118,6 +118,7 @@ if (op === "getNested") {
   out(cur === null || cur === undefined ? "" : typeof cur === "object" ? JSON.stringify(cur) : cur); process.exit(0);
 }
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
+if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
 if (op === "setPort") data.panelPort = parseInt(process.env.TIP_VALUE, 10);
 else if (op === "setBasePath") data.panelBasePath = process.env.TIP_VALUE || "";
@@ -565,8 +566,9 @@ restart_tunnels() {
   local main_pid kids=""
   main_pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value 2>/dev/null || echo 0)"
   if [ -n "$main_pid" ] && [ "$main_pid" != "0" ]; then
-    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true)"
+    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true) $(pgrep -P "$main_pid" -x hysteria 2>/dev/null || true)"
   fi
+  kids="$(echo "$kids" | tr -s " " | sed "s/^ //;s/ $//")"
   if [ -z "$kids" ]; then
     echo -e "${YELLOW}$(fa_en "پروسس AnyTLS فرزند پنل پیدا نشد؛ ری‌استارت کامل پنل را بزنید (گزینه ۱۴)." "No panel-owned AnyTLS processes found; use full panel restart (option 14).")${NC}"; pause; return 0
   fi
@@ -583,14 +585,17 @@ show_status() {
   echo " - $(t panel_url): $(panel_url)"
   echo " - $(fa_en "سرویس" "Service"): $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive) / $(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || echo disabled)"
   echo " - SSL: $(effective_ssl_domain) [$(effective_ssl_status)]"
+  echo " - AnyTLS core: $(command -v anytls-server >/dev/null 2>&1 && echo installed || echo missing)"
+  echo " - Hysteria2 core: $(hysteria version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo missing)"
   echo ""
   systemctl status "$SERVICE_NAME" --no-pager -l 2>/dev/null | head -20 || true
   echo ""
   echo -e "${BOLD}$(fa_en "پورت‌های در حال گوش‌دادن" "Listening ports"):${NC}"
-  ss -lntp 2>/dev/null | grep -E "anytls|node|:$(panel_port) " || echo "-"
+  ss -lntp 2>/dev/null | grep -E "anytls|node|:$(panel_port) " || true
+  ss -lnup 2>/dev/null | grep -E "hysteria" || echo "-"
   echo ""
   echo -e "${BOLD}$(fa_en "پروسس‌ها (رمز ماسک شده)" "Processes (passwords masked)"):${NC}"
-  ps aux 2>/dev/null | grep -E "anytls-server|dist/server.cjs" | grep -v grep \
+  ps aux 2>/dev/null | grep -E "anytls-server|hysteria|dist/server.cjs" | grep -v grep \
     | sed -E 's/(-p )[^ ]+/\1******/g' || echo "-"
   pause
 }
@@ -958,7 +963,7 @@ ssl_menu() {
     echo "  6. $(fa_en "گرفتن SSL برای IP سرور (کوتاه‌عمر، acme.sh)" "Get SSL for server IP (short-lived, acme.sh)")"
     echo "  7. $(fa_en "گرفتن SSL دامنه با certbot+nginx — ACME HTTP-01 (جایگزین Caddy)" "Get domain SSL with certbot+nginx — ACME HTTP-01 (Caddy fallback)")"
     echo "  0. $(fa_en "برگشت" "Back")"
-    local c=""; read -r -p "$(t select) [0-7]: " c || return 0
+    local c=""; read -r -p "$(t select) [0-8]: " c || return 0
     case "$c" in
       1) ssl_domain_setup ;; 2) ssl_remove ;; 3) ssl_renew ;; 4) ssl_status ;;
       5) echo "domain: $(effective_ssl_domain)"; echo "--- ${CADDY_SITE}"; cat "$CADDY_SITE" 2>/dev/null || echo "-"; pause ;;
@@ -1050,6 +1055,7 @@ firewall_menu() {
     echo "  5. $(fa_en "فعال‌کردن فایروال" "Enable firewall")"
     echo "  6. $(fa_en "غیرفعال‌کردن فایروال" "Disable firewall")"
     echo "  7. $(fa_en "وضعیت فایروال" "Firewall status")"
+    echo "  8. $(fa_en "بازکردن پورت‌های UDP کانفیگ‌های Hysteria2" "Open UDP ports of Hysteria2 configs")"
     echo "  0. $(fa_en "برگشت" "Back")"
     local c="" ports="" num=""
     read -r -p "$(t select) [0-7]: " c || return 0
@@ -1077,6 +1083,14 @@ firewall_menu() {
         ufw --force enable; ufw status verbose; pause ;;
       6) confirm "$(fa_en "فایروال غیرفعال شود؟" "Disable firewall?") [y/N]" && ufw disable || true; pause ;;
       7) ufw status verbose 2>/dev/null || echo "-"; pause ;;
+      8)
+        ports="$(cfg_node hy2ports 2>/dev/null || true)"
+        if [ -z "$ports" ]; then echo -e "${YELLOW}$(fa_en "کانفیگ Hysteria2 پیدا نشد." "No Hysteria2 configs found.")${NC}"; pause
+        elif confirm "$(fa_en "پورت‌های UDP باز شوند؟" "Open UDP ports?") ${ports} [y/N]"; then
+          for p in $ports; do ufw allow "${p}/udp"; done
+          echo -e "${YELLOW}$(fa_en "در فایروال پنل ارائه‌دهنده هم همین پورت‌های UDP را باز کنید." "Also open these UDP ports in the provider firewall.")${NC}"
+          pause
+        else pause; fi ;;
       0) return 0 ;;
       *) echo -e "${RED}$(t invalid)${NC}" ;;
     esac

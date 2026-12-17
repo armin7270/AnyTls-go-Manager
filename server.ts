@@ -15,6 +15,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import net from 'net';
+import dgram from 'dgram';
 import crypto from 'crypto';
 import dns from 'dns';
 import tls from 'tls';
@@ -32,11 +33,18 @@ import {
   isExpired,
   daysRemaining,
   generateAnyTlsLink,
+  generateDirectLink,
+  generateHysteria2Link,
+  buildHysteria2ServerYaml,
+  normalizeProtocol,
+  HYSTERIA_VERSION,
+  type ConfigProtocol,
   generateSingBox,
   generateSingBoxFull,
   generateHiddifySingBox,
   generateClash,
   parseNftCounters,
+  parseNftCountersByKey,
   counterDelta,
   validateBackup,
   isValidHost,
@@ -344,6 +352,12 @@ function normalizeData(data: AppData): boolean {
   }
 
   for (const cfg of d.configs as StoredConfig[]) {
+    // 1.1.0 migration: pre-multi-protocol rows are AnyTLS, untouched.
+    const proto = normalizeProtocol((cfg as any).protocol);
+    if ((cfg as any).protocol !== proto) {
+      cfg.protocol = proto;
+      changed = true;
+    }
     if (!Array.isArray(cfg.tags)) {
       cfg.tags = [];
       changed = true;
@@ -356,7 +370,7 @@ function normalizeData(data: AppData): boolean {
       cfg.notes = '';
       changed = true;
     }
-    if (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni) {
+    if (cfg.protocol !== 'hysteria2' && (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni)) {
       // 1.0.2 migration: legacy configs without a clean SNI could never
       // connect in Hiddify (self-signed cert). Give them the clean default;
       // password/port/subscription token stay untouched and the running
@@ -629,6 +643,32 @@ function getAnyTlsBinaryPath(): string | null {
   return null;
 }
 
+function getHysteriaBinaryPath(): string | null {
+  const candidates = [
+    process.env.HYSTERIA_BINARY || '',
+    '/usr/local/bin/hysteria',
+    '/usr/bin/hysteria',
+    '/opt/anytls-panel/hysteria',
+    '/opt/anytls-panel/bin/hysteria',
+    path.join(process.cwd(), 'hysteria'),
+    path.join(process.cwd(), 'bin', 'hysteria'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'hysteria');
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {}
+  }
+  return null;
+}
+
 function maskSecret(text: string, secret: string): string {
   if (!secret) return text;
   return text.split(secret).join('******');
@@ -669,7 +709,31 @@ function isPortOccupied(port: number): Promise<boolean> {
   });
 }
 
-function checkPortListening(port: number): Promise<{ isListening: boolean; details: string }> {
+function isUdpPortOccupied(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4');
+    sock.once('error', (err: any) => {
+      try { sock.close(); } catch {}
+      resolve(Boolean(err && err.code === 'EADDRINUSE'));
+    });
+    sock.bind(port, '0.0.0.0', () => {
+      sock.close(() => resolve(false));
+    });
+  });
+}
+
+function checkPortListening(
+  port: number,
+  protocol: ConfigProtocol = 'anytls',
+): Promise<{ isListening: boolean; details: string }> {
+  if (protocol === 'hysteria2') {
+    // UDP has no connect handshake; the panel-owned process state is the
+    // honest signal (checked by callers via processStatusFor).
+    return isUdpPortOccupied(port).then((occupied) => ({
+      isListening: occupied,
+      details: occupied ? `UDP ${port} is bound` : `UDP ${port} is free`,
+    }));
+  }
   return new Promise((resolve) => {
     const client = new net.Socket();
     client.setTimeout(500);
@@ -718,21 +782,23 @@ function commandExists(cmd: string): boolean {
   return false;
 }
 
-async function ufwAllow(port: number): Promise<void> {
+async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
   if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
   try {
-    await execFileAsync('ufw', ['allow', `${port}/tcp`], 10000);
+    await execFileAsync('ufw', ['allow', `${port}/${proto}`], 10000);
   } catch (err: any) {
-    console.warn(`[Panel] ufw allow ${port}/tcp failed: ${err.message}`);
+    console.warn(`[Panel] ufw allow ${port}/${proto} failed: ${err.message}`);
   }
 }
 
-async function ufwDelete(port: number): Promise<void> {
+async function ufwDelete(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
   if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
   try {
-    await execFileAsync('ufw', ['delete', 'allow', `${port}/tcp`], 10000);
+    await execFileAsync('ufw', ['delete', 'allow', `${port}/${proto}`], 10000);
   } catch (err: any) {
-    console.warn(`[Panel] ufw delete allow ${port}/tcp failed: ${err.message}`);
+    console.warn(`[Panel] ufw delete allow ${port}/${proto} failed: ${err.message}`);
   }
 }
 
@@ -784,6 +850,71 @@ async function waitPortFree(port: number, timeoutMs = 2500): Promise<boolean> {
   return !(await isPortOccupied(port));
 }
 
+
+/** Domain certificate files if the panel SSL domain cert is on disk. */
+function findDomainCert(): { cert: string; key: string; domain: string } | null {
+  const domain = (appData.ssl?.domain || '').trim().toLowerCase();
+  if (!domain || appData.ssl?.status !== 'active') return null;
+  const candidates: Array<[string, string]> = [
+    [`/etc/letsencrypt/live/${domain}/fullchain.pem`, `/etc/letsencrypt/live/${domain}/privkey.pem`],
+  ];
+  // Caddy storage: <data>/caddy/certificates/<issuer>/<domain>/<domain>.crt|.key
+  const caddyRoots = [
+    process.env.XDG_DATA_HOME ? path.join(process.env.XDG_DATA_HOME, 'caddy') : '',
+    '/var/lib/caddy/.local/share/caddy',
+    '/root/.local/share/caddy',
+    path.join(os.homedir(), '.local/share/caddy'),
+  ].filter(Boolean);
+  for (const root of caddyRoots) {
+    const base = path.join(root, 'certificates');
+    try {
+      for (const issuer of fs.readdirSync(base)) {
+        candidates.push([
+          path.join(base, issuer, domain, `${domain}.crt`),
+          path.join(base, issuer, domain, `${domain}.key`),
+        ]);
+      }
+    } catch {}
+  }
+  for (const [cert, key] of candidates) {
+    try {
+      if (fs.existsSync(cert) && fs.existsSync(key)) return { cert, key, domain };
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Self-signed cert for a Hysteria2 config (no active domain cert).
+ * Returns cert/key paths and the SHA-256 fingerprint for pinSHA256.
+ */
+async function ensureHysteria2SelfSigned(
+  config: StoredConfig,
+): Promise<{ cert: string; key: string; pin: string }> {
+  const dir = path.join(DATA_DIR, 'hysteria2', config.id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const cert = path.join(dir, 'cert.pem');
+  const key = path.join(dir, 'key.pem');
+  const serverName =
+    config.sni && /^[a-z0-9.-]+$/i.test(config.sni) ? config.sni : 'hysteria2.local';
+  if (!fs.existsSync(cert) || !fs.existsSync(key)) {
+    await execFileAsync(
+      'openssl',
+      [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', key, '-out', cert, '-days', '3650',
+        '-subj', `/CN=${serverName}`,
+        '-addext', `subjectAltName=DNS:${serverName}`,
+      ],
+      30000,
+    );
+    try { fs.chmodSync(key, 0o600); fs.chmodSync(cert, 0o644); } catch {}
+  }
+  const x509 = new crypto.X509Certificate(fs.readFileSync(cert));
+  const pin = x509.fingerprint256.replace(/:/g, '').toLowerCase();
+  return { cert, key, pin };
+}
+
 async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   const existing = activeProcesses.get(config.id);
   const keepAlive = existing?.keepAlive ?? true;
@@ -813,10 +944,14 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     return false;
   }
 
-  const binaryPath = getAnyTlsBinaryPath();
+  const protocol = normalizeProtocol(config.protocol);
+  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : getAnyTlsBinaryPath();
   if (!binaryPath) {
     info.status = 'failed';
-    info.error = 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
+    info.error =
+      protocol === 'hysteria2'
+        ? 'hysteria binary not found. Run the panel update (install.sh) on the server to install Hysteria2.'
+        : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark}, Port: ${config.port})`);
@@ -824,12 +959,14 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   }
 
   // Never kill a foreign occupant: report and back off instead.
-  if (await isPortOccupied(config.port)) {
+  const occupied =
+    protocol === 'hysteria2' ? await isUdpPortOccupied(config.port) : await isPortOccupied(config.port);
+  if (occupied) {
     info.status = 'failed';
     info.error =
       config.port === 443 && (appData.ssl?.domain || detectManagedProxyDomain())
         ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in Hiddify. The panel did not kill any process.'
-        : `Port ${config.port} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
+        : `Port ${config.port}/${protocol === 'hysteria2' ? 'udp' : 'tcp'} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
@@ -837,14 +974,56 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   }
 
   try {
-    await ufwAllow(config.port);
-    addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
-    console.log(`[AnyTLS] Spawning ${binaryPath} -l 0.0.0.0:${config.port} for "${config.remark}"`);
-
-    const child = spawn(binaryPath, ['-l', `0.0.0.0:${config.port}`, '-p', config.password], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: false,
-    });
+    await ufwAllow(config.port, protocol);
+    let child: ReturnType<typeof spawn>;
+    if (protocol === 'hysteria2') {
+      // Certificate: active panel domain cert when the server_name matches
+      // it (or is empty); otherwise a per-config self-signed cert + pin.
+      const domainCert = findDomainCert();
+      let certFile: string;
+      let keyFile: string;
+      if (domainCert && (!config.sni || config.sni === domainCert.domain)) {
+        certFile = domainCert.cert;
+        keyFile = domainCert.key;
+        if (!config.sni) config.sni = domainCert.domain;
+        if (config.certPinSha256) {
+          config.certPinSha256 = undefined;
+          saveData(appData);
+        }
+        addProcessLog(config.id, `Using panel domain certificate for ${domainCert.domain}`);
+      } else {
+        const selfSigned = await ensureHysteria2SelfSigned(config);
+        certFile = selfSigned.cert;
+        keyFile = selfSigned.key;
+        if (config.certPinSha256 !== selfSigned.pin) {
+          config.certPinSha256 = selfSigned.pin;
+          saveData(appData);
+        }
+        if (!config.sni) config.sni = 'hysteria2.local';
+        addProcessLog(config.id, 'Using self-signed certificate (clients pin it via pinSHA256)');
+      }
+      const yamlPath = path.join(DATA_DIR, 'hysteria2', `${config.id}.yaml`);
+      fs.mkdirSync(path.dirname(yamlPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        yamlPath,
+        buildHysteria2ServerYaml({ port: config.port, password: config.password, certFile, keyFile }),
+        { mode: 0o600 },
+      );
+      try { fs.chmodSync(yamlPath, 0o600); } catch {}
+      addProcessLog(config.id, `Starting: ${binaryPath} server -c ${yamlPath} (UDP ${config.port})`);
+      console.log(`[Hysteria2] Spawning ${binaryPath} server for "${config.remark}" on UDP ${config.port}`);
+      child = spawn(binaryPath, ['--disable-update-check', 'server', '-c', yamlPath], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+      });
+    } else {
+      addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
+      console.log(`[AnyTLS] Spawning ${binaryPath} -l 0.0.0.0:${config.port} for "${config.remark}"`);
+      child = spawn(binaryPath, ['-l', `0.0.0.0:${config.port}`, '-p', config.password], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+      });
+    }
 
     info.process = child;
     info.pid = child.pid;
@@ -852,11 +1031,11 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     info.error = '';
     info.startedAt = new Date().toISOString();
     info.keepAlive = true;
-    addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on 0.0.0.0:${config.port}`);
+    addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on ${protocol === 'hysteria2' ? 'UDP' : '0.0.0.0'}:${config.port}`);
     setConfigProcessError(config.id, '');
 
     setTimeout(async () => {
-      const check = await checkPortListening(config.port);
+      const check = await checkPortListening(config.port, protocol);
       if (check.isListening) {
         addProcessLog(config.id, `Port ${config.port} confirmed listening: ${check.details}`);
       } else if (info.status === 'running') {
@@ -1041,45 +1220,49 @@ async function ensureNftSetup(): Promise<boolean> {
   }
 }
 
-async function nftExistingCounterPorts(): Promise<Set<number>> {
-  const ports = new Set<number>();
+async function nftExistingCounterKeys(): Promise<Set<string>> {
+  const keys = new Set<string>();
   try {
     const out = await nftExec(['-j', 'list', 'counters', 'table', 'inet', 'anytls_panel']);
-    for (const port of Object.keys(parseNftCounters(out))) ports.add(Number(port));
+    for (const key of Object.keys(parseNftCountersByKey(out))) keys.add(key);
   } catch {}
-  return ports;
+  return keys;
 }
+const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : 'anytls');
 
-async function nftAddConfigRules(port: number): Promise<void> {
+async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
   if (!appData.settings.trafficAccounting) return;
   if (!(await ensureNftSetup())) return;
-  const existing = await nftExistingCounterPorts();
+  const existing = await nftExistingCounterKeys();
+  const prefix = nftCounterPrefix(protocol);
+  const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
   try {
-    if (!existing.has(port)) {
-      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `anytls_in_${port}`]);
-      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `anytls_out_${port}`]);
+    if (!existing.has(`${protocol}:${port}`)) {
+      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `${prefix}_in_${port}`]);
+      await nftExec(['add', 'counter', 'inet', 'anytls_panel', `${prefix}_out_${port}`]);
       await nftExec([
         'add', 'rule', 'inet', 'anytls_panel', 'input',
-        'tcp', 'dport', String(port), 'counter', 'name', `anytls_in_${port}`,
+        l4, 'dport', String(port), 'counter', 'name', `${prefix}_in_${port}`,
       ]);
       await nftExec([
         'add', 'rule', 'inet', 'anytls_panel', 'output',
-        'tcp', 'sport', String(port), 'counter', 'name', `anytls_out_${port}`,
+        l4, 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`,
       ]);
     }
   } catch (err: any) {
     const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
-    setTrafficError(`nft rule creation failed for port ${port}: ${detail}`);
+    setTrafficError(`nft rule creation failed for port ${port}/${l4}: ${detail}`);
   }
 }
 
-async function nftRemoveConfigRules(port: number): Promise<void> {
+async function nftRemoveConfigRules(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
+  const prefix = nftCounterPrefix(protocol);
   if (os.platform() !== 'linux' || !nftBinary()) return;
   try {
     for (const chain of ['input', 'output'] as const) {
       const out = await nftExec(['-a', 'list', 'chain', 'inet', 'anytls_panel', chain]);
       for (const line of out.split('\n')) {
-        if (line.includes(`anytls_${chain === 'input' ? 'in' : 'out'}_${port}`)) {
+        if (line.includes(`${prefix}_${chain === 'input' ? 'in' : 'out'}_${port}`)) {
           const m = /# handle (\d+)/.exec(line);
           if (m) {
             await nftExec(['delete', 'rule', 'inet', 'anytls_panel', chain, 'handle', m[1]]);
@@ -1087,8 +1270,8 @@ async function nftRemoveConfigRules(port: number): Promise<void> {
         }
       }
     }
-    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `anytls_in_${port}`]).catch(() => {});
-    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `anytls_out_${port}`]).catch(() => {});
+    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `${prefix}_in_${port}`]).catch(() => {});
+    await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `${prefix}_out_${port}`]).catch(() => {});
   } catch {
     // Table may not exist (accounting was never enabled); nothing to remove.
   }
@@ -1109,17 +1292,17 @@ async function syncTrafficCounters(): Promise<void> {
 
   // Make sure rules exist for every active config.
   for (const cfg of appData.configs) {
-    if (cfg.status === 'active') await nftAddConfigRules(cfg.port);
+    if (cfg.status === 'active') await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
   }
 
-  let counters: Record<number, number>;
+  let counters: Record<string, number>;
   try {
     const out = await nftExec(['-j', 'list', 'counters', 'table', 'inet', 'anytls_panel']);
-    counters = parseNftCounters(out);
+    counters = parseNftCountersByKey(out);
   } catch {
     try {
       const out = await nftExec(['list', 'counters', 'table', 'inet', 'anytls_panel']);
-      counters = parseNftCounters(out);
+      counters = parseNftCountersByKey(out);
     } catch (err: any) {
       const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
       setTrafficError(`nft counter read failed: ${detail}`);
@@ -1130,7 +1313,7 @@ async function syncTrafficCounters(): Promise<void> {
   let changed = false;
   const nowIso = new Date().toISOString();
   for (const cfg of appData.configs) {
-    const current = counters[cfg.port];
+    const current = counters[`${normalizeProtocol(cfg.protocol)}:${cfg.port}`];
     if (current === undefined) continue;
     const delta = counterDelta(current, cfg.lastCounterBytes);
     if (delta > 0) {
@@ -1164,7 +1347,7 @@ async function expireOverdueConfigs(): Promise<void> {
       cfg.status = 'expired';
       changed = true;
       await stopAnyTlsServer(cfg.id);
-      await nftRemoveConfigRules(cfg.port);
+      await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
     }
   }
   if (changed) saveData(appData);
@@ -1287,17 +1470,30 @@ function validateNewAdminPassword(password: unknown): string | null {
 // Config helpers
 // ---------------------------------------------------------------------------
 
-function portConflict(port: number, excludeId?: string): string | null {
-  if (port === appData.panelPort) return `Port ${port} is used by the panel itself`;
-  const sslDomain = appData.ssl?.domain || detectManagedProxyDomain();
-  if (sslDomain && sslReservedPorts(appData.ssl?.httpsPort || appData.panelPort).includes(port)) {
-    return sslPortConflictMessage([{ remark: 'new config', port }]);
+function portConflict(
+  port: number,
+  excludeId?: string,
+  protocol: ConfigProtocol = 'anytls',
+): string | null {
+  const l4 = protocol === 'hysteria2' ? 'udp' : 'tcp';
+  if (protocol === 'anytls' && port === appData.panelPort) {
+    return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
   }
-  if (appData.panelBackendPort && port === appData.panelBackendPort) {
-    return `Port ${port} is the internal panel backend port`;
+  // Domain HTTPS owns 80/443 (and its panel HTTPS port). Caddy also serves
+  // HTTP/3 on UDP 443, so Hysteria2 cannot take 443 while SSL is active.
+  const sslActive = appData.ssl?.status === 'active' || appData.ssl?.status === 'pending';
+  if (sslActive) {
+    const reserved = protocol === 'hysteria2' ? [443] : sslReservedPorts(appData.ssl?.httpsPort);
+    if (reserved.includes(port)) {
+      return `Port ${port}/${l4} is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page. Choose a free port such as 8443.`;
+    }
   }
-  const other = appData.configs.find((c) => c.port === port && c.id !== excludeId);
-  if (other) return `Port ${port} is already assigned to config "${other.remark}"`;
+  const other = appData.configs.find(
+    (c) => c.id !== excludeId && c.port === port && normalizeProtocol(c.protocol) === protocol,
+  );
+  if (other) {
+    return `Port ${port}/${l4} is already used by config "${other.remark}".`;
+  }
   return null;
 }
 
@@ -1309,6 +1505,7 @@ function createStoredConfig(
   return {
     id: 'cfg-' + crypto.randomBytes(6).toString('hex'),
     remark: v.remark,
+    protocol: v.protocol,
     port: v.port,
     password: v.password || crypto.randomBytes(16).toString('base64url'),
     sni: v.sni,
@@ -1377,7 +1574,7 @@ async function activateConfig(cfg: StoredConfig): Promise<void> {
   cfg.status = 'active';
   const proc = activeProcesses.get(cfg.id);
   if (proc) proc.keepAlive = true;
-  await nftAddConfigRules(cfg.port);
+  await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
   await startAnyTlsServer(cfg);
 }
 
@@ -1387,15 +1584,15 @@ async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired
   if (proc) proc.keepAlive = false;
   await syncTrafficCounters().catch(() => {});
   await stopAnyTlsServer(cfg.id);
-  await nftRemoveConfigRules(cfg.port);
+  await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
 }
 
 async function deleteConfig(cfg: StoredConfig): Promise<void> {
   await syncTrafficCounters().catch(() => {});
   await stopAnyTlsServer(cfg.id);
   activeProcesses.delete(cfg.id);
-  await nftRemoveConfigRules(cfg.port);
-  await ufwDelete(cfg.port);
+  await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+  await ufwDelete(cfg.port, normalizeProtocol(cfg.protocol));
   appData.configs = appData.configs.filter((c) => c.id !== cfg.id);
 }
 
@@ -1502,6 +1699,28 @@ function getAnytlsVersion(): Promise<string> {
     }
   })();
   return anytlsVersionPromise;
+}
+
+let cachedHysteriaVersion: string | null = null;
+async function getHysteriaVersion(): Promise<string> {
+  if (cachedHysteriaVersion) return cachedHysteriaVersion;
+  const binaryPath = getHysteriaBinaryPath();
+  if (!binaryPath) return 'unknown';
+  try {
+    const { stdout, stderr } = await execFileAsync(binaryPath, ['version'], 3000);
+    const m = /v\d+\.\d+\.\d+/.exec(`${stdout}\n${stderr}`);
+    if (m) {
+      cachedHysteriaVersion = m[0];
+      return m[0];
+    }
+  } catch (err: any) {
+    const m = /v\d+\.\d+\.\d+/.exec(`${err.stdout || ''}\n${err.stderr || ''}`);
+    if (m) {
+      cachedHysteriaVersion = m[0];
+      return m[0];
+    }
+  }
+  return 'unknown';
 }
 
 // ---------------------------------------------------------------------------
@@ -2731,6 +2950,7 @@ async function startServer() {
       panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
+      hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
     });
   });
 
@@ -2740,7 +2960,7 @@ async function startServer() {
       res.status(400).json({ error: validated.error, field: validated.field });
       return;
     }
-    const conflict = portConflict(validated.value.port);
+    const conflict = portConflict(validated.value.port, undefined, validated.value.protocol);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
@@ -2749,7 +2969,7 @@ async function startServer() {
     appData.configs.unshift(config);
     addAudit(appData, 'config.create', `${config.remark} port ${config.port}`);
     saveData(appData);
-    await nftAddConfigRules(config.port);
+    await nftAddConfigRules(config.port, normalizeProtocol(config.protocol));
     await startAnyTlsServer(config);
     res.json({ success: true, config: toAdminConfig(config) });
   });
@@ -2778,6 +2998,7 @@ async function startServer() {
     // Validate the shared fields once with a dummy remark/port.
     const shared = validateConfigInput({
       remark: remarkPrefix.trim(),
+      protocol: body.protocol,
       port: firstPort,
       sni: body.sni,
       sniList: body.sniList,
@@ -2796,7 +3017,7 @@ async function startServer() {
     const skipped: { port: number; reason: string }[] = [];
     let port = firstPort;
     while (created.length < count && port <= 65535) {
-      const conflict = portConflict(port);
+      const conflict = portConflict(port, undefined, shared.value.protocol);
       if (conflict) {
         skipped.push({ port, reason: conflict });
         port++;
@@ -2822,7 +3043,7 @@ async function startServer() {
     addAudit(appData, 'config.bulk-create', `${created.length} configs from prefix "${remarkPrefix.trim()}"`);
     saveData(appData);
     for (const config of created) {
-      await nftAddConfigRules(config.port);
+      await nftAddConfigRules(config.port, normalizeProtocol(config.protocol));
       await startAnyTlsServer(config);
     }
     res.json({ success: true, created: created.map(toAdminConfig), skipped });
@@ -2892,6 +3113,7 @@ async function startServer() {
     const body = req.body || {};
     const merged = {
       remark: body.remark !== undefined ? body.remark : cfg.remark,
+      protocol: body.protocol !== undefined ? body.protocol : normalizeProtocol(cfg.protocol),
       port: body.port !== undefined ? body.port : cfg.port,
       password: body.password !== undefined && body.password !== '' ? body.password : cfg.password,
       sni: body.sni !== undefined ? body.sni : cfg.sni,
@@ -2908,18 +3130,22 @@ async function startServer() {
       return;
     }
     const v = validated.value;
-    const conflict = portConflict(v.port, cfg.id);
+    const conflict = portConflict(v.port, cfg.id, v.protocol);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
     }
 
     const oldPort = cfg.port;
-    const portChanged = v.port !== cfg.port;
+    const oldProtocol = normalizeProtocol(cfg.protocol);
+    const protocolChanged = v.protocol !== oldProtocol;
+    const portChanged = v.port !== cfg.port || protocolChanged;
     const passwordChanged = v.password !== cfg.password;
     const expireDaysProvided = body.expireDays !== undefined && body.expireDays !== null;
 
     cfg.remark = v.remark;
+    cfg.protocol = v.protocol;
+    if (protocolChanged) cfg.certPinSha256 = undefined;
     cfg.port = v.port;
     cfg.password = v.password as string;
     cfg.sni = v.sni;
@@ -2945,19 +3171,19 @@ async function startServer() {
 
     if (portChanged) {
       await syncTrafficCounters().catch(() => {});
-      await nftRemoveConfigRules(oldPort);
+      await nftRemoveConfigRules(oldPort, oldProtocol);
       cfg.lastCounterBytes = null;
       saveData(appData);
-      await ufwDelete(oldPort);
+      await ufwDelete(oldPort, oldProtocol);
     }
     if (cfg.status === 'active') {
-      await nftAddConfigRules(cfg.port);
+      await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       if (portChanged || passwordChanged || processStatusFor(cfg) !== 'running') {
         await startAnyTlsServer(cfg);
       }
     } else {
       await stopAnyTlsServer(cfg.id);
-      await nftRemoveConfigRules(cfg.port);
+      await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
     }
     res.json({ success: true, config: toAdminConfig(cfg) });
   });
@@ -3037,9 +3263,10 @@ async function startServer() {
       res.status(404).json({ error: 'Configuration not found' });
       return;
     }
-    const binaryPath = getAnyTlsBinaryPath();
+    const protocol = normalizeProtocol(cfg.protocol);
+    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : getAnyTlsBinaryPath();
     const info = activeProcesses.get(cfg.id);
-    const portCheck = await checkPortListening(cfg.port);
+    const portCheck = await checkPortListening(cfg.port, protocol);
     res.json({
       binaryPath,
       binaryExists: Boolean(binaryPath),
@@ -3193,12 +3420,14 @@ async function startServer() {
     const host = effectiveHost();
     const params = {
       host,
+      protocol: normalizeProtocol(cfg.protocol),
       port: cfg.port,
       password: cfg.password,
       sni: cfg.sni,
       sniList: cfg.sniList,
       insecure: cfg.insecure,
       remark: cfg.remark,
+      certPinSha256: cfg.certPinSha256,
     };
     const format =
       typeof req.params.format === 'string'
@@ -3206,7 +3435,7 @@ async function startServer() {
         : typeof req.query.format === 'string'
           ? req.query.format
           : 'json';
-    const link = generateAnyTlsLink(params);
+    const link = generateDirectLink(params);
 
     // Headers Hiddify reads from a subscription response. They carry only
     // display/usage metadata; Hiddify builds DNS/routing from its own
@@ -3225,14 +3454,17 @@ async function startServer() {
     };
 
     // Rotating SNI: one link per SNI so Hiddify can auto-select among them.
-    const rotationLinks = effectiveSniList(params).map((sni) =>
-      generateAnyTlsLink({
+    const rotationLinks =
+      params.protocol === 'hysteria2'
+        ? [link]
+        : effectiveSniList(params).map((sni) =>
+            generateAnyTlsLink({
         ...params,
         sni,
-        remark: effectiveSniList(params).length === 1 ? cfg.remark : `${cfg.remark} · ${sni}`,
-      }),
-    );
-    if (format === 'anytls') {
+              remark: effectiveSniList(params).length === 1 ? cfg.remark : `${cfg.remark} · ${sni}`,
+            }),
+          );
+    if (format === 'anytls' || format === 'hysteria2' || format === 'direct') {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.send(rotationLinks.join('\n') + '\n');
@@ -3264,7 +3496,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'anytls', 'hysteria2', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -3282,12 +3514,15 @@ async function startServer() {
       daysRemaining: summary.daysRemaining,
       updatedAt: summary.updatedAt,
       host,
+      protocol: params.protocol,
       port: cfg.port,
       sni: cfg.sni,
       link,
       formats: {
         hiddify: `/api/sub/${cfg.subToken}/hiddify`,
         anytls: `/api/sub/${cfg.subToken}/anytls`,
+        hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
+        direct: `/api/sub/${cfg.subToken}/${params.protocol}`,
         singbox: `/api/sub/${cfg.subToken}/singbox`,
         clash: `/api/sub/${cfg.subToken}/clash`,
       },
@@ -3318,13 +3553,15 @@ async function startServer() {
     const binaryPath = getAnyTlsBinaryPath();
     const anytlsInstalled = Boolean(binaryPath);
     const anytlsVersion = anytlsInstalled ? await getAnytlsVersion() : 'unknown';
+    const hysteriaInstalled = Boolean(getHysteriaBinaryPath());
+    const hysteriaVersion = hysteriaInstalled ? await getHysteriaVersion() : 'unknown';
 
     const activeConfigs = appData.configs.filter((c) => c.status === 'active');
     const runningCount = activeConfigs.filter(
       (c) => activeProcesses.get(c.id)?.status === 'running',
     ).length;
     let coreStatus: 'running' | 'partial' | 'stopped' | 'not-installed';
-    if (!anytlsInstalled) coreStatus = 'not-installed';
+    if (!anytlsInstalled && !hysteriaInstalled) coreStatus = 'not-installed';
     else if (activeConfigs.length > 0 && runningCount === activeConfigs.length) coreStatus = 'running';
     else if (runningCount > 0) coreStatus = 'partial';
     else coreStatus = 'stopped';
@@ -3356,6 +3593,8 @@ async function startServer() {
       panelPort: appData.panelPort,
       anytlsInstalled,
       anytlsVersion,
+      hysteriaInstalled,
+      hysteriaVersion,
       coreStatus,
       activeConfigsCount: activeConfigs.length,
       totalConfigsCount: appData.configs.length,
@@ -3505,7 +3744,7 @@ async function startServer() {
       fetchEgress(),
       binaryPath ? getAnytlsVersion() : Promise.resolve('unknown'),
       checkPortListening(appData.panelPort),
-      Promise.all(appData.configs.map((c) => checkPortListening(c.port))),
+      Promise.all(appData.configs.map((c) => checkPortListening(c.port, normalizeProtocol(c.protocol)))),
     ]);
     const addresses = serverAddresses();
     const recentErrors = liveLogs
@@ -3517,6 +3756,8 @@ async function startServer() {
       panelVersion: PANEL_VERSION,
       coreVersion,
       coreInstalled: Boolean(binaryPath),
+      hysteriaVersion: getHysteriaBinaryPath() ? await getHysteriaVersion() : 'unknown',
+      hysteriaInstalled: Boolean(getHysteriaBinaryPath()),
       standalone: isStandalone(),
       osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
       uptimeSeconds: Math.round(os.uptime()),
@@ -3554,11 +3795,12 @@ async function startServer() {
       },
       processes: appData.configs.map((c, i) => ({
         remark: c.remark,
+        protocol: normalizeProtocol(c.protocol),
         port: c.port,
         status: processStatusFor(c),
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
-        sni: effectiveSni(c.sni),
+        sni: normalizeProtocol(c.protocol) === 'hysteria2' ? c.sni || '' : effectiveSni(c.sni),
         insecure: true,
         uptimeSeconds: (() => {
           const startedAt = activeProcesses.get(c.id)?.startedAt;

@@ -5,7 +5,8 @@
 # Panel fork:  https://github.com/armin7270/AnyTls-go-Manager
 # Update (one line, data preserved):
 #   rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh
-# Core:        https://github.com/anytls/anytls-go (anytls-server binary)
+# Cores:       https://github.com/anytls/anytls-go (anytls-server binary)
+#              https://github.com/HyNetworks/hysteria (hysteria binary, Hysteria2)
 # ==============================================================================
 
 set -e
@@ -104,12 +105,17 @@ case "$UNAME_M" in
         # SHA-256 of anytls_0.0.13_linux_amd64.zip (GitHub release digest,
         # verified 2026-12-17). The release has no separate checksum file.
         EXPECTED_SHA256="7e80fc099ea54a71110d256dd60648c47c63c70a3c499eb1f6d7aaa4edb7016f"
+        # SHA-256 of hysteria-linux-amd64 v2.14.1 (official HyNetworks/hysteria
+        # release app/v2.14.1, verified 2026-12-18).
+        HYSTERIA_SHA256="365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"
         ;;
     aarch64|arm64)
         ARCH="arm64"
         # SHA-256 of anytls_0.0.13_linux_arm64.zip (GitHub release digest,
         # verified 2026-12-17).
         EXPECTED_SHA256="88cb762c3c8eb56b46a2d8d6feab9c0858655192143fc164874229499246a956"
+        # SHA-256 of hysteria-linux-arm64 v2.14.1 (official release app/v2.14.1).
+        HYSTERIA_SHA256="01dc94b66fbe0b59e8ccfcc9884bf86436f705aa85d5ad91b41e4392edc2ac18"
         ;;
     *)
         echo -e "${RED}[Error] Unsupported CPU architecture: ${UNAME_M}${NC}"
@@ -308,6 +314,38 @@ if [ "$INSTALLED_ANYTLS" = false ]; then
     )
     rm -rf "$ANYTLS_BUILD_DIR"
     echo -e "${GREEN}AnyTLS Server binary compiled and installed to /usr/local/bin/anytls-server${NC}"
+fi
+
+# Hysteria2 core (1.1.0 multi-protocol branch, step 1): official
+# HyNetworks/hysteria binary, pinned + checksum-verified like anytls-go.
+# A failed download keeps any existing hysteria binary and warns loudly;
+# a checksum mismatch aborts (never run an unverified binary).
+HYSTERIA_TAG="app/v2.14.1"
+HYSTERIA_URL="https://github.com/HyNetworks/hysteria/releases/download/${HYSTERIA_TAG}/hysteria-linux-${ARCH}"
+echo "Downloading Hysteria2 core v2.14.1 for linux/${ARCH}..."
+echo "Source: ${HYSTERIA_URL}"
+if curl -fsSL "$HYSTERIA_URL" -o /tmp/hysteria-prebuilt; then
+    echo "Verifying Hysteria2 SHA-256 checksum..."
+    if ! echo "${HYSTERIA_SHA256}  /tmp/hysteria-prebuilt" | sha256sum -c -; then
+        echo -e "${RED}[Error] SHA-256 checksum mismatch for hysteria-linux-${ARCH} v2.14.1!${NC}"
+        echo -e "${RED}Aborting installation. The downloaded file may be corrupted or tampered with.${NC}"
+        rm -f /tmp/hysteria-prebuilt
+        exit 1
+    fi
+    echo -e "${GREEN}Hysteria2 checksum verified.${NC}"
+    if [ -f /usr/local/bin/hysteria ]; then
+        cp -a /usr/local/bin/hysteria "/usr/local/bin/hysteria.bak-$(date +%Y%m%d%H%M%S)"
+    fi
+    mv -f /tmp/hysteria-prebuilt /usr/local/bin/hysteria
+    chmod +x /usr/local/bin/hysteria
+    echo -e "${GREEN}Official Hysteria2 v2.14.1 (${ARCH}) installed to /usr/local/bin/hysteria${NC}"
+else
+    rm -f /tmp/hysteria-prebuilt
+    if [ -x /usr/local/bin/hysteria ]; then
+        echo -e "${YELLOW}[Warning] Hysteria2 download failed; keeping the existing /usr/local/bin/hysteria.${NC}"
+    else
+        echo -e "${YELLOW}[Warning] Hysteria2 download failed; AnyTLS still works, Hysteria2 configs need the binary. Re-run the update to retry.${NC}"
+    fi
 fi
 
 # Setup Panel Directory. Existing data is always preserved: it is backed up

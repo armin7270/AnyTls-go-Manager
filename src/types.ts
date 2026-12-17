@@ -2,6 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
+export type ConfigProtocol = 'anytls' | 'hysteria2';
 
 export interface TrafficPoint {
   t: string;
@@ -11,6 +12,7 @@ export interface TrafficPoint {
 export interface AnyTlsConfig {
   id: string;
   remark: string;
+  protocol?: ConfigProtocol;
   port: number;
   password: string;
   sni: string;
@@ -31,6 +33,7 @@ export interface AnyTlsConfig {
   processStatus: ProcessStatus;
   processError: string | null;
   trafficHistory: TrafficPoint[];
+  certPinSha256?: string;
 }
 
 export interface SslState {
@@ -84,10 +87,12 @@ export interface ConfigsResponse {
   publicHost: string;
   ssl?: SslState;
   binaryInstalled: boolean;
+  hysteriaInstalled?: boolean;
 }
 
 export interface ConfigPayload {
   remark: string;
+  protocol: ConfigProtocol;
   port: number;
   password: string;
   sni: string;
@@ -118,6 +123,7 @@ export interface RotateSubResponse {
 
 export interface BulkCreatePayload {
   count: number;
+  protocol: ConfigProtocol;
   remarkPrefix: string;
   startPort?: number;
   trafficLimitGB: number;
@@ -175,6 +181,8 @@ export interface ServerStatus {
   panelPort: number;
   anytlsInstalled: boolean;
   anytlsVersion: string;
+  hysteriaInstalled?: boolean;
+  hysteriaVersion?: string;
   coreStatus: string;
   activeConfigsCount: number;
   totalConfigsCount: number;
@@ -271,6 +279,7 @@ export interface SubInfo {
   daysRemaining: number | null;
   updatedAt: string;
   host: string;
+  protocol?: ConfigProtocol;
   port: number;
   sni: string;
   link: string;

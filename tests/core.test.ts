@@ -9,6 +9,11 @@ import {
   isExpired,
   daysRemaining,
   generateAnyTlsLink,
+  generateHysteria2Link,
+  generateDirectLink,
+  buildHysteria2ServerYaml,
+  normalizeProtocol,
+  parseNftCountersByKey,
   generateSingBox,
   generateSingBoxFull,
   generateClash,
@@ -689,8 +694,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.9 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.9');
+test('panel version is 1.1.0 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.1.0');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1125,4 +1130,97 @@ test('diagnostic report carries certificate issuer/issued/domains', () => {
   assert.match(report, /issuer=Let's Encrypt/);
   assert.match(report, /issued=2026-12-17/);
   assert.match(report, /domains=api\.example\.com/);
+});
+
+
+test('1.1.0 protocol validation: legacy missing = anytls, bad value rejected', () => {
+  const legacy = validateConfigInput({ remark: 'a', port: 8443, sni: 'cloudflare.com' });
+  assert.ok(legacy.ok && legacy.value.protocol === 'anytls');
+  const hy2 = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 8444 });
+  assert.ok(hy2.ok && hy2.value.protocol === 'hysteria2' && hy2.value.sni === '' && hy2.value.sniList.length === 0);
+  const bad = validateConfigInput({ remark: 'x', protocol: 'tuic', port: 8445, sni: 'cloudflare.com' });
+  assert.ok(!bad.ok);
+  assert.equal(normalizeProtocol(undefined), 'anytls');
+  assert.equal(normalizeProtocol('hysteria2'), 'hysteria2');
+});
+
+test('hysteria2 link carries sni/pin and direct link dispatches by protocol', () => {
+  const link = generateHysteria2Link({
+    host: '203.0.113.7', protocol: 'hysteria2', port: 8444, password: 'p@ss',
+    sni: 'api.example.com', insecure: false, remark: 'hy user',
+    certPinSha256: 'ab'.repeat(32),
+  });
+  assert.match(link, /^hysteria2:\/\/p%40ss@203\.0\.113\.7:8444\/\?/);
+  assert.match(link, /sni=api\.example\.com/);
+  assert.match(link, /pinSHA256=/);
+  assert.match(link, /insecure=1/);
+  assert.match(link, /#hy%20user$/);
+  const any = generateDirectLink({ host: 'h', port: 1, password: 'x', sni: 'cloudflare.com', remark: 'r' });
+  assert.match(any, /^anytls:\/\//);
+});
+
+test('hysteria2 server yaml has listen/tls/auth/masquerade and quoted password', () => {
+  const yaml = buildHysteria2ServerYaml({
+    port: 8444, password: 'a"b\\c', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem',
+  });
+  assert.match(yaml, /listen: ":8444"/);
+  assert.match(yaml, /cert: "\/tmp\/c\.pem"/);
+  assert.match(yaml, /type: password/);
+  assert.match(yaml, /masquerade:/);
+  assert.ok(!yaml.includes('a"b\\c') || yaml.includes(JSON.stringify('a"b\\c')));
+});
+
+test('hysteria2 sing-box/clash/hiddify outputs have no undefined dns reference', () => {
+  const params = {
+    host: '203.0.113.7', protocol: 'hysteria2' as const, port: 8444,
+    password: 'secret123', sni: 'api.example.com', insecure: true, remark: 'hy',
+    certPinSha256: 'cd'.repeat(32),
+  };
+  const outbound: any = generateSingBox(params);
+  assert.equal(outbound.type, 'hysteria2');
+  assert.equal(outbound.tls.server_name, 'api.example.com');
+  const hiddify: any = generateHiddifySingBox(params);
+  assert.ok(!JSON.stringify(hiddify.outbounds).includes('dns-bootstrap'));
+  assert.ok(!JSON.stringify(hiddify.route).includes('dns-bootstrap'));
+  assert.equal(hiddify.outbounds[0].type, 'hysteria2');
+  const full: any = generateSingBoxFull(params);
+  assert.equal(full.outbounds[0].type, 'hysteria2');
+  assert.equal(full.route.final, 'proxy');
+  const clash = generateClash(params);
+  assert.match(clash, /type: hysteria2/);
+  assert.match(clash, /fingerprint:/);
+  assert.match(clash, /MATCH,PROXY/);
+});
+
+test('nft counters split anytls tcp and hy2 udp by protocol key', () => {
+  const json = JSON.stringify({ nftables: [
+    { counter: { name: 'anytls_in_8443', bytes: 100 } },
+    { counter: { name: 'anytls_out_8443', bytes: 50 } },
+    { counter: { name: 'hy2_in_8443', bytes: 1000 } },
+    { counter: { name: 'hy2_out_8443', bytes: 500 } },
+  ]});
+  const byKey = parseNftCountersByKey(json);
+  assert.equal(byKey['anytls:8443'], 150);
+  assert.equal(byKey['hysteria2:8443'], 1500);
+  assert.equal(parseNftCounters(json)[8443], 150);
+});
+
+test('backup migration keeps legacy anytls and hysteria2 rows apart', () => {
+  const data: any = makeBackup().data;
+  const hy = { ...data.configs[0], id: 'cfg-2', remark: 'hy', protocol: 'hysteria2', sni: '', sniList: [], subToken: 'b'.repeat(32) };
+  delete data.configs[0].protocol;
+  data.configs.push(hy);
+  const res = validateBackup(data);
+  assert.ok(res.ok);
+  if (res.ok) {
+    assert.equal(res.value.configs[0].protocol, 'anytls');
+    assert.equal(res.value.configs[1].protocol, 'hysteria2');
+    assert.equal(res.value.configs[1].sni, '');
+    assert.equal(res.value.configs[0].port, res.value.configs[1].port);
+  }
+});
+
+test('redact masks hysteria2 links', () => {
+  const out = redactLogText('link hysteria2://secret123@host:8444/?sni=x#r end', []);
+  assert.ok(!out.includes('secret123'));
 });

@@ -315,6 +315,13 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
+## نسخه 1.1.0
+
+- شاخه چندپروتکلی، قدم ۱: **Hysteria2** کنار AnyTLS. در فرم ساخت/ویرایش/گروهی پروتکل انتخاب می‌شود؛ کانفیگ‌های قبلی AnyTLS می‌مانند.
+- باینری رسمی HyNetworks/hysteria نسخه v2.14.1 با SHA-256 در نصب‌کننده pin شده؛ هر کاربر پروسس و پورت UDP جدا، شمارش واقعی nftables روی UDP، سقف حجم و قطع هنگام سقف.
+- خروجی‌ها: لینک `hysteria2://`، sing-box کامل ضدنشست، Mihomo/Clash، اشتراک Hiddify و صفحه اشتراک کاربر. اسکن SNI مخصوص AnyTLS است.
+- پورت UDP کانفیگ Hysteria2 باید در فایروال سرور و ارائه‌دهنده باز باشد (گزینه فایروال در `tip-ui`).
+
 ## نسخه 1.0.9
 
 - اشتراک Hiddify دیگر به `dns-bootstrap` ارجاع نمی‌دهد؛ Hiddify بخش DNS را هنگام وارد کردن دور می‌اندازد و قبلاً با خطای «domain resolver not found: dns-bootstrap» رد می‌شد. فرمت sing-box کامل برای پیست دستی سر جایش است.

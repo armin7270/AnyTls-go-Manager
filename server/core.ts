@@ -3,7 +3,14 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.9';
+export const PANEL_VERSION = '1.1.0';
+
+/** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
+export const HYSTERIA_VERSION = 'v2.14.1';
+export const HYSTERIA_SHA256: Record<string, string> = {
+  amd64: '365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115',
+  arm64: '01dc94b66fbe0b59e8ccfcc9884bf86436f705aa85d5ad91b41e4392edc2ac18',
+};
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -114,6 +121,11 @@ export function rankSniCandidates(
 }
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
+/** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
+export type ConfigProtocol = 'anytls' | 'hysteria2';
+export function normalizeProtocol(value: unknown): ConfigProtocol {
+  return value === 'hysteria2' ? 'hysteria2' : 'anytls';
+}
 
 export interface TrafficHistoryPoint {
   t: string;
@@ -123,6 +135,8 @@ export interface TrafficHistoryPoint {
 export interface StoredConfig {
   id: string;
   remark: string;
+  /** Missing on pre-1.1.0 rows = anytls (safe migration). */
+  protocol?: ConfigProtocol;
   port: number;
   password: string;
   sni: string;
@@ -141,6 +155,8 @@ export interface StoredConfig {
   lastCounterBytes?: number | null;
   trafficHistory?: TrafficHistoryPoint[];
   processError?: string;
+  /** Hysteria2 self-signed cert SHA-256 fingerprint (pinSHA256), when used. */
+  certPinSha256?: string;
 }
 
 export interface AuditEntry {
@@ -1025,6 +1041,7 @@ export function sanitizeTags(tags: unknown): string[] {
 
 export interface NormalizedConfigInput {
   remark: string;
+  protocol: ConfigProtocol;
   port: number;
   /** undefined means "generate one" (create) or "keep current" (update). */
   password?: string;
@@ -1050,6 +1067,15 @@ export function validateConfigInput(
     return fail('remark must be between 1 and 64 characters', 'remark');
   }
   if (/[\u0000-\u001f\u007f]/.test(remark)) return fail('remark must not contain control characters', 'remark');
+
+  // protocol (1.1.0): missing = anytls for legacy clients/data.
+  let protocol: ConfigProtocol = 'anytls';
+  if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
+    if (input.protocol !== 'anytls' && input.protocol !== 'hysteria2') {
+      return fail("protocol must be 'anytls' or 'hysteria2'", 'protocol');
+    }
+    protocol = input.protocol;
+  }
 
   // port
   if (typeof input.port !== 'number' || !Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
@@ -1082,7 +1108,10 @@ export function validateConfigInput(
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (!opts.allowEmptySni) {
+    if (protocol === 'hysteria2') {
+      // Hysteria2 TLS server_name must match its real/self-signed cert;
+      // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
+    } else if (!opts.allowEmptySni) {
       return fail('sni is required (clean camouflage domain, e.g. cloudflare.com)', 'sni');
     }
   } else if (!isValidHostname(sni)) {
@@ -1141,8 +1170,9 @@ export function validateConfigInput(
   }
 
   // Rotating SNI list (optional, 1..4). Primary sni stays first.
-  let sniList: string[] = [sni];
-  if (input.sniList !== undefined && input.sniList !== null) {
+  // Hysteria2 has no SNI rotation: keep at most the single server_name.
+  let sniList: string[] = sni ? [sni] : [];
+  if (protocol !== 'hysteria2' && input.sniList !== undefined && input.sniList !== null) {
     if (!Array.isArray(input.sniList) || input.sniList.length < 1 || input.sniList.length > 4) {
       return fail('sniList must be an array of 1 to 4 hostnames', 'sniList');
     }
@@ -1157,7 +1187,7 @@ export function validateConfigInput(
     sniList = [...(sni ? [sni] : []), ...cleaned.filter((d) => d !== sni)].slice(0, 4);
   }
 
-  return { ok: true, value: { remark, port, password, sni, sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'hysteria2' ? (sni ? [sni] : []) : sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,12 +1355,15 @@ export function subscriptionSummary(
 
 export interface LinkParams {
   host: string;
+  protocol?: ConfigProtocol;
   port: number;
   password: string;
   sni?: string;
   sniList?: string[];
   insecure?: boolean;
   remark: string;
+  /** Hysteria2 self-signed certificate SHA-256 fingerprint (pinSHA256). */
+  certPinSha256?: string;
 }
 
 function hostForUrl(host: string): string {
@@ -1381,7 +1414,70 @@ export function generateAnyTlsLink(params: LinkParams): string {
   );
 }
 
+/** Standard Hysteria2 URI: hysteria2://password@host:port/?sni=&insecure=&pinSHA256=#remark */
+export function generateHysteria2Link(params: LinkParams): string {
+  const query = new URLSearchParams();
+  const serverName = params.sni && isValidHostname(params.sni) ? params.sni : '';
+  if (serverName) query.set('sni', serverName);
+  if (params.certPinSha256) {
+    query.set('pinSHA256', params.certPinSha256);
+    query.set('insecure', '1');
+  } else if (params.insecure) {
+    query.set('insecure', '1');
+  }
+  const qs = query.toString();
+  return (
+    `hysteria2://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}/` +
+    (qs ? `?${qs}` : '') +
+    `#${encodeURIComponent(params.remark)}`
+  );
+}
+
+/** Direct link for the config protocol (anytls:// or hysteria2://). */
+export function generateDirectLink(params: LinkParams): string {
+  return normalizeProtocol(params.protocol) === 'hysteria2'
+    ? generateHysteria2Link(params)
+    : generateAnyTlsLink(params);
+}
+
+/**
+ * Hysteria2 server YAML (one user = one process/UDP port, password auth).
+ * Written by the panel with mode 600 because it contains the password.
+ * Masquerade proxies plain HTTPS probes to a real site so the UDP port
+ * does not fingerprint as an open proxy to casual scanners.
+ */
+export function buildHysteria2ServerYaml(opts: {
+  port: number;
+  password: string;
+  certFile: string;
+  keyFile: string;
+  masqueradeUrl?: string;
+}): string {
+  const lines = [
+    `listen: ${JSON.stringify(`:${opts.port}`)}`,
+    'tls:',
+    `  cert: ${JSON.stringify(opts.certFile)}`,
+    `  key: ${JSON.stringify(opts.keyFile)}`,
+    'auth:',
+    '  type: password',
+    `  password: ${JSON.stringify(opts.password)}`,
+    'masquerade:',
+    '  type: proxy',
+    '  proxy:',
+    `    url: ${JSON.stringify(opts.masqueradeUrl || 'https://www.microsoft.com/')}`,
+    '    rewriteHost: true',
+    'quic:',
+    '  maxIdleTimeout: 60s',
+    '  maxIncomingStreams: 1024',
+    '',
+  ];
+  return lines.join('\n');
+}
+
 export function generateSingBox(params: LinkParams): Record<string, unknown> {
+  if (normalizeProtocol(params.protocol) === 'hysteria2') {
+    return singBoxOutbounds(params)[0];
+  }
   return {
     type: 'anytls',
     tag: params.remark,
@@ -1423,6 +1519,28 @@ export function singBoxOutbounds(
   params: LinkParams,
   options: { hiddify?: boolean } = {},
 ): Record<string, unknown>[] {
+  if (normalizeProtocol(params.protocol) === 'hysteria2') {
+    const serverName =
+      params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
+    return [
+      {
+        type: 'hysteria2',
+        tag: 'proxy',
+        server: params.host,
+        server_port: params.port,
+        password: params.password,
+        tls: {
+          enabled: true,
+          ...(serverName ? { server_name: serverName } : {}),
+          insecure: Boolean(params.certPinSha256 || params.insecure),
+        },
+        ...(options.hiddify
+          ? {}
+          : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      { type: 'direct', tag: 'direct' },
+    ];
+  }
   const list = effectiveSniList(params);
   const make = (tag: string, sni: string): Record<string, unknown> => ({
     type: 'anytls',
@@ -1595,11 +1713,27 @@ export function generateClash(params: LinkParams): string {
     '',
     'proxies:',
   ];
-  const sniList = effectiveSniList(params);
+  const isHy2 = normalizeProtocol(params.protocol) === 'hysteria2';
+  const sniList = isHy2 ? [params.sni || ''] : effectiveSniList(params);
   const proxyNames = sniList.map((sni, i) =>
     sniList.length === 1 ? params.remark : `${params.remark} · ${sni}`,
   );
-  sniList.forEach((sni, i) => {
+  if (isHy2) {
+    const serverName =
+      params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
+    lines.push(
+      `  - name: ${yamlString(params.remark)}`,
+      '    type: hysteria2',
+      `    server: ${yamlString(params.host)}`,
+      `    port: ${params.port}`,
+      `    password: ${yamlString(params.password)}`,
+      ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
+      `    skip-cert-verify: ${params.certPinSha256 || params.insecure ? 'true' : 'false'}`,
+      ...(params.certPinSha256 ? [`    fingerprint: ${yamlString(params.certPinSha256)}`] : []),
+      '    udp: true',
+    );
+  }
+  (isHy2 ? [] : sniList).forEach((sni, i) => {
     lines.push(
       `  - name: ${yamlString(proxyNames[i])}`,
       '    type: anytls',
@@ -1654,30 +1788,25 @@ export function generateClash(params: LinkParams): string {
  * text output of `nft list counters`.
  * Returns a map of port -> total bytes (in + out).
  */
-export function parseNftCounters(input: unknown): Record<number, number> {
-  const totals: Record<number, number> = {};
+export function parseNftCountersByKey(input: unknown): Record<string, number> {
+  const totals: Record<string, number> = {};
   const add = (name: unknown, bytes: unknown) => {
     if (typeof name !== 'string') return;
-    const m = /^anytls_(?:in|out)_(\d{1,5})$/.exec(name.trim());
+    const m = /^(anytls|hy2)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
     if (!m) return;
-    const port = Number(m[1]);
+    const proto = m[1] === 'hy2' ? 'hysteria2' : 'anytls';
+    const key = `${proto}:${Number(m[2])}`;
     const value = typeof bytes === 'number' ? bytes : Number(bytes);
     if (!Number.isFinite(value) || value < 0) return;
-    totals[port] = (totals[port] || 0) + value;
+    totals[key] = (totals[key] || 0) + value;
   };
-
   let parsed: unknown = input;
   if (typeof input === 'string') {
     const trimmed = input.trim();
     if (trimmed.startsWith('{')) {
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        parsed = input;
-      }
+      try { parsed = JSON.parse(trimmed); } catch { parsed = input; }
     }
   }
-
   if (isPlainObject(parsed) && Array.isArray((parsed as any).nftables)) {
     for (const entry of (parsed as any).nftables) {
       if (isPlainObject(entry) && isPlainObject(entry.counter)) {
@@ -1686,19 +1815,21 @@ export function parseNftCounters(input: unknown): Record<number, number> {
     }
     return totals;
   }
-
   if (typeof input === 'string') {
-    // Text form:
-    //   counter anytls_in_8443 {
-    //       packets 12 bytes 3456
-    //   }
-    const re = /counter\s+(anytls_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
+    const re = /counter\s+((?:anytls|hy2)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(input)) !== null) {
-      add(m[1], Number(m[2]));
-    }
+    while ((m = re.exec(input)) !== null) add(m[1], Number(m[2]));
   }
+  return totals;
+}
 
+export function parseNftCounters(input: unknown): Record<number, number> {
+  const totals: Record<number, number> = {};
+  for (const [key, value] of Object.entries(parseNftCountersByKey(input))) {
+    const [proto, port] = key.split(':');
+    if (proto !== 'anytls') continue;
+    totals[Number(port)] = value;
+  }
   return totals;
 }
 
@@ -1728,6 +1859,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
   const validated = validateConfigInput(
     {
       remark: raw.remark,
+      protocol: raw.protocol,
       port: raw.port,
       password: raw.password,
       sni: raw.sni ?? '',
@@ -1775,9 +1907,20 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       remark: v.remark,
       port: v.port,
       password: v.password as string,
-      // Legacy rows without SNI get the clean default so their links work.
-      sni: effectiveSni(v.sni),
-      sniList: effectiveSniList({ sni: v.sni, sniList: v.sniList }),
+      protocol: v.protocol,
+      // Legacy AnyTLS rows without SNI get the clean default so links work;
+      // Hysteria2 keeps its (possibly empty) TLS server_name as-is.
+      sni: v.protocol === 'hysteria2' ? v.sni : effectiveSni(v.sni),
+      sniList:
+        v.protocol === 'hysteria2'
+          ? v.sni
+            ? [v.sni]
+            : []
+          : effectiveSniList({ sni: v.sni, sniList: v.sniList }),
+      certPinSha256:
+        typeof raw.certPinSha256 === 'string' && /^[0-9a-fA-F:]{32,128}$/.test(raw.certPinSha256)
+          ? raw.certPinSha256
+          : undefined,
       trafficLimitGB: v.trafficLimitGB,
       trafficUsedBytes,
       expireDays: v.expireDays,
@@ -1852,10 +1995,11 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
     if (!normalized.ok) return fail(normalized.error || 'Invalid config in backup', normalized.field);
     const cfg = normalized.value;
     if (seenIds.has(cfg.id)) return fail(`Duplicate config id in backup: ${cfg.id}`);
-    if (seenPorts.has(cfg.port)) return fail(`Duplicate config port in backup: ${cfg.port}`);
+    const portKey = `${normalizeProtocol(cfg.protocol)}:${cfg.port}`;
+    if (seenPorts.has(portKey as any)) return fail(`Duplicate config port in backup: ${cfg.port}`);
     if (cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
     seenIds.add(cfg.id);
-    seenPorts.add(cfg.port);
+    seenPorts.add(portKey as any);
     configs.push(cfg);
   }
 
@@ -1916,7 +2060,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
  * Masks secrets in a log line before it is stored, shown, copied or shared.
  * - every known secret value (config passwords, subscription tokens,
  *   session tokens) is replaced, including its URL-encoded form
- * - anytls://PASSWORD@host links, Authorization/Bearer headers,
+ * - anytls:// and hysteria2:// password links, Authorization/Bearer headers,
  *   password=/token=/secret= pairs and /sub/<token> paths are masked
  * - client IPv4 addresses are partially masked (a.b.*.*); 0.0.0.0 and
  *   127.0.0.1 stay readable because they identify no user
@@ -1934,7 +2078,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     if (encoded !== secret) out = out.split(encoded).join('******');
   }
 
-  out = out.replace(/anytls:\/\/[^@\s/]+@/gi, 'anytls://******@');
+  out = out.replace(/(anytls|hysteria2|hy2):\/\/[^@\s/]+@/gi, '$1://******@');
   out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
   out = out.replace(
@@ -2047,6 +2191,7 @@ export function classifyLogLevel(message: string, fallback: LogLevel = 'info'): 
 
 export interface DiagnosticProcess {
   remark: string;
+  protocol?: string;
   port: number;
   status: string;
   pid: number | null;
@@ -2069,6 +2214,8 @@ export interface DiagnosticInput {
   panelVersion: string;
   coreVersion: string;
   coreInstalled: boolean;
+  hysteriaVersion?: string;
+  hysteriaInstalled?: boolean;
   standalone: boolean;
   osInfo: string;
   uptimeSeconds: number;
@@ -2166,7 +2313,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     trafficOn: fa ? 'روشن' : 'enabled',
     trafficOff: fa ? 'خاموش' : 'disabled',
     lastSync: fa ? 'آخرین همگام‌سازی' : 'last sync',
-    processes: fa ? 'پروسس‌های AnyTLS' : 'AnyTLS processes',
+    processes: fa ? 'پروسس‌های تونل (AnyTLS/Hysteria2)' : 'Tunnel processes (AnyTLS/Hysteria2)',
     noConfigs: fa ? 'کانفیگی وجود ندارد' : 'no configs',
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
@@ -2188,6 +2335,11 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push(`${L.generated}: ${input.generatedAt}`);
   lines.push(`${L.panel}: ${input.panelVersion}`);
   lines.push(`${L.core}: ${input.coreInstalled ? input.coreVersion : L.coreMissing}`);
+  lines.push(
+    `${fa ? 'نسخه هسته Hysteria2' : 'Hysteria2 core version'}: ${
+      input.hysteriaInstalled ? input.hysteriaVersion || 'unknown' : L.coreMissing
+    }`,
+  );
   lines.push(`${L.standalone}: ${input.standalone ? L.yes : L.no}`);
   lines.push(`${L.os}: ${input.osInfo}`);
   lines.push(`${L.uptime}: ${input.uptimeSeconds}`);
@@ -2239,7 +2391,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   } else {
     for (const p of input.processes) {
       lines.push(
-        `- ${p.remark} :${p.port} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
+        `- ${p.remark} [${p.protocol || 'anytls'}] :${p.port}${p.protocol === 'hysteria2' ? '/udp' : '/tcp'} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
           `${p.listening ? L.listening : L.notListening} sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}` +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +

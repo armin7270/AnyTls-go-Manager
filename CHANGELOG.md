@@ -1,5 +1,28 @@
 # Changelog — تغییرات
 
+## 1.1.0 — 2026-12-18
+
+- **Multi-protocol branch, step 1: Hysteria2.** Create/edit/bulk forms
+  pick AnyTLS (TCP) or Hysteria2 (UDP); pre-1.1.0 configs migrate as
+  AnyTLS untouched. Cards/table/search show the protocol.
+- Official HyNetworks/hysteria v2.14.1 binary pinned with SHA-256 in
+  install.sh (amd64/arm64), one process + UDP port + password per user,
+  mode-600 YAML config with masquerade, panel domain certificate when
+  SSL is active otherwise a self-signed cert with `pinSHA256` in every
+  output. The AnyTLS SNI scan/rotation does not apply to Hysteria2 and
+  the UI says so honestly. Foreign UDP occupants are never killed.
+- Real nftables traffic counting on each UDP port, traffic cap with
+  real cutoff, expiry/renew/enable/disable — same as AnyTLS.
+- Outputs: standard `hysteria2://` link, full anti-leak sing-box,
+  Mihomo/Clash, Hiddify subscription with no undefined dns reference,
+  QR, and the user subscription page with Hiddify guide + downloads.
+- `tip-ui`: Hysteria2 processes in status/restart, core versions,
+  firewall menu option to open Hysteria2 UDP ports (with confirm).
+  Menu stays English by default.
+- Branch 6 is closed (1.0.9 installed and healthy on Armin's server,
+  Hiddify import fixed). TUIC, SSH and AmneziaWG are not started yet;
+  they come one by one after the Hysteria2 gate.
+
 ## 1.0.9 — 2026-12-17
 
 - **Root fix for Hiddify import error `domain resolver not found:

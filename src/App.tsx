@@ -58,6 +58,7 @@ import {
 } from 'lucide-react';
 import type {
   AnyTlsConfig,
+  ConfigProtocol,
   AuditEntry,
   ConfigPayload,
   ConfigProcessDetails,
@@ -1050,6 +1051,47 @@ function parseTags(raw: string): string[] {
 
 const HOSTNAME_RE = /^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/;
 
+function ProtocolField({
+  protocol,
+  setProtocol,
+}: {
+  protocol: ConfigProtocol;
+  setProtocol: (p: ConfigProtocol) => void;
+}) {
+  const { t } = useUi();
+  return (
+    <div className="flex flex-col gap-2">
+      <Field label={t('fieldProtocol')}>
+        <div className="flex gap-2" role="radiogroup" aria-label={t('fieldProtocol')}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'anytls'}
+            className={`tab-btn flex-1 ${protocol === 'anytls' ? 'active' : ''}`}
+            onClick={() => setProtocol('anytls')}
+          >
+            {t('protocolAnytls')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'hysteria2'}
+            className={`tab-btn flex-1 ${protocol === 'hysteria2' ? 'active' : ''}`}
+            onClick={() => setProtocol('hysteria2')}
+          >
+            {t('protocolHysteria2')}
+          </button>
+        </div>
+      </Field>
+      {protocol === 'hysteria2' && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+          {t('protocolHy2Note')}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function ConfigFormModal({
   editing,
   configs,
@@ -1063,9 +1105,12 @@ function ConfigFormModal({
 }) {
   const { t, toast } = useUi();
   const [remark, setRemark] = useState(editing?.remark ?? '');
+  const [protocol, setProtocol] = useState<ConfigProtocol>(editing?.protocol ?? 'anytls');
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
   const [password, setPassword] = useState(editing?.password ?? generateRandomPassword());
-  const [sni, setSni] = useState(editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI);
+  const [sni, setSni] = useState(
+    editing?.protocol === 'hysteria2' ? editing.sni || '' : editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI,
+  );
   const [sniList, setSniList] = useState<string[]>(editing?.sniList?.length ? editing.sniList : [editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI]);
   const [trafficGB, setTrafficGB] = useState(String(editing?.trafficLimitGB ?? 50));
   const [days, setDays] = useState(String(editing?.expireDays ?? 30));
@@ -1089,21 +1134,28 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (configs.some((c) => c.port === portNum && c.id !== editing?.id))
+    else if (configs.some((c) => c.port === portNum && (c.protocol ?? 'anytls') === protocol && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
-    if (!HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    if (protocol === 'hysteria2' && sni.trim() && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length) return;
 
     const payload: ConfigPayload = {
       remark: remark.trim(),
+      protocol,
       port: portNum,
       password,
-      sni: sni.trim().toLowerCase(),
-      sniList: [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
+      sni: protocol === 'hysteria2' ? sni.trim().toLowerCase() : sni.trim().toLowerCase(),
+      sniList:
+        protocol === 'hysteria2'
+          ? sni.trim()
+            ? [sni.trim().toLowerCase()]
+            : []
+          : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
       trafficLimitGB: trafficNum,
       expireDays: daysNum,
       insecure,
@@ -1144,6 +1196,15 @@ function ConfigFormModal({
           </button>
         </div>
 
+        <ProtocolField
+          protocol={protocol}
+          setProtocol={(p) => {
+            setProtocol(p);
+            // AnyTLS camouflage presets are not a Hysteria2 server_name.
+            if (p === 'hysteria2' && !editing && (SNI_PRESETS as readonly string[]).includes(sni)) setSni('');
+            if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
+          }}
+        />
         <div className="grid sm:grid-cols-2 gap-4">
           <Field label={t('fieldRemark')} error={errors.remark}>
             <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} />
@@ -1166,7 +1227,20 @@ function ConfigFormModal({
               </button>
             </span>
           </Field>
-          <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
+          {protocol === 'hysteria2' ? (
+            <Field label={t('fieldServerName')} error={errors.sni}>
+              <input
+                className="input mono"
+                dir="ltr"
+                value={sni}
+                onChange={(e) => setSni(e.target.value)}
+                placeholder="api.example.com"
+              />
+              <span className="text-xs" style={{ color: 'var(--muted)' }}>{t('serverNameHint')}</span>
+            </Field>
+          ) : (
+            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
+          )}
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1211,6 +1285,7 @@ function BulkCreateModal({
 }) {
   const { t, toast, lang } = useUi();
   const [count, setCount] = useState('10');
+  const [protocol, setProtocol] = useState<ConfigProtocol>('anytls');
   const [prefix, setPrefix] = useState('user');
   const [startPort, setStartPort] = useState('');
   const [trafficGB, setTrafficGB] = useState('50');
@@ -1231,7 +1306,8 @@ function BulkCreateModal({
     const countNum = Number(count);
     if (!Number.isInteger(countNum) || countNum < 1 || countNum > 500) return setError(t('errBulkCount'));
     if (!prefix.trim()) return setError(t('errBulkPrefix'));
-    if (!HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
+    if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
+    if (protocol === 'hysteria2' && sni.trim() && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
     const startPortNum = startPort.trim() ? Number(startPort) : undefined;
     if (startPortNum !== undefined && (!Number.isInteger(startPortNum) || startPortNum < 1 || startPortNum > 65535))
       return setError(t('errPort'));
@@ -1239,12 +1315,16 @@ function BulkCreateModal({
     try {
       const res = await api.bulkCreate({
         count: countNum,
+        protocol,
         remarkPrefix: prefix.trim(),
         ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
-        sni: sni.trim().toLowerCase(),
-        sniList: [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
+        sni: protocol === 'hysteria2' ? '' : sni.trim().toLowerCase(),
+        sniList:
+          protocol === 'hysteria2'
+            ? []
+            : [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
         insecure,
         tags: parseTags(tags),
         notes: notes.trim(),
@@ -1279,6 +1359,7 @@ function BulkCreateModal({
             {t('templateUnlimited')}
           </button>
         </div>
+        <ProtocolField protocol={protocol} setProtocol={setProtocol} />
         <div className="grid sm:grid-cols-2 gap-4">
           <Field label={t('bulkCount')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} />
@@ -1289,7 +1370,13 @@ function BulkCreateModal({
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
-          <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
+          {protocol === 'hysteria2' ? (
+            <Field label={t('fieldServerName')}>
+              <span className="text-xs" style={{ color: 'var(--muted)' }}>{t('serverNameHint')}</span>
+            </Field>
+          ) : (
+            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
+          )}
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1483,7 +1570,7 @@ function QrShareModal({
           </div>
         )}
         {qrDataUrl && (
-          <a className="btn btn-sm" href={qrDataUrl} download={`${config.remark}-anytls-qr.png`}>
+          <a className="btn btn-sm" href={qrDataUrl} download={`${config.remark}-${config.protocol ?? 'anytls'}-qr.png`}>
             <Download size={15} />
             {t('downloadPng')}
           </a>
@@ -1492,7 +1579,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -2850,8 +2937,15 @@ function StatsSection({
               <span className="dot" />
               {core.label}
               {status?.anytlsVersion ? (
-                <span className="mono" dir="ltr">{status.anytlsVersion}</span>
+                <span className="mono" dir="ltr">AnyTLS {status.anytlsVersion}</span>
               ) : null}
+            </span>
+          )}
+          {status?.hysteriaVersion && status.hysteriaVersion !== 'unknown' && (
+            <span className="badge badge-blue">
+              <span className="dot" />
+              {t('hysteriaCore')}{' '}
+              <span className="mono" dir="ltr">{status.hysteriaVersion}</span>
             </span>
           )}
           {accounting && (
@@ -3033,7 +3127,9 @@ function ConfigCard({
           <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>{config.remark}</h3>
           <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
             :{config.port}
-            {` · SNI ${effectiveSni(config.sni)}`}
+            {config.protocol === 'hysteria2'
+              ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''}`
+              : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
             <input
@@ -3418,7 +3514,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.9';
+    : 'v1.1.0';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3461,6 +3557,7 @@ function Dashboard({
       if (!q) return true;
       return (
         c.remark.toLowerCase().includes(q) ||
+        (c.protocol ?? 'anytls').includes(q) ||
         String(c.port).includes(q) ||
         (c.tags || []).some((tag) => tag.toLowerCase().includes(q)) ||
         (c.notes || '').toLowerCase().includes(q)
@@ -3955,7 +4052,11 @@ function Dashboard({
                     </td>
                     <td className="mono" dir="ltr">
                       {config.port}
-                      <span style={{ color: 'var(--muted)' }}> · SNI {effectiveSni(config.sni)}</span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {config.protocol === 'hysteria2'
+                          ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''}`
+                          : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
+                      </span>
                     </td>
                     <td>
                       <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
@@ -4444,6 +4545,9 @@ function SubPage({ token }: { token: string }) {
                   <span className="field-label">{t('subHost')}</span>
                   <p className="mono text-xs break-all" dir="ltr" style={{ textAlign: 'start' }}>
                     {info.host}:{info.port}
+                    <span className="block" style={{ color: 'var(--muted)' }}>
+                      {info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'}
+                    </span>
                     {info.sni ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
                         {info.sni}

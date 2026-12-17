@@ -139,6 +139,18 @@ export function subscriptionFetchWarning(origin: string): boolean {
 
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
+  if (config.protocol === 'hysteria2') {
+    const query = new URLSearchParams();
+    if (config.sni) query.set('sni', config.sni);
+    if (config.certPinSha256) {
+      query.set('pinSHA256', config.certPinSha256);
+      query.set('insecure', '1');
+    } else if (config.insecure) {
+      query.set('insecure', '1');
+    }
+    const qs = query.toString();
+    return `hysteria2://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
+  }
   // Always sni + insecure=1: self-signed cert, no connect without them.
   const query = `?sni=${encodeURIComponent(effectiveSni(config.sni))}&insecure=1`;
   // Standard AnyTLS URI: anytls://password@host:port?params#remark
@@ -193,6 +205,24 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
     outbounds: (() => {
+      if (config.protocol === 'hysteria2') {
+        return [
+          {
+            type: 'hysteria2',
+            tag: 'proxy',
+            server: cleanHost,
+            server_port: config.port,
+            password: config.password,
+            tls: {
+              enabled: true,
+              ...(config.sni ? { server_name: config.sni } : {}),
+              insecure: Boolean(config.certPinSha256 || config.insecure),
+            },
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+          },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
       const list = effectiveSniList(config);
       const make = (tag: string, sni: string) => ({
         type: 'anytls',
@@ -305,9 +335,23 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     '',
     'proxies:',
   ];
-  const sniList = effectiveSniList(config);
+  const isHy2 = config.protocol === 'hysteria2';
+  const sniList = isHy2 ? [config.sni || ''] : effectiveSniList(config);
   const proxyNames = sniList.map((sni) => (sniList.length === 1 ? config.remark : `${config.remark} · ${sni}`));
-  sniList.forEach((sni, i) => {
+  if (isHy2) {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`,
+      '    type: hysteria2',
+      `    server: ${yamlQuote(cleanHost)}`,
+      `    port: ${config.port}`,
+      `    password: ${yamlQuote(config.password)}`,
+      ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
+      `    skip-cert-verify: ${config.certPinSha256 || config.insecure ? 'true' : 'false'}`,
+      ...(config.certPinSha256 ? [`    fingerprint: ${yamlQuote(config.certPinSha256)}`] : []),
+      '    udp: true',
+    );
+  }
+  (isHy2 ? [] : sniList).forEach((sni, i) => {
     lines.push(
       `  - name: ${yamlQuote(proxyNames[i])}`,
       '    type: anytls',
