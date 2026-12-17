@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.1.3"
+TIP_UI_VERSION="1.1.4"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -118,7 +118,7 @@ if (op === "getNested") {
   out(cur === null || cur === undefined ? "" : typeof cur === "object" ? JSON.stringify(cur) : cur); process.exit(0);
 }
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
-if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
+if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
 if (op === "setPort") data.panelPort = parseInt(process.env.TIP_VALUE, 10);
 else if (op === "setBasePath") data.panelBasePath = process.env.TIP_VALUE || "";
