@@ -315,7 +315,7 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-## نسخه 1.1.2
+## نسخه 1.1.3
 
 برای Hysteria2 دیگر فیلد SNI اختیاری نیست؛ بخش «گواهی پنل» دامنه SSL فعال را نشان می‌دهد و اس‌ان‌آی همان دامنه گواهی است. نسخه هسته anytls-go در گزارش تشخیصی درست خوانده می‌شود و دکمه «افزودن پروتکل دوم» روی کارت تک‌پروتکلی برجسته است.
 

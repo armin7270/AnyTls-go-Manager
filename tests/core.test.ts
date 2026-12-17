@@ -699,7 +699,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.2');
+  assert.equal(PANEL_VERSION, '1.1.3');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1142,7 +1142,7 @@ test('1.1.0 protocol validation: legacy missing = anytls, bad value rejected', (
   assert.ok(legacy.ok && legacy.value.protocol === 'anytls');
   const hy2 = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 8444 });
   assert.ok(hy2.ok && hy2.value.protocol === 'hysteria2' && hy2.value.sni === '' && hy2.value.sniList.length === 0);
-  // 1.1.2: a user-supplied Hysteria2 SNI is ignored, never stored.
+  // 1.1.3: a user-supplied Hysteria2 SNI is ignored, never stored.
   const hy2sni = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 8445, sni: 'www.amazon.com', sniList: ['www.amazon.com'] });
   assert.ok(hy2sni.ok && hy2sni.value.sni === '' && hy2sni.value.sniList.length === 0);
   const bad = validateConfigInput({ remark: 'x', protocol: 'tuic', port: 8445, sni: 'cloudflare.com' });
@@ -1298,4 +1298,18 @@ test('1.1.1 classifyLogLevel: hysteria2 INFO on stderr is not an error', () => {
   assert.equal(stripAnsi(line).includes('\x1b'), false);
   // Words containing INFO inside other text must not misclassify.
   assert.equal(classifyLogLevel('plain stderr text', 'error'), 'error');
+});
+
+test('1.1.3 group profile: anytls default, hy2 domain server_name and alpn h3', () => {
+  const hy = { host: 'api.example.com', protocol: 'hysteria2' as const, port: 46437, password: 'x', remark: 'u', sni: '', insecure: true };
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'x', remark: 'u', sni: 'cloudflare.com' };
+  const cfg: any = generateHiddifySingBoxMulti([hy, any]);
+  assert.equal(cfg.outbounds[0].type, 'selector');
+  assert.equal(cfg.outbounds[0].default, 'u · AnyTLS');
+  const hyOut = cfg.outbounds.find((o: any) => o.type === 'hysteria2');
+  assert.equal(hyOut.tls.server_name, 'api.example.com');
+  assert.deepEqual(hyOut.tls.alpn, ['h3']);
+  assert.equal(hyOut.tls.insecure, false);
+  assert.match(directLinksFor(hy)[0], /sni=api\.example\.com/);
+  assert.match(directLinksFor(hy)[0], /alpn=h3/);
 });

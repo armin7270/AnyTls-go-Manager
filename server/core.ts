@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.2';
+export const PANEL_VERSION = '1.1.3';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -1134,7 +1134,7 @@ export function validateConfigInput(
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
   if (protocol === 'hysteria2') {
-    // 1.1.2: Hysteria2 has no user-chosen SNI. Any supplied value is
+    // 1.1.3: Hysteria2 has no user-chosen SNI. Any supplied value is
     // ignored; the server always uses the panel certificate domain or
     // the self-signed pin in outputs.
     sni = '';
@@ -1480,8 +1480,10 @@ export function generateAnyTlsLink(params: LinkParams): string {
 /** Standard Hysteria2 URI: hysteria2://password@host:port/?sni=&insecure=&pinSHA256=#remark */
 export function generateHysteria2Link(params: LinkParams): string {
   const query = new URLSearchParams();
-  const serverName = params.sni && isValidHostname(params.sni) ? params.sni : '';
+  const serverName =
+    params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
   if (serverName) query.set('sni', serverName);
+  query.set('alpn', 'h3');
   if (params.certPinSha256) {
     query.set('pinSHA256', params.certPinSha256);
     query.set('insecure', '1');
@@ -1597,7 +1599,8 @@ export function singBoxOutbounds(
         tls: {
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
-          insecure: Boolean(params.certPinSha256 || params.insecure),
+          alpn: ['h3'],
+          insecure: Boolean(params.certPinSha256),
         },
         ...(options.hiddify
           ? {}
@@ -1662,7 +1665,13 @@ export function generateSingBoxFullMulti(
   paramsList: LinkParams[],
   options: { hiddify?: boolean } = {},
 ): Record<string, unknown> {
-  const list = paramsList.length ? paramsList : [];
+  const list = [...paramsList].sort((a, b) =>
+    normalizeProtocol(a.protocol) === normalizeProtocol(b.protocol)
+      ? 0
+      : normalizeProtocol(a.protocol) === 'anytls'
+        ? -1
+        : 1,
+  );
   const memberOutbounds: Record<string, unknown>[] = [];
   const selectorTags: string[] = [];
   if (list.length === 1) {
@@ -1860,7 +1869,8 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `    port: ${item.port}`,
         `    password: ${yamlString(item.password)}`,
         ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
-        `    skip-cert-verify: ${item.certPinSha256 || item.insecure ? 'true' : 'false'}`,
+        `    skip-cert-verify: ${item.certPinSha256 ? 'true' : 'false'}`,
+        '    alpn: [h3]',
         ...(item.certPinSha256 ? [`    fingerprint: ${yamlString(item.certPinSha256)}`] : []),
         '    udp: true',
       );

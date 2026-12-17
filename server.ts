@@ -406,8 +406,8 @@ function normalizeData(data: AppData): boolean {
         `[Panel] Migration 1.1.1: Hysteria2 config "${cfg.remark}" leftover AnyTLS SNI "${cfg.sni}" cleared so the panel domain certificate can be used.`,
       );
       addAudit(data, 'config.hy2-sni-cleared', `${cfg.remark} port ${cfg.port}`);
-      cfg.sni = '';
-      cfg.sniList = [];
+      cfg.sni = (d.ssl?.domain || '').trim().toLowerCase();
+      cfg.sniList = [cfg.sni];
       cfg.certPinSha256 = undefined;
       changed = true;
     }
@@ -833,9 +833,12 @@ function commandExists(cmd: string): boolean {
 }
 
 async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
-  if (!appData.settings.firewallAuto || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  if (os.platform() !== 'linux' || !commandExists('ufw')) return;
+  if (!appData.settings.firewallAuto && protocol !== 'hysteria2') return;
   const proto = protocol === 'hysteria2' ? 'udp' : 'tcp';
   try {
+    const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
+    if (!st || !/Status:\s*active/i.test(st.stdout)) return;
     await execFileAsync('ufw', ['allow', `${port}/${proto}`], 10000);
   } catch (err: any) {
     console.warn(`[Panel] ufw allow ${port}/${proto} failed: ${err.message}`);
@@ -3618,9 +3621,12 @@ async function startServer() {
       protocol: normalizeProtocol(m.protocol),
       port: m.port,
       password: m.password,
-      sni: m.sni,
+      sni:
+        normalizeProtocol(m.protocol) === 'hysteria2' && appData.ssl?.status === 'active' && appData.ssl.domain
+          ? appData.ssl.domain
+          : m.sni,
       sniList: m.sniList,
-      insecure: m.insecure,
+      insecure: normalizeProtocol(m.protocol) === 'hysteria2' ? Boolean(m.certPinSha256) : m.insecure,
       remark: m.remark,
       certPinSha256: m.certPinSha256,
     });
@@ -3636,6 +3642,7 @@ async function startServer() {
     const groupSummary = subscriptionGroupSummary(members);
 
     const setSubHeaders = () => {
+      res.setHeader('Cache-Control', 'no-store');
       const totalBytes = groupSummary.trafficLimitBytes ?? 0;
       const expiries = members.map((m) => m.expireAt).filter(Boolean) as string[];
       const expireUnix = expiries.length
@@ -3714,7 +3721,10 @@ async function startServer() {
           trafficUsedBytes: ms.trafficUsedBytes,
           trafficLimitBytes: ms.trafficLimitBytes,
           expireAt: m.expireAt,
-          sni: normalizeProtocol(m.protocol) === 'hysteria2' ? m.sni || '' : effectiveSni(m.sni),
+          sni:
+            normalizeProtocol(m.protocol) === 'hysteria2'
+              ? m.sni || appData.ssl?.domain || ''
+              : effectiveSni(m.sni),
           certMode:
             normalizeProtocol(m.protocol) === 'hysteria2'
               ? m.certPinSha256
@@ -4005,7 +4015,10 @@ async function startServer() {
         status: processStatusFor(c),
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
-        sni: normalizeProtocol(c.protocol) === 'hysteria2' ? c.sni || '' : effectiveSni(c.sni),
+        sni:
+          normalizeProtocol(c.protocol) === 'hysteria2'
+            ? c.sni || appData.ssl?.domain || ''
+            : effectiveSni(c.sni),
         insecure:
           normalizeProtocol(c.protocol) === 'hysteria2' ? Boolean(c.certPinSha256) : true,
         certMode:

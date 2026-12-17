@@ -1,5 +1,9 @@
 # Changelog — تغییرات
 
+## 1.1.3 — 2026-12-18
+
+- Hysteria2 in the ONE group profile: outbound/link/Clash always carry the panel certificate domain as server_name with explicit ALPN h3, insecure only for a self-signed pin, AnyTLS is the selector default so a blocked UDP path cannot make the whole profile unavailable, subscription responses are no-store, diagnostics show the real server_name, and an active ufw gets the Hysteria2 UDP port opened automatically.
+
 ## 1.1.2 — 2026-12-18
 
 - Hysteria2 forms no longer show an optional SNI input: a "Panel
