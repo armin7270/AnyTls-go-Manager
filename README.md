@@ -43,12 +43,46 @@ is preserved on reinstall. A systemd service and the `anytls` CLI are installed.
 
 - از داخل پنل: بخش آپدیت، آخرین ریلیز anytls-go و آخرین وضعیت فورک را نشان می‌دهد و با تأیید شما آپدیت را با بکاپ خودکار داده و کد در `/opt/anytls-panel-backups/<timestamp>` اعمال می‌کند (فقط نصب standalone).
 - از ترمینال: `anytls` ← گزینه **Update** (با بکاپ)، **Backup** و **Rollback** (بازگشت دستی به بکاپ قبلی؛ داده فقط با تأیید جداگانه برگردانده می‌شود).
+- از نسخه قدیمی روی همان سرور: سرور را از نو نسازید و پنل قبلی را پاک نکنید. اول بکاپ بگیرید (`anytls` ← **Backup** یا کپی `/opt/anytls-panel/data`)، بعد روی همان سرور آپدیت/نصب کنید؛ نصب‌کننده داده موجود در `/opt/anytls-panel/data/config.json` را حفظ و پیش از جایگزینی در `/opt/anytls-panel-backups` بکاپ می‌گیرد.
 
 - In the panel: the update section checks the latest anytls-go release and
   fork state, and applies updates (standalone only) with an automatic backup
   of data + code under `/opt/anytls-panel-backups/<timestamp>`.
 - In the terminal: `anytls` → **Update** (with backup), **Backup**, and
   **Rollback** (manual restore; data is only restored with separate confirmation).
+
+## ضدنشست و Hiddify — Anti-Leak & Hiddify
+
+لینک `anytls://` به‌تنهایی DNS و مسیریابی را کنترل نمی‌کند؛ کلاینت تصمیم می‌گیرد
+ترافیک و DNS از کجا رد شوند. برای تونل کامل، از صفحه اشتراک هر کاربر
+**کانفیگ کامل sing-box** (پیشنهادی برای Hiddify) یا **Clash/Mihomo** را بگیرید:
+DNS از راه دور داخل تونل، مسیریابی نهایی از پروکسی، بدون rule مستقیم ایران و
+مدیریت صادقانه IPv6/UDP. در Hiddify هم Split Tunneling/Per-app را خاموش کنید،
+منطقه را روی Other بگذارید و بعد از اتصال با تست نشت IP/DNS بررسی کنید؛
+راهنمای قدم‌به‌قدم داخل خود صفحه اشتراک و مودال اشتراک پنل هست.
+
+An `anytls://` link alone does not control DNS or routing — the client decides.
+For a full tunnel, take the **full sing-box config** (recommended for Hiddify)
+or **Clash/Mihomo** config from each user's subscription page: remote DNS
+inside the tunnel, final route via proxy, no direct-Iran rules, honest
+IPv6/UDP handling. In Hiddify, disable Split Tunneling/Per-app, set Region to
+Other, and verify with an IP/DNS leak test after connecting. A step-by-step
+guide lives on the subscription page and in the panel's share modal.
+
+## لاگ زنده و گزارش تشخیصی — Live Logs & Diagnostics
+
+بخش **لاگ زنده** پنل، لاگ پنل و پروسس‌های AnyTLS را با فیلتر سطح/منبع،
+توقف/ادامه، کپی، اشتراک‌گذاری و دانلود فایل نشان می‌دهد. رمز کانفیگ، توکن
+اشتراک/نشست و IP کاربر خودکار ماسک می‌شوند. دکمه **کپی گزارش تشخیصی** یک
+بسته بدون رمز می‌سازد: نسخه‌ها، وضعیت پروسس‌ها، شمارش ترافیک، خروجی عمومی
+سرور با منبعش، DNS و IPv4/IPv6 سرور، خطاهای اخیر و چک‌لیست ضدنشست.
+
+The **Live logs** section shows panel and AnyTLS process logs with level/source
+filters, pause/resume, copy, share and file download. Config passwords,
+subscription/session tokens and client IPs are masked automatically. The
+**Copy diagnostic report** button builds a secret-free bundle: versions,
+process status, traffic accounting, server egress with its source, server DNS
+and IPv4/IPv6, recent errors and the anti-leak checklist.
 
 ## امنیت — Security
 

@@ -1,5 +1,21 @@
 # Changelog — تغییرات
 
+## 1.0.1 — 2026-12-17
+
+### فارسی
+
+- خروجی ضدنشست برای Hiddify/sing-box و Clash/Mihomo: کانفیگ کامل با DNS از راه دور داخل تونل، مسیریابی نهایی از پروکسی، بدون rule مستقیم ایران، مدیریت صادقانه IPv6 و UDP. لینک AnyTLS به‌تنهایی DNS و مسیریابی را کنترل نمی‌کند؛ راهنمای قدم‌به‌قدم Hiddify در صفحه اشتراک و مودال اشتراک اضافه شد.
+- لاگ زنده داخل پنل: لاگ پنل و پروسس‌های AnyTLS با فیلتر سطح/منبع، توقف/ادامه، پاک‌کردن نما، کپی، اشتراک‌گذاری و دانلود فایل. رمز کانفیگ، توکن اشتراک/نشست و IP کاربر خودکار ماسک می‌شوند.
+- گزارش تشخیصی یک‌کلیکه: نسخه پنل/هسته، وضعیت پروسس‌ها، شمارش ترافیک، خروجی عمومی سرور با منبع، DNS و IPv4/IPv6 سرور، خطاهای اخیر پاک‌سازی‌شده و چک‌لیست ضدنشست؛ بدون رمز و توکن.
+- آپدیت روی همان سرور: نصب‌کننده داده موجود را حفظ و پیش از جایگزینی بکاپ می‌گیرد؛ ساخت دوباره سرور لازم نیست.
+
+### English
+
+- Anti-leak exports for Hiddify/sing-box and Clash/Mihomo: full configs with remote DNS inside the tunnel, final route via proxy, no direct-Iran rules, and honest IPv6/UDP handling. An AnyTLS link alone does not control DNS or routing; a step-by-step Hiddify guide was added to the subscription page and share modal.
+- Live logs inside the panel: panel and AnyTLS process logs with level/source filters, pause/resume, clear view, copy, share and file download. Config passwords, subscription/session tokens and client IPs are masked automatically.
+- One-click diagnostic report: panel/core versions, process status, traffic accounting, server egress with its source, server DNS and IPv4/IPv6, redacted recent errors and an anti-leak checklist; no passwords or tokens.
+- Update on the same server: the installer preserves existing data and backs it up before replacing code; rebuilding the server is not required.
+
 ## 1.0.0 — 2026-12-17
 
 ### فارسی

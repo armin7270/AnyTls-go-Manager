@@ -68,10 +68,22 @@ echo ""
 
 INSTALL_DIR="/opt/anytls-panel"
 EXISTING_DATA=false
+LEGACY_DATA_FILE=""
 if [ -f "$INSTALL_DIR/data/config.json" ]; then
     EXISTING_DATA=true
     echo -e "${YELLOW}Existing panel data found in ${INSTALL_DIR}/data - it will be preserved.${NC}"
     echo ""
+elif command -v systemctl &> /dev/null; then
+    # Older/manual installs may keep data under the service WorkingDirectory.
+    # The unit is the authoritative pointer; never guess-scan the filesystem.
+    LEGACY_WD=$(systemctl show anytls-panel -p WorkingDirectory --value 2>/dev/null || true)
+    if [ -n "$LEGACY_WD" ] && [ "$LEGACY_WD" != "$INSTALL_DIR" ] && [ -f "$LEGACY_WD/data/config.json" ]; then
+        LEGACY_DATA_FILE="$LEGACY_WD/data/config.json"
+        EXISTING_DATA=true
+        echo -e "${YELLOW}Existing panel data found at ${LEGACY_DATA_FILE} (service WorkingDirectory).${NC}"
+        echo -e "${YELLOW}It will be backed up and migrated to ${INSTALL_DIR}/data/config.json.${NC}"
+        echo ""
+    fi
 fi
 
 # Ask for Panel Port
@@ -211,8 +223,48 @@ if [ "$EXISTING_DATA" = true ]; then
     DATA_BACKUP_DIR="/opt/anytls-panel-backups/pre-install-$(date +%Y%m%d%H%M%S)"
     mkdir -p "$DATA_BACKUP_DIR"
     chmod 700 "$DATA_BACKUP_DIR"
-    cp -a "$INSTALL_DIR/data" "$DATA_BACKUP_DIR/data"
-    echo "Existing data backed up to ${DATA_BACKUP_DIR}/data"
+    if [ -n "$LEGACY_DATA_FILE" ]; then
+        mkdir -p "$DATA_BACKUP_DIR/legacy-data"
+        cp -a "$(dirname "$LEGACY_DATA_FILE")/." "$DATA_BACKUP_DIR/legacy-data/"
+        cp -a "$LEGACY_DATA_FILE" "$INSTALL_DIR/data/config.json"
+        chmod 600 "$INSTALL_DIR/data/config.json"
+        echo "Legacy data backed up to ${DATA_BACKUP_DIR}/legacy-data and migrated to ${INSTALL_DIR}/data/config.json"
+    else
+        cp -a "$INSTALL_DIR/data" "$DATA_BACKUP_DIR/data"
+        echo "Existing data backed up to ${DATA_BACKUP_DIR}/data"
+    fi
+    if [ -f /etc/systemd/system/anytls-panel.service ]; then
+        cp -a /etc/systemd/system/anytls-panel.service "$DATA_BACKUP_DIR/anytls-panel.service"
+    fi
+    if [ -f "$INSTALL_DIR/.env" ]; then
+        cp -a "$INSTALL_DIR/.env" "$DATA_BACKUP_DIR/.env"
+    fi
+
+    # Validate the data we are about to preserve. A corrupt file must abort
+    # the update untouched (backup above), never be silently overwritten.
+    if ! node -e '
+const fs = require("fs");
+const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!data || typeof data !== "object" || !Array.isArray(data.configs) ||
+    !data.admin || typeof data.admin.username !== "string") {
+  console.error("config.json structure is invalid");
+  process.exit(1);
+}
+console.log(`Existing data validated: ${data.configs.length} config(s), panelPort=${data.panelPort || "?"}`);
+' "$INSTALL_DIR/data/config.json"; then
+        echo -e "${RED}[Error] Existing ${INSTALL_DIR}/data/config.json is not valid JSON/structure.${NC}"
+        echo -e "${RED}Update aborted before replacing anything. Backup: ${DATA_BACKUP_DIR}${NC}"
+        echo -e "${RED}Fix or restore the data file, then run the installer again.${NC}"
+        exit 1
+    fi
+
+    # Stop the old panel before replacing its files so its watchdog cannot
+    # rewrite data or respawn tunnels mid-update. Same unit name is reused
+    # and restarted at the end; nothing is uninstalled or deleted.
+    if command -v systemctl &> /dev/null && systemctl is-active --quiet anytls-panel 2>/dev/null; then
+        echo "Stopping running anytls-panel service for the update (it will be restarted)..."
+        systemctl stop anytls-panel || true
+    fi
 fi
 
 # Find source files to copy into /opt/anytls-panel
@@ -377,6 +429,25 @@ EOF
 systemctl daemon-reload
 systemctl enable anytls-panel
 systemctl restart anytls-panel
+
+# Verify the panel actually answers before claiming success.
+PANEL_OK=false
+for _ in $(seq 1 15); do
+    if curl -fsS -m 2 "http://127.0.0.1:${PANEL_PORT}/api/system-info" > /dev/null 2>&1; then
+        PANEL_OK=true
+        break
+    fi
+    sleep 1
+done
+if [ "$PANEL_OK" = true ]; then
+    echo -e "${GREEN}Panel health check passed on port ${PANEL_PORT}.${NC}"
+else
+    echo -e "${RED}[Warning] Panel did not answer on port ${PANEL_PORT} yet.${NC}"
+    echo -e "${YELLOW}Check: systemctl status anytls-panel && journalctl -u anytls-panel -n 30 --no-pager${NC}"
+    if [ -n "$DATA_BACKUP_DIR" ]; then
+        echo -e "${YELLOW}Your pre-update backup is safe at ${DATA_BACKUP_DIR}${NC}"
+    fi
+fi
 
 # Final report
 echo ""

@@ -197,3 +197,26 @@ export interface SubInfo {
   sni: string;
   link: string;
 }
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export interface LiveLogEntry {
+  id: number;
+  t: string;
+  level: LogLevel;
+  source: string;
+  sourceLabel: string;
+  message: string;
+}
+
+export interface LogsResponse {
+  entries: LiveLogEntry[];
+  lastId: number;
+  sources: Array<{ id: string; label: string }>;
+  serverTime: string;
+}
+
+export interface DiagnosticsResponse {
+  report: string;
+  data: Record<string, unknown>;
+}

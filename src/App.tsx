@@ -32,6 +32,8 @@ import {
   Loader2,
   LogOut,
   Moon,
+  Pause,
+  Play,
   Pencil,
   Plus,
   Power,
@@ -58,6 +60,7 @@ import type {
   AuditEntry,
   ConfigPayload,
   ConfigProcessDetails,
+  LiveLogEntry,
   ProcessStatus,
   RenewOptions,
   ServerStatus,
@@ -1214,7 +1217,7 @@ function QrShareModal({
           {(
             [
               ['anytls', 'AnyTLS'],
-              ['singbox', 'sing-box'],
+              ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
           ).map(([key, label]) => (
@@ -1245,6 +1248,8 @@ function QrShareModal({
           </button>
         </div>
 
+        <AntiLeakGuide />
+
         <div className="w-full" style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
           <span className="field-label">{t('subLink')}</span>
           <div className="flex gap-2">
@@ -1258,6 +1263,13 @@ function QrShareModal({
             <a className="btn btn-sm flex-1" href={subUrlOf(config)} target="_blank" rel="noreferrer">
               <Share2 size={15} />
               {t('openSubPage')}
+            </a>
+            <a
+              className="btn btn-sm btn-primary flex-1"
+              href={`hiddify://import/${window.location.origin}/api/sub/${config.subToken}?format=hiddify#${encodeURIComponent(config.remark)}`}
+            >
+              <Share2 size={15} />
+              {t('addToHiddify')}
             </a>
             <button type="button" className="btn btn-sm btn-danger flex-1" onClick={rotate}>
               <RotateCcw size={15} />
@@ -2102,6 +2114,266 @@ type ModalState =
   | { kind: 'install' }
   | null;
 
+
+/* ------------------------------------------------------------------ */
+/* Live logs + one-click diagnostic report                             */
+/* ------------------------------------------------------------------ */
+
+function formatLogEntries(entries: LiveLogEntry[]): string {
+  return entries
+    .map((e) => `[${e.t}] [${e.level}] [${e.sourceLabel}] ${e.message}`)
+    .join('\n');
+}
+
+function downloadTextFile(text: string, filename: string): void {
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function shareOrDownload(title: string, text: string, filename: string): Promise<boolean> {
+  const nav = navigator as Navigator & {
+    share?: (data: { title: string; text: string }) => Promise<void>;
+  };
+  if (typeof nav.share === 'function') {
+    try {
+      await nav.share({ title, text });
+      return true;
+    } catch (err: any) {
+      if (err && err.name === 'AbortError') return true; // user cancelled
+    }
+  }
+  downloadTextFile(text, filename);
+  return false;
+}
+
+function LiveLogsSection() {
+  const { t, lang, toast, copyText } = useUi();
+  const [entries, setEntries] = useState<LiveLogEntry[]>([]);
+  const [sources, setSources] = useState<Array<{ id: string; label: string }>>([]);
+  const [level, setLevel] = useState('all');
+  const [source, setSource] = useState('all');
+  const [paused, setPaused] = useState(false);
+  const [error, setError] = useState('');
+  const [diagBusy, setDiagBusy] = useState(false);
+  const lastIdRef = useRef(0);
+  const clearedBeforeRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pausedRef = useRef(false);
+  pausedRef.current = paused;
+
+  const load = useCallback(
+    async (reset: boolean) => {
+      try {
+        const res = await api.getLogs({
+          since: reset ? 0 : lastIdRef.current,
+          level,
+          source,
+          limit: 300,
+        });
+        setSources(res.sources);
+        lastIdRef.current = Math.max(lastIdRef.current, res.lastId);
+        setEntries((prev) => {
+          const base = reset ? [] : prev;
+          const seen = new Set(base.map((e) => e.id));
+          const merged = [...base, ...res.entries.filter((e) => !seen.has(e.id) && e.id > clearedBeforeRef.current)];
+          return merged.slice(-1000);
+        });
+        setError('');
+      } catch (err) {
+        setError(errorMessage(err, t));
+      }
+    },
+    [level, source, t],
+  );
+
+  useEffect(() => {
+    lastIdRef.current = 0;
+    void load(true);
+  }, [load]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!pausedRef.current && !document.hidden) void load(false);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && !paused) el.scrollTop = el.scrollHeight;
+  }, [entries, paused]);
+
+  const logText = formatLogEntries(entries);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+  const shareLogs = async () => {
+    const shared = await shareOrDownload(t('liveLogsTitle'), logText, `anytls-logs-${stamp}.log`);
+    if (!shared) toast(t('shareFailed'), 'info');
+  };
+
+  const diagnostic = async (mode: 'copy' | 'share') => {
+    setDiagBusy(true);
+    try {
+      const res = await api.getDiagnostics(lang);
+      if (mode === 'copy') {
+        await copyText(res.report);
+      } else {
+        const shared = await shareOrDownload(t('diagnosticTitle'), res.report, `anytls-diagnostic-${stamp}.txt`);
+        if (!shared) toast(t('shareFailed'), 'info');
+      }
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const levelColor = (lv: string) =>
+    lv === 'error' ? 'var(--error)' : lv === 'warn' ? 'var(--connecting, #f59e0b)' : 'var(--muted)';
+
+  return (
+    <>
+      <section className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1>{t('liveLogsTitle')}</h1>
+          <p className="subtitle">{t('liveLogsSubtitle')}</p>
+        </div>
+        <span className={`badge ${paused ? 'badge-amber' : 'badge-green'}`}>
+          <span className="dot" />
+          {paused ? t('logPaused') : t('logLive')}
+        </span>
+      </section>
+
+      <section className="card p-4 flex flex-wrap items-center gap-3">
+        <div className="min-w-0 flex-1" style={{ minWidth: 200 }}>
+          <p className="font-bold flex items-center gap-2">
+            <ShieldCheck size={17} style={{ color: 'var(--accent)' }} />
+            {t('diagnosticTitle')}
+          </p>
+          <p className="text-sm mt-1" style={{ color: 'var(--muted)' }}>{t('diagnosticHint')}</p>
+        </div>
+        <button type="button" className="btn btn-primary" disabled={diagBusy} onClick={() => void diagnostic('copy')}>
+          {diagBusy ? <Loader2 size={16} className="spin" /> : <Copy size={16} />}
+          {t('diagnosticCopy')}
+        </button>
+        <button type="button" className="btn" disabled={diagBusy} onClick={() => void diagnostic('share')}>
+          <Share2 size={16} />
+          {t('diagnosticShare')}
+        </button>
+      </section>
+
+      <section className="card p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select className="input" style={{ width: 'auto' }} value={level} onChange={(e) => setLevel(e.target.value)} aria-label={t('logLevelAll')}>
+            <option value="all">{t('logLevelAll')}</option>
+            <option value="info">{t('logLevelInfo')}</option>
+            <option value="warn">{t('logLevelWarn')}</option>
+            <option value="error">{t('logLevelError')}</option>
+          </select>
+          <select className="input" style={{ width: 'auto', maxWidth: '100%' }} value={source} onChange={(e) => setSource(e.target.value)} aria-label={t('logSourceAll')}>
+            <option value="all">{t('logSourceAll')}</option>
+            {sources.map((src) => (
+              <option key={src.id} value={src.id}>{src.label}</option>
+            ))}
+          </select>
+          <div className="flex-1" />
+          <button type="button" className="btn btn-sm" onClick={() => setPaused((v) => !v)}>
+            {paused ? <Play size={15} /> : <Pause size={15} />}
+            {paused ? t('logResume') : t('logPause')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              clearedBeforeRef.current = lastIdRef.current;
+              setEntries([]);
+            }}
+          >
+            <Trash2 size={15} />
+            {t('logClearView')}
+          </button>
+        </div>
+
+        {error && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">{error}</p>
+        )}
+
+        <div
+          ref={scrollRef}
+          className="mono text-xs rounded-xl overflow-auto p-3 live-log-box"
+          dir="ltr"
+          style={{
+            background: 'var(--surface2)',
+            border: '1px solid var(--border)',
+            minHeight: 240,
+            textAlign: 'start',
+          }}
+        >
+          {entries.length === 0 ? (
+            <p style={{ color: 'var(--muted)' }}>{t('logEmpty')}</p>
+          ) : (
+            entries.map((e) => (
+              <div key={e.id} className="whitespace-pre-wrap break-all" style={{ lineHeight: 1.7 }}>
+                <span style={{ color: 'var(--muted)' }}>{e.t.slice(11, 19)}</span>{' '}
+                <span style={{ color: levelColor(e.level), fontWeight: 700 }}>[{e.level}]</span>{' '}
+                <span style={{ color: 'var(--accent)' }}>[{e.sourceLabel}]</span>{' '}
+                <span>{e.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="btn btn-primary flex-1" style={{ minWidth: 140 }} disabled={!entries.length} onClick={() => void copyText(logText)}>
+            <Copy size={16} />
+            {t('logCopy')}
+          </button>
+          <button type="button" className="btn flex-1" style={{ minWidth: 140 }} disabled={!entries.length} onClick={() => void shareLogs()}>
+            <Share2 size={16} />
+            {t('logShare')}
+          </button>
+          <button
+            type="button"
+            className="btn flex-1"
+            style={{ minWidth: 140 }}
+            disabled={!entries.length}
+            onClick={() => downloadTextFile(logText, `anytls-logs-${stamp}.log`)}
+          >
+            <Download size={16} />
+            {t('logDownload')}
+          </button>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function AntiLeakGuide() {
+  const { t } = useUi();
+  const steps = ['hiddifyStep1', 'hiddifyStep2', 'hiddifyStep3', 'hiddifyStep4', 'hiddifyStep5', 'hiddifyStep6'] as const;
+  return (
+    <div className="w-full rounded-xl p-3 text-start" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
+      <p className="font-bold text-sm flex items-center gap-2">
+        <ShieldCheck size={16} style={{ color: 'var(--accent)' }} />
+        {t('antiLeakTitle')}
+      </p>
+      <p className="text-xs mt-1" style={{ color: 'var(--muted)', lineHeight: 1.8 }}>{t('antiLeakNote')}</p>
+      <ol className="text-xs mt-2 flex flex-col gap-1.5" style={{ lineHeight: 1.8, paddingInlineStart: '1.1rem', listStyle: 'decimal' }}>
+        {steps.map((key) => (
+          <li key={key}>{t(key)}</li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function Dashboard({
   username,
   configs,
@@ -2135,10 +2407,17 @@ function Dashboard({
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs') => {
     setNavSection(id);
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (id === 'logs') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    // Wait a tick so the dashboard view is mounted again after logs.
+    setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
   };
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -2147,7 +2426,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.0';
+    : 'v1.0.1';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -2297,6 +2576,10 @@ function Dashboard({
           <span className="nav-icon"><List size={18} /></span>
           {t('navConfigs')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'logs' ? 'active' : ''}`} onClick={() => goSection('logs')}>
+          <span className="nav-icon"><ScrollText size={18} /></span>
+          {t('navLogs')}
+        </button>
         <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
@@ -2389,6 +2672,10 @@ function Dashboard({
       </header>
 
       <main className="page-wrap" id="dashboard">
+        {navSection === 'logs' ? (
+          <LiveLogsSection />
+        ) : (
+          <>
         <section className="card page-head">
           <div className="min-w-0 flex-1">
             <h1>{t('configsTitle')}</h1>
@@ -2664,6 +2951,8 @@ function Dashboard({
             </table>
           </section>
         )}
+          </>
+        )}
       </main>
       </div>
 
@@ -2674,11 +2963,15 @@ function Dashboard({
         </button>
         <button type="button" className={navSection === 'configs' ? 'active' : ''} onClick={() => goSection('configs')}>
           <List size={17} />
-          {t('navConfigs')}
+          {t('navConfigsShort')}
         </button>
         <button type="button" onClick={() => setModal({ kind: 'create' })}>
           <Plus size={17} />
           {t('create')}
+        </button>
+        <button type="button" className={navSection === 'logs' ? 'active' : ''} onClick={() => goSection('logs')}>
+          <ScrollText size={17} />
+          {t('navLogs')}
         </button>
         <button type="button" onClick={() => setModal({ kind: 'settings' })}>
           <Settings size={17} />
@@ -3026,7 +3319,14 @@ function SubPage({ token }: { token: string }) {
               </div>
             </dl>
 
-            <button type="button" className="btn btn-primary w-full" onClick={() => copyText(info.link)}>
+            <a
+              className="btn btn-primary w-full"
+              href={`hiddify://import/${window.location.origin}/api/sub/${token}?format=hiddify#${encodeURIComponent(info.remark)}`}
+            >
+              <Share2 size={16} />
+              {t('addToHiddify')}
+            </a>
+            <button type="button" className="btn w-full" onClick={() => copyText(info.link)}>
               <Link2 size={16} />
               {t('subCopyLink')}
             </button>
@@ -3040,6 +3340,10 @@ function SubPage({ token }: { token: string }) {
                 {t('subCopyClash')}
               </button>
             </div>
+            <p className="text-xs font-bold self-start" style={{ color: 'var(--accent)' }}>
+              ★ {t('recommendedFormat')}: sing-box
+            </p>
+            <AntiLeakGuide />
           </>
         )}
       </div>

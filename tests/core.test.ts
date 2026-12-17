@@ -10,6 +10,7 @@ import {
   daysRemaining,
   generateAnyTlsLink,
   generateSingBox,
+  generateSingBoxFull,
   generateClash,
   parseNftCounters,
   counterDelta,
@@ -17,6 +18,10 @@ import {
   sanitizeTags,
   isValidHostname,
   isValidHost,
+  redactLogText,
+  filterLogEntries,
+  buildDiagnosticReport,
+  type LogEntry,
 } from '../server/core';
 
 const validInput = {
@@ -215,7 +220,30 @@ test('generateSingBox outbound shape', () => {
   assert.deepEqual(out.tls, { enabled: true, server_name: 'cloudflare.com', insecure: true });
 });
 
-test('generateClash YAML shape', () => {
+test('generateSingBoxFull is a full anti-leak config', () => {
+  const cfg = generateSingBoxFull(linkParams) as any;
+  // Remote DNS inside the tunnel, FakeIP for A/AAAA, ipv4_only honesty
+  const remote = cfg.dns.servers.find((x: any) => x.tag === 'dns-remote');
+  assert.equal(remote.detour, 'proxy');
+  assert.equal(cfg.dns.final, 'dns-remote');
+  assert.equal(cfg.dns.strategy, 'ipv4_only');
+  assert.ok(cfg.dns.servers.some((x: any) => x.type === 'fakeip'));
+  // TUN full tunnel + hijack-dns + final proxy, no direct-Iran rule
+  const tun = cfg.inbounds.find((x: any) => x.type === 'tun');
+  assert.equal(tun.auto_route, true);
+  assert.equal(tun.strict_route, true);
+  assert.equal(cfg.route.final, 'proxy');
+  assert.ok(cfg.route.rules.some((r: any) => r.action === 'hijack-dns'));
+  assert.ok(!JSON.stringify(cfg.route).includes('geoip'));
+  const outbound = cfg.outbounds.find((x: any) => x.type === 'anytls');
+  assert.equal(outbound.tag, 'proxy');
+  assert.equal(outbound.tls.server_name, 'cloudflare.com');
+  // No ad-filtering DNS, no ECS
+  assert.ok(!JSON.stringify(cfg).includes('adguard'));
+  assert.ok(!JSON.stringify(cfg).includes('client_subnet'));
+});
+
+test('generateClash YAML is a full anti-leak Mihomo config', () => {
   const yaml = generateClash(linkParams);
   assert.match(yaml, /^proxies:/m);
   assert.match(yaml, /type: anytls/);
@@ -223,6 +251,19 @@ test('generateClash YAML shape', () => {
   assert.match(yaml, /port: 8443/);
   assert.match(yaml, /sni: "cloudflare\.com"/);
   assert.match(yaml, /skip-cert-verify: true/);
+  assert.match(yaml, /udp: true/);
+  assert.match(yaml, /enhanced-mode: fake-ip/);
+  assert.match(yaml, /respect-rules: true/);
+  assert.match(yaml, /#PROXY/);
+  assert.match(yaml, /ipv6: false/);
+  assert.match(yaml, /- MATCH,PROXY\s*$/);
+  // No direct-Iran / geo rules, no ad-filter DNS
+  assert.ok(!/GEOIP|GEOSITE/i.test(yaml));
+  assert.ok(!yaml.toLowerCase().includes('adguard'));
+  // Only private ranges are DIRECT
+  const directRules = yaml.split('\n').filter((l) => l.includes(',DIRECT'));
+  assert.ok(directRules.length > 0);
+  assert.ok(directRules.every((l) => /127\.|10\.|172\.16|192\.168|169\.254|::1|fc00|fe80/.test(l)));
 });
 
 test('parseNftCounters parses nft -j JSON and sums in+out per port', () => {
@@ -357,4 +398,68 @@ test('validateBackup rejects structural problems', () => {
   const badHost: any = makeBackup();
   badHost.data.publicHost = 'https://example.com/path';
   assert.equal(validateBackup(badHost).ok, false);
+});
+
+test('redactLogText masks known secrets and URL-encoded forms', () => {
+  const out = redactLogText('spawn -p p@ss word link anytls://p%40ss%20word@h:443#x', ['p@ss word']);
+  assert.ok(!out.includes('p@ss word'));
+  assert.ok(!out.includes('p%40ss'));
+  assert.match(out, /anytls:\/\/\*\*\*\*\*\*@h:443/);
+});
+
+test('redactLogText masks bearer, password pairs, sub tokens and JSON secrets', () => {
+  const out = redactLogText(
+    'Authorization: Bearer abcdef0123456789 password=hunter2 token: xyz123456 {"password":"jsonsecret","subToken":"tok123456"} GET /sub/AbCdEfGh12345678',
+  );
+  for (const secret of ['abcdef0123456789', 'hunter2', 'xyz123456', 'jsonsecret', 'tok123456', 'AbCdEfGh12345678']) {
+    assert.ok(!out.includes(secret), `leaked ${secret}`);
+  }
+});
+
+test('redactLogText masks client IPs but keeps times and loopback', () => {
+  const out = redactLogText('[12:53:46] client 85.133.10.20 via 2001:db8:85a3::8a2e listen 0.0.0.0:8443 local 127.0.0.1');
+  assert.match(out, /12:53:46/);
+  assert.match(out, /85\.133\.\*\.\*/);
+  assert.ok(!out.includes('85a3'));
+  assert.match(out, /0\.0\.0\.0:8443/);
+  assert.match(out, /127\.0\.0\.1/);
+});
+
+test('filterLogEntries filters by since, level, source and limit', () => {
+  const mk = (id: number, level: LogEntry['level'], source: string): LogEntry => ({
+    id, t: '2026-12-17T00:00:00Z', level, source, sourceLabel: source, message: `m${id}`,
+  });
+  const entries = [mk(1, 'info', 'panel'), mk(2, 'error', 'cfg-1'), mk(3, 'warn', 'panel'), mk(4, 'error', 'panel')];
+  assert.deepEqual(filterLogEntries(entries, { sinceId: 2 }).map((e) => e.id), [3, 4]);
+  assert.deepEqual(filterLogEntries(entries, { level: 'error' }).map((e) => e.id), [2, 4]);
+  assert.deepEqual(filterLogEntries(entries, { source: 'panel' }).map((e) => e.id), [1, 3, 4]);
+  assert.deepEqual(filterLogEntries(entries, { limit: 2 }).map((e) => e.id), [3, 4]);
+});
+
+test('buildDiagnosticReport is honest about unavailable data and carries checklist', () => {
+  const report = buildDiagnosticReport({
+    generatedAt: '2026-12-17T10:00:00Z',
+    panelVersion: '1.0.1',
+    coreVersion: 'unknown',
+    coreInstalled: false,
+    standalone: true,
+    osInfo: 'Linux test',
+    uptimeSeconds: 3600,
+    publicHost: '',
+    panelPort: 3000,
+    panelListening: true,
+    egress: { ipv4: null, country: null, city: null, source: 'ipapi.co', error: 'timeout' },
+    serverIpv4: ['203.0.113.10'],
+    serverIpv6: [],
+    dnsResolvers: ['1.1.1.1'],
+    trafficAccounting: { enabled: true, method: 'unavailable', lastSyncAt: null, error: 'nft missing' },
+    processes: [{ remark: 'User-01', port: 8443, status: 'failed', pid: null, listening: false, error: 'binary missing' }],
+    recentErrors: ['[error] something 85.133.*.*'],
+  }, 'fa');
+  assert.match(report, /1\.0\.1/);
+  assert.match(report, /method=unavailable/);
+  assert.match(report, /nft missing/);
+  assert.match(report, /timeout/);
+  assert.match(report, /Hiddify/);
+  assert.ok(!report.includes('password='));
 });

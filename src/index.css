@@ -804,3 +804,12 @@ button.badge:hover { filter: brightness(1.2); }
   .auth-wrap .brand-underline { display: none; }
   .bottom-nav { inset-inline: 10px; }
 }
+
+/* Live logs + 5-item bottom nav fit */
+.live-log-box { height: 52dvh; }
+@media (max-width: 640px) {
+  .live-log-box { height: 40dvh; }
+  .bottom-nav { gap: 2px; padding: 5px; }
+  .bottom-nav button { font-size: 0.72rem; padding: 8px 2px; gap: 3px; min-width: 0; }
+  .bottom-nav button svg { flex: none; }
+}

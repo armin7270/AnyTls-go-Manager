@@ -16,6 +16,7 @@ import fs from 'fs';
 import os from 'os';
 import net from 'net';
 import crypto from 'crypto';
+import dns from 'dns';
 import { spawn, ChildProcess, execFile } from 'child_process';
 import * as archiverModule from 'archiver';
 
@@ -30,11 +31,19 @@ import {
   daysRemaining,
   generateAnyTlsLink,
   generateSingBox,
+  generateSingBoxFull,
   generateClash,
   parseNftCounters,
   counterDelta,
   validateBackup,
   isValidHost,
+  redactLogText,
+  filterLogEntries,
+  buildDiagnosticReport,
+  MAX_LOG_ENTRIES,
+  MAX_LOG_MESSAGE_CHARS,
+  type LogEntry,
+  type LogLevel,
 } from './server/core';
 
 function createZipArchive(options?: any) {
@@ -349,6 +358,65 @@ function loadInitialData(): AppData {
 
 let appData: AppData = loadInitialData();
 
+// ---------------------------------------------------------------------------
+// Live log buffer (panel + anytls processes), redacted at ingest.
+// Admin-only via GET /api/logs; capped ring, never persisted to disk.
+// ---------------------------------------------------------------------------
+
+const liveLogs: LogEntry[] = [];
+let nextLogId = 1;
+
+function knownSecrets(): string[] {
+  const secrets: string[] = [];
+  for (const cfg of appData.configs) {
+    if (cfg.password) secrets.push(cfg.password);
+    if (cfg.subToken) secrets.push(cfg.subToken);
+  }
+  try {
+    for (const token of sessions.keys()) secrets.push(token);
+  } catch {
+    // sessions map not initialized yet during early startup
+  }
+  return secrets;
+}
+
+function pushLog(level: LogLevel, source: string, sourceLabel: string, message: string): void {
+  const clean = redactLogText(String(message), knownSecrets()).slice(0, MAX_LOG_MESSAGE_CHARS);
+  if (!clean.trim()) return;
+  liveLogs.push({
+    id: nextLogId++,
+    t: new Date().toISOString(),
+    level,
+    source,
+    sourceLabel,
+    message: clean,
+  });
+  if (liveLogs.length > MAX_LOG_ENTRIES) liveLogs.splice(0, liveLogs.length - MAX_LOG_ENTRIES);
+}
+
+// Mirror panel console output into the live buffer so the admin sees the
+// same lines journald gets. Process stdout/stderr already lands in the
+// buffer per-config via addProcessLog, so its console echo is skipped here.
+let mirroringConsole = false;
+for (const level of ['log', 'warn', 'error'] as const) {
+  const original = console[level].bind(console);
+  console[level] = (...args: unknown[]) => {
+    original(...args);
+    if (mirroringConsole) return;
+    const text = args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ');
+    if (/^\[AnyTLS \d+\]/.test(text)) return;
+    mirroringConsole = true;
+    try {
+      pushLog(level === 'log' ? 'info' : level, 'panel', 'Panel', text);
+    } catch {
+      // logging must never crash the panel
+    } finally {
+      mirroringConsole = false;
+    }
+  };
+}
+
+
 function isStandalone(): boolean {
   return (
     appData.isStandalone === true ||
@@ -451,12 +519,15 @@ function maskSecret(text: string, secret: string): string {
   return text.split(secret).join('******');
 }
 
-function addProcessLog(configId: string, message: string): void {
+function addProcessLog(configId: string, message: string, level: LogLevel = 'info'): void {
   const info = activeProcesses.get(configId);
   if (!info) return;
   const timestamp = new Date().toLocaleTimeString('en-GB');
-  info.logs.push(`[${timestamp}] ${message}`);
+  const clean = redactLogText(message, knownSecrets());
+  info.logs.push(`[${timestamp}] ${clean}`);
   if (info.logs.length > 100) info.logs.splice(0, info.logs.length - 100);
+  const cfg = appData.configs.find((c) => c.id === configId);
+  pushLog(level, configId, cfg ? `${cfg.remark} :${cfg.port}` : `:${info.port}`, clean);
 }
 
 function setConfigProcessError(configId: string, error: string): void {
@@ -629,7 +700,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   if (!binaryPath) {
     info.status = 'failed';
     info.error = 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
-    addProcessLog(config.id, info.error);
+    addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark}, Port: ${config.port})`);
     return false;
@@ -639,7 +710,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   if (await isPortOccupied(config.port)) {
     info.status = 'failed';
     info.error = `Port ${config.port} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
-    addProcessLog(config.id, info.error);
+    addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
     return false;
@@ -683,7 +754,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     child.stderr?.on('data', (data: Buffer) => {
       const msg = maskSecret(data.toString().trim(), config.password);
       if (msg) {
-        addProcessLog(config.id, msg);
+        addProcessLog(config.id, msg, 'error');
         console.error(`[AnyTLS ${config.port}] ${msg}`);
       }
     });
@@ -691,7 +762,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
       info.status = 'failed';
       info.error = `Process error: ${err.message}`;
       info.lastAttemptAt = Date.now();
-      addProcessLog(config.id, info.error);
+      addProcessLog(config.id, info.error, 'error');
       setConfigProcessError(config.id, info.error);
       console.error(`[AnyTLS ${config.port}] Process error: ${err.message}`);
     });
@@ -716,7 +787,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   } catch (err: any) {
     info.status = 'failed';
     info.error = `Failed to launch process: ${err.message}`;
-    addProcessLog(config.id, info.error);
+    addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.error(`[AnyTLS ${config.port}] Failed to launch: ${err.message}`);
     return false;
@@ -1874,7 +1945,7 @@ async function startServer() {
       isListening: portCheck.isListening,
       listenDetails: portCheck.details,
       startedAt: info?.startedAt ?? null,
-      logs: info?.logs || [],
+      logs: (info?.logs || []).map((line) => redactLogText(line, knownSecrets())),
     });
   });
 
@@ -1936,13 +2007,42 @@ async function startServer() {
       remark: cfg.remark,
     };
     const format = typeof req.query.format === 'string' ? req.query.format : 'json';
+    const link = generateAnyTlsLink(params);
+
+    // Headers Hiddify reads from a subscription response. They carry only
+    // display/usage metadata; Hiddify builds DNS/routing from its own
+    // settings, so the anti-leak guide in the panel is part of the output.
+    const setSubHeaders = () => {
+      const totalBytes = cfg.trafficLimitGB > 0 ? Math.round(cfg.trafficLimitGB * 1024 ** 3) : 0;
+      const expireUnix = cfg.expireAt ? Math.floor(new Date(cfg.expireAt).getTime() / 1000) : 0;
+      res.setHeader('profile-title', `base64:${Buffer.from(cfg.remark, 'utf-8').toString('base64')}`);
+      res.setHeader(
+        'subscription-userinfo',
+        `upload=0; download=${Math.max(0, Math.round(cfg.trafficUsedBytes))}; total=${totalBytes}; expire=${expireUnix}`,
+      );
+      res.setHeader('profile-update-interval', '12');
+      res.setHeader('support-url', `https://github.com/${GITHUB_FORK}`);
+      res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
+    };
 
     if (format === 'anytls') {
+      setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.send(generateAnyTlsLink(params) + '\n');
+      res.send(link + '\n');
+      return;
+    }
+    if (format === 'hiddify') {
+      // Base64 link list: the format Hiddify imports as a subscription.
+      setSubHeaders();
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(Buffer.from(link + '\n', 'utf-8').toString('base64') + '\n');
       return;
     }
     if (format === 'singbox') {
+      res.json(generateSingBoxFull(params));
+      return;
+    }
+    if (format === 'singbox-outbound') {
       res.json(generateSingBox(params));
       return;
     }
@@ -1952,7 +2052,9 @@ async function startServer() {
       return;
     }
     if (format !== 'json') {
-      res.status(400).json({ error: "format must be one of 'json', 'anytls', 'singbox', 'clash'" });
+      res.status(400).json({
+        error: "format must be one of 'json', 'anytls', 'hiddify', 'singbox', 'singbox-outbound', 'clash'",
+      });
       return;
     }
 
@@ -1967,7 +2069,15 @@ async function startServer() {
       host,
       port: cfg.port,
       sni: cfg.sni,
-      link: generateAnyTlsLink(params),
+      link,
+      formats: {
+        hiddify: `/api/sub/${cfg.subToken}?format=hiddify`,
+        anytls: `/api/sub/${cfg.subToken}?format=anytls`,
+        singbox: `/api/sub/${cfg.subToken}?format=singbox`,
+        clash: `/api/sub/${cfg.subToken}?format=clash`,
+      },
+      antiLeakNote:
+        'An AnyTLS link alone does not control DNS/routing. In Hiddify use the hiddify subscription and apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
     });
   });
 
@@ -2049,6 +2159,169 @@ async function startServer() {
   // Public, minimal system info (no IP, no config data).
   app.get('/api/system-info', (_req: Request, res: Response) => {
     res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION });
+  });
+
+  // -------------------------------------------------- Live logs + diagnostics
+  const logHits = new Map<string, number[]>();
+
+  app.get('/api/logs', requireAuth, (req: Request, res: Response) => {
+    const ip = clientIp(req);
+    const now = Date.now();
+    const hits = (logHits.get(ip) || []).filter((t) => now - t < 60_000);
+    if (hits.length >= 180) {
+      res.setHeader('Retry-After', '30');
+      res.status(429).json({ error: 'Too many log requests' });
+      return;
+    }
+    hits.push(now);
+    logHits.set(ip, hits);
+
+    const sinceRaw = Number(req.query.since);
+    const limitRaw = Number(req.query.limit);
+    const levelRaw = typeof req.query.level === 'string' ? req.query.level : 'all';
+    const sourceRaw = typeof req.query.source === 'string' ? req.query.source : 'all';
+    if (!['all', 'info', 'warn', 'error'].includes(levelRaw)) {
+      res.status(400).json({ error: "level must be one of 'all', 'info', 'warn', 'error'" });
+      return;
+    }
+    const entries = filterLogEntries(liveLogs, {
+      sinceId: Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0,
+      level: levelRaw as LogLevel | 'all',
+      source: sourceRaw,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 300,
+    });
+    const sources = [
+      { id: 'panel', label: 'Panel' },
+      ...appData.configs.map((c) => ({ id: c.id, label: `${c.remark} :${c.port}` })),
+    ];
+    res.json({
+      entries,
+      lastId: liveLogs.length ? liveLogs[liveLogs.length - 1].id : 0,
+      sources,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  interface EgressInfo {
+    ipv4: string | null;
+    country: string | null;
+    city: string | null;
+    source: string;
+    error: string | null;
+  }
+  let egressCache: { at: number; value: EgressInfo } | null = null;
+
+  async function fetchEgress(): Promise<EgressInfo> {
+    if (egressCache && Date.now() - egressCache.at < 10 * 60 * 1000) return egressCache.value;
+    let value: EgressInfo;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch('https://ipapi.co/json/', {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'TipsTopNetwork-AnyTLS-Panel' },
+        });
+        if (!res.ok) throw new Error(`ipapi.co responded ${res.status}`);
+        const json: any = await res.json();
+        value = {
+          ipv4: typeof json.ip === 'string' && isValidHost(json.ip) ? json.ip : null,
+          country: typeof json.country_name === 'string' ? json.country_name : null,
+          city: typeof json.city === 'string' ? json.city : null,
+          source: 'ipapi.co',
+          error: null,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err: any) {
+      value = {
+        ipv4: cachedServerIp && cachedServerIp !== '127.0.0.1' ? cachedServerIp : null,
+        country: null,
+        city: null,
+        source: 'panel-detected-ip (geo lookup failed)',
+        error: redactLogText(String(err.message || err), knownSecrets()),
+      };
+    }
+    egressCache = { at: Date.now(), value };
+    return value;
+  }
+
+  function serverAddresses(): { ipv4: string[]; ipv6: string[] } {
+    const ipv4: string[] = [];
+    const ipv6: string[] = [];
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+      for (const iface of ifaces[name] || []) {
+        if (iface.internal) continue;
+        if (iface.family === 'IPv4') ipv4.push(iface.address);
+        else if (iface.family === 'IPv6' && !iface.address.toLowerCase().startsWith('fe80:')) ipv6.push(iface.address);
+      }
+    }
+    return { ipv4: [...new Set(ipv4)], ipv6: [...new Set(ipv6)] };
+  }
+
+  function dnsResolvers(): string[] {
+    const found = new Set<string>();
+    try {
+      for (const server of dns.getServers()) if (server) found.add(server);
+    } catch {}
+    try {
+      const resolv = fs.readFileSync('/etc/resolv.conf', 'utf-8');
+      for (const line of resolv.split('\n')) {
+        const m = /^\s*nameserver\s+(\S+)/.exec(line);
+        if (m) found.add(m[1]);
+      }
+    } catch {}
+    return [...found];
+  }
+
+  app.get('/api/diagnostics', requireAuth, async (req: Request, res: Response) => {
+    const lang = req.query.lang === 'en' ? 'en' : 'fa';
+    const binaryPath = getAnyTlsBinaryPath();
+    const [egress, coreVersion, panelCheck, processChecks] = await Promise.all([
+      fetchEgress(),
+      binaryPath ? getAnytlsVersion() : Promise.resolve('unknown'),
+      checkPortListening(appData.panelPort),
+      Promise.all(appData.configs.map((c) => checkPortListening(c.port))),
+    ]);
+    const addresses = serverAddresses();
+    const recentErrors = liveLogs
+      .filter((e) => e.level === 'warn' || e.level === 'error')
+      .slice(-20)
+      .map((e) => `[${e.t}] [${e.level}] [${e.sourceLabel}] ${e.message}`);
+    const input = {
+      generatedAt: new Date().toISOString(),
+      panelVersion: PANEL_VERSION,
+      coreVersion,
+      coreInstalled: Boolean(binaryPath),
+      standalone: isStandalone(),
+      osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
+      uptimeSeconds: Math.round(os.uptime()),
+      publicHost: appData.publicHost,
+      panelPort: appData.panelPort,
+      panelListening: panelCheck.isListening,
+      egress,
+      serverIpv4: addresses.ipv4,
+      serverIpv6: addresses.ipv6,
+      dnsResolvers: dnsResolvers(),
+      trafficAccounting: {
+        enabled: appData.settings.trafficAccounting,
+        method: trafficState.method,
+        lastSyncAt: trafficState.lastSyncAt,
+        error: trafficState.error,
+      },
+      processes: appData.configs.map((c, i) => ({
+        remark: c.remark,
+        port: c.port,
+        status: processStatusFor(c),
+        pid: activeProcesses.get(c.id)?.pid ?? null,
+        listening: processChecks[i].isListening,
+        error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
+      })),
+      recentErrors,
+    };
+    res.json({ report: buildDiagnosticReport(input, lang), data: input });
   });
 
   // -------------------------------------------------- Backup / audit

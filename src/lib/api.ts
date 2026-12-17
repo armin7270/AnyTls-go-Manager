@@ -7,7 +7,9 @@ import type {
   ConfigPayload,
   ConfigProcessDetails,
   ConfigsResponse,
+  DiagnosticsResponse,
   LoginResponse,
+  LogsResponse,
   MeResponse,
   RenewOptions,
   RotateSubResponse,
@@ -201,6 +203,25 @@ export const api = {
 
   async importBackup(backup: unknown): Promise<void> {
     await apiRequest('/api/backup/import', { method: 'POST', body: JSON.stringify({ backup }) });
+  },
+
+  async getLogs(params: {
+    since?: number;
+    level?: string;
+    source?: string;
+    limit?: number;
+  }): Promise<LogsResponse> {
+    const query = new URLSearchParams();
+    if (params.since) query.set('since', String(params.since));
+    if (params.level && params.level !== 'all') query.set('level', params.level);
+    if (params.source && params.source !== 'all') query.set('source', params.source);
+    if (params.limit) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return apiRequest<LogsResponse>(`/api/logs${qs ? `?${qs}` : ''}`);
+  },
+
+  async getDiagnostics(lang: 'fa' | 'en'): Promise<DiagnosticsResponse> {
+    return apiRequest<DiagnosticsResponse>(`/api/diagnostics?lang=${lang}`);
   },
 
   async getAudit(): Promise<{ auditLog: AuditEntry[] }> {

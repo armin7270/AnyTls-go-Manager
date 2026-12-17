@@ -33,25 +33,84 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   return `anytls://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}${query}#${encodeURIComponent(config.remark)}`;
 }
 
+/**
+ * Full anti-leak sing-box config (>= 1.12). Mirrors server/core.ts
+ * generateSingBoxFull: remote DNS inside the tunnel, FakeIP for A/AAAA,
+ * final route = proxy, no direct-Iran rule, IPv6 honestly off.
+ * Hiddify only takes outbounds from this JSON; its DNS/routing come from
+ * Hiddify's own settings (see the in-panel guide).
+ */
 export function generateSingBoxJson(config: AnyTlsConfig, host: string): string {
+  const cleanHost = (host || '127.0.0.1').trim();
   const cleanSni = config.sni ? config.sni.trim() : '';
-  const tls: Record<string, unknown> = {
-    enabled: true,
-    insecure: config.insecure,
+  const full = {
+    log: { level: 'info', timestamp: true },
+    dns: {
+      servers: [
+        {
+          type: 'https',
+          tag: 'dns-remote',
+          server: '8.8.8.8',
+          path: '/dns-query',
+          tls: { enabled: true, server_name: 'dns.google' },
+          detour: 'proxy',
+        },
+        {
+          type: 'https',
+          tag: 'dns-bootstrap',
+          server: '1.1.1.1',
+          path: '/dns-query',
+          tls: { enabled: true, server_name: 'cloudflare-dns.com' },
+          detour: 'direct',
+        },
+        { type: 'fakeip', tag: 'fakeip', inet4_range: '198.18.0.0/15' },
+      ],
+      rules: [{ query_type: ['A', 'AAAA'], action: 'route', server: 'fakeip' }],
+      final: 'dns-remote',
+      strategy: 'ipv4_only',
+    },
+    inbounds: [
+      {
+        type: 'tun',
+        tag: 'tun-in',
+        address: ['172.19.0.1/30'],
+        auto_route: true,
+        strict_route: true,
+        stack: 'mixed',
+      },
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
+    ],
+    outbounds: [
+      {
+        type: 'anytls',
+        tag: 'proxy',
+        server: cleanHost,
+        server_port: config.port,
+        password: config.password,
+        idle_session_check_interval: '30s',
+        idle_session_timeout: '30s',
+        min_idle_session: 0,
+        tls: {
+          enabled: true,
+          server_name: cleanSni || cleanHost,
+          insecure: config.insecure,
+        },
+        domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+      },
+      { type: 'direct', tag: 'direct' },
+    ],
+    route: {
+      rules: [
+        { action: 'sniff' },
+        { protocol: 'dns', action: 'hijack-dns' },
+        { ip_is_private: true, outbound: 'direct' },
+      ],
+      final: 'proxy',
+      auto_detect_interface: true,
+      default_domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+    },
   };
-  if (cleanSni) tls.server_name = cleanSni;
-  const outbound = {
-    type: 'anytls',
-    tag: config.remark,
-    server: (host || '127.0.0.1').trim(),
-    server_port: config.port,
-    password: config.password,
-    tls,
-    idle_session_check_interval: '30s',
-    idle_session_timeout: '30s',
-    min_idle_session: 1,
-  };
-  return JSON.stringify(outbound, null, 2);
+  return JSON.stringify(full, null, 2);
 }
 
 /** Quote a YAML scalar safely (JSON string syntax is valid YAML double-quoted style). */
@@ -59,19 +118,100 @@ function yamlQuote(value: string): string {
   return JSON.stringify(value);
 }
 
+/**
+ * Full anti-leak Mihomo/Clash.Meta config. Mirrors server/core.ts
+ * generateClash: fake-ip DNS pinned to PROXY, only private DIRECT rules,
+ * MATCH,PROXY, ipv6 off, udp: true (UDP-over-TCP relay).
+ */
 export function generateClashYaml(config: AnyTlsConfig, host: string): string {
+  const cleanHost = (host || '127.0.0.1').trim();
   const cleanSni = config.sni ? config.sni.trim() : '';
+  const name = yamlQuote(config.remark);
   const lines = [
-    `  - name: ${yamlQuote(config.remark)}`,
+    '# TipsTopNetwork AnyTLS — full-tunnel anti-leak config for Mihomo/Clash.Meta',
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'log-level: info',
+    'ipv6: false',
+    '',
+    'tun:',
+    '  enable: true',
+    '  stack: mixed',
+    '  auto-route: true',
+    '  auto-detect-interface: true',
+    '  strict-route: true',
+    '  dns-hijack:',
+    '    - any:53',
+    '    - tcp://any:53',
+    '',
+    'dns:',
+    '  enable: true',
+    '  listen: 127.0.0.1:1053',
+    '  ipv6: false',
+    '  enhanced-mode: fake-ip',
+    '  fake-ip-range: 198.18.0.1/16',
+    '  fake-ip-filter-mode: blacklist',
+    '  fake-ip-filter:',
+    "    - '*.lan'",
+    "    - '*.local'",
+    "    - '*.home.arpa'",
+    "    - '+.pool.ntp.org'",
+    '  respect-rules: true',
+    '  default-nameserver:',
+    '    - 1.1.1.1',
+    '    - 8.8.8.8',
+    '  proxy-server-nameserver:',
+    '    - https://1.1.1.1/dns-query',
+    '  nameserver:',
+    "    - 'https://8.8.8.8/dns-query#PROXY'",
+    "    - 'https://1.1.1.1/dns-query#PROXY'",
+    '',
+    'sniffer:',
+    '  enable: true',
+    '  parse-pure-ip: false',
+    '  sniff:',
+    '    HTTP:',
+    '      ports: [80, 8080-8880]',
+    '      override-destination: true',
+    '    TLS:',
+    '      ports: [443, 8443]',
+    '      override-destination: false',
+    '    QUIC:',
+    '      ports: [443, 8443]',
+    '      override-destination: false',
+    '',
+    'proxies:',
+    `  - name: ${name}`,
     '    type: anytls',
-    `    server: ${yamlQuote((host || '127.0.0.1').trim())}`,
+    `    server: ${yamlQuote(cleanHost)}`,
     `    port: ${config.port}`,
     `    password: ${yamlQuote(config.password)}`,
   ];
   if (cleanSni) lines.push(`    sni: ${yamlQuote(cleanSni)}`);
   lines.push(
     `    skip-cert-verify: ${config.insecure ? 'true' : 'false'}`,
+    '    udp: true',
+    '    idle-session-check-interval: 30',
     '    idle-session-timeout: 30',
+    '    min-idle-session: 0',
+    '',
+    'proxy-groups:',
+    '  - name: PROXY',
+    '    type: select',
+    '    proxies:',
+    `      - ${name}`,
+    '',
+    'rules:',
+    '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    '  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve',
+    '  - IP-CIDR6,::1/128,DIRECT,no-resolve',
+    '  - IP-CIDR6,fc00::/7,DIRECT,no-resolve',
+    '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve',
+    '  - MATCH,PROXY',
   );
   return lines.join('\n');
 }

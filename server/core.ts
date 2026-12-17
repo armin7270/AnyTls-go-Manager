@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.0';
+export const PANEL_VERSION = '1.0.1';
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 
@@ -429,18 +429,182 @@ function yamlString(value: string): string {
   return JSON.stringify(value);
 }
 
+/**
+ * Full anti-leak sing-box config (>= 1.12, the first release with AnyTLS).
+ * Remote DNS runs inside the tunnel (detour: proxy), A/AAAA go to FakeIP so
+ * the domain is resolved at the server, the final route is the proxy and
+ * there is no direct-Iran rule. IPv6 is honestly off (ipv4_only + IPv4 TUN):
+ * with no IPv6 egress on the server, IPv6 cannot bypass the tunnel.
+ * Note: the Hiddify app only takes outbounds/endpoints from a full JSON and
+ * builds DNS/routing from its own settings, so Hiddify users also need the
+ * in-app guide; this file is exact for sing-box clients.
+ */
+export function generateSingBoxFull(params: LinkParams): Record<string, unknown> {
+  return {
+    log: { level: 'info', timestamp: true },
+    dns: {
+      servers: [
+        {
+          type: 'https',
+          tag: 'dns-remote',
+          server: '8.8.8.8',
+          path: '/dns-query',
+          tls: { enabled: true, server_name: 'dns.google' },
+          detour: 'proxy',
+        },
+        {
+          type: 'https',
+          tag: 'dns-bootstrap',
+          server: '1.1.1.1',
+          path: '/dns-query',
+          tls: { enabled: true, server_name: 'cloudflare-dns.com' },
+          detour: 'direct',
+        },
+        { type: 'fakeip', tag: 'fakeip', inet4_range: '198.18.0.0/15' },
+      ],
+      rules: [{ query_type: ['A', 'AAAA'], action: 'route', server: 'fakeip' }],
+      final: 'dns-remote',
+      strategy: 'ipv4_only',
+    },
+    inbounds: [
+      {
+        type: 'tun',
+        tag: 'tun-in',
+        address: ['172.19.0.1/30'],
+        auto_route: true,
+        strict_route: true,
+        stack: 'mixed',
+      },
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
+    ],
+    outbounds: [
+      {
+        type: 'anytls',
+        tag: 'proxy',
+        server: params.host,
+        server_port: params.port,
+        password: params.password,
+        idle_session_check_interval: '30s',
+        idle_session_timeout: '30s',
+        min_idle_session: 0,
+        tls: {
+          enabled: true,
+          server_name: params.sni || params.host,
+          insecure: Boolean(params.insecure),
+        },
+        domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+      },
+      { type: 'direct', tag: 'direct' },
+    ],
+    route: {
+      rules: [
+        { action: 'sniff' },
+        { protocol: 'dns', action: 'hijack-dns' },
+        { ip_is_private: true, outbound: 'direct' },
+      ],
+      final: 'proxy',
+      auto_detect_interface: true,
+      default_domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+    },
+  };
+}
+
+/**
+ * Full anti-leak Mihomo/Clash.Meta config. DNS is fake-ip with
+ * respect-rules and nameservers pinned to the PROXY group, the only DIRECT
+ * rules are private/LAN ranges, and MATCH goes to PROXY (which has no
+ * DIRECT member to pick by mistake). ipv6 is off so traffic cannot bypass
+ * the tunnel; udp: true enables UDP-over-TCP relay for QUIC/DNS.
+ * No ad-filtering DNS and no ECS: ads must resolve cleanly.
+ */
 export function generateClash(params: LinkParams): string {
+  const name = yamlString(params.remark);
   const lines = [
+    '# TipsTopNetwork AnyTLS — full-tunnel anti-leak config for Mihomo/Clash.Meta',
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'log-level: info',
+    'ipv6: false',
+    '',
+    'tun:',
+    '  enable: true',
+    '  stack: mixed',
+    '  auto-route: true',
+    '  auto-detect-interface: true',
+    '  strict-route: true',
+    '  dns-hijack:',
+    '    - any:53',
+    '    - tcp://any:53',
+    '',
+    'dns:',
+    '  enable: true',
+    '  listen: 127.0.0.1:1053',
+    '  ipv6: false',
+    '  enhanced-mode: fake-ip',
+    '  fake-ip-range: 198.18.0.1/16',
+    '  fake-ip-filter-mode: blacklist',
+    '  fake-ip-filter:',
+    "    - '*.lan'",
+    "    - '*.local'",
+    "    - '*.home.arpa'",
+    "    - '+.pool.ntp.org'",
+    '  respect-rules: true',
+    '  default-nameserver:',
+    '    - 1.1.1.1',
+    '    - 8.8.8.8',
+    '  proxy-server-nameserver:',
+    '    - https://1.1.1.1/dns-query',
+    '  nameserver:',
+    "    - 'https://8.8.8.8/dns-query#PROXY'",
+    "    - 'https://1.1.1.1/dns-query#PROXY'",
+    '',
+    'sniffer:',
+    '  enable: true',
+    '  parse-pure-ip: false',
+    '  sniff:',
+    '    HTTP:',
+    '      ports: [80, 8080-8880]',
+    '      override-destination: true',
+    '    TLS:',
+    '      ports: [443, 8443]',
+    '      override-destination: false',
+    '    QUIC:',
+    '      ports: [443, 8443]',
+    '      override-destination: false',
+    '',
     'proxies:',
-    `  - name: ${yamlString(params.remark)}`,
+    `  - name: ${name}`,
     '    type: anytls',
     `    server: ${yamlString(params.host)}`,
     `    port: ${params.port}`,
     `    password: ${yamlString(params.password)}`,
   ];
   if (params.sni) lines.push(`    sni: ${yamlString(params.sni)}`);
-  lines.push(`    skip-cert-verify: ${params.insecure ? 'true' : 'false'}`);
-  lines.push('    udp: true');
+  lines.push(
+    `    skip-cert-verify: ${params.insecure ? 'true' : 'false'}`,
+    '    udp: true',
+    '    idle-session-check-interval: 30',
+    '    idle-session-timeout: 30',
+    '    min-idle-session: 0',
+    '',
+    'proxy-groups:',
+    '  - name: PROXY',
+    '    type: select',
+    '    proxies:',
+    `      - ${name}`,
+    '',
+    'rules:',
+    '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    '  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve',
+    '  - IP-CIDR6,::1/128,DIRECT,no-resolve',
+    '  - IP-CIDR6,fc00::/7,DIRECT,no-resolve',
+    '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve',
+    '  - MATCH,PROXY',
+  );
   return lines.join('\n') + '\n';
 }
 
@@ -691,4 +855,256 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       auditLog,
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Log redaction (live logs + diagnostic report must never leak secrets)
+// ---------------------------------------------------------------------------
+
+/**
+ * Masks secrets in a log line before it is stored, shown, copied or shared.
+ * - every known secret value (config passwords, subscription tokens,
+ *   session tokens) is replaced, including its URL-encoded form
+ * - anytls://PASSWORD@host links, Authorization/Bearer headers,
+ *   password=/token=/secret= pairs and /sub/<token> paths are masked
+ * - client IPv4 addresses are partially masked (a.b.*.*); 0.0.0.0 and
+ *   127.0.0.1 stay readable because they identify no user
+ * - IPv6 addresses keep only the first group
+ */
+export function redactLogText(text: string, secrets: string[] = []): string {
+  let out = String(text ?? '');
+
+  const known = [...new Set(secrets.filter((s) => typeof s === 'string' && s.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const secret of known) {
+    out = out.split(secret).join('******');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) out = out.split(encoded).join('******');
+  }
+
+  out = out.replace(/anytls:\/\/[^@\s/]+@/gi, 'anytls://******@');
+  out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
+  out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
+  out = out.replace(
+    /("(?:password|passwd|pwd|token|subToken|secret|api[-_]?key|session)"\s*:\s*")[^"]*(")/gi,
+    '$1******$2',
+  );
+  out = out.replace(
+    /\b(password|passwd|pwd|token|subToken|secret|api[-_]?key|session)(\s*[:=]\s*)[^\s,;&"']+/gi,
+    '$1$2******',
+  );
+  out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
+
+  out = out.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (m, a, b) => {
+    if (m === '0.0.0.0' || m === '127.0.0.1') return m;
+    return `${a}.${b}.*.*`;
+  });
+  out = out.replace(/\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,}\b/g, (m) => {
+    // Only mask real IPv6 shapes: a "::" compression or a hex letter.
+    // Plain times like 12:53:46 must survive untouched.
+    if (!m.includes('::') && !/[a-fA-F]/.test(m)) return m;
+    const first = m.split(':').find((g) => g.length > 0) || '';
+    return first ? `${first}:****` : '****';
+  });
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Live log entries
+// ---------------------------------------------------------------------------
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export interface LogEntry {
+  id: number;
+  /** ISO timestamp */
+  t: string;
+  level: LogLevel;
+  /** 'panel' or a config id */
+  source: string;
+  /** Human label, e.g. 'Panel' or the config remark + port */
+  sourceLabel: string;
+  /** Already redacted message */
+  message: string;
+}
+
+export interface LogFilter {
+  sinceId?: number;
+  level?: LogLevel | 'all';
+  source?: string;
+  limit?: number;
+}
+
+export const MAX_LOG_ENTRIES = 1000;
+export const MAX_LOG_MESSAGE_CHARS = 2000;
+
+export function filterLogEntries(entries: LogEntry[], filter: LogFilter = {}): LogEntry[] {
+  const limit = Math.min(Math.max(filter.limit ?? 300, 1), MAX_LOG_ENTRIES);
+  const sinceId = filter.sinceId ?? 0;
+  const out = entries.filter((e) => {
+    if (e.id <= sinceId) return false;
+    if (filter.level && filter.level !== 'all' && e.level !== filter.level) return false;
+    if (filter.source && filter.source !== 'all' && e.source !== filter.source) return false;
+    return true;
+  });
+  return out.slice(-limit);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic report (one-click, secret-free, shareable)
+// ---------------------------------------------------------------------------
+
+export interface DiagnosticProcess {
+  remark: string;
+  port: number;
+  status: string;
+  pid: number | null;
+  listening: boolean;
+  error: string;
+}
+
+export interface DiagnosticInput {
+  generatedAt: string;
+  panelVersion: string;
+  coreVersion: string;
+  coreInstalled: boolean;
+  standalone: boolean;
+  osInfo: string;
+  uptimeSeconds: number;
+  publicHost: string;
+  panelPort: number;
+  panelListening: boolean;
+  /** Server egress as seen from outside; null fields when lookup failed. */
+  egress: {
+    ipv4: string | null;
+    country: string | null;
+    city: string | null;
+    /** Where the value came from, e.g. 'ipapi.co' — never fabricated. */
+    source: string;
+    error: string | null;
+  };
+  serverIpv4: string[];
+  serverIpv6: string[];
+  dnsResolvers: string[];
+  trafficAccounting: {
+    enabled: boolean;
+    method: string;
+    lastSyncAt: string | null;
+    error: string | null;
+  };
+  processes: DiagnosticProcess[];
+  /** Recent warn/error lines, already redacted by the caller. */
+  recentErrors: string[];
+}
+
+export const ANTI_LEAK_CHECKLIST_FA: string[] = [
+  'اشتراک تازه را در Hiddify اضافه/به‌روز کن و سرور هلند را انتخاب کن.',
+  'Settings ← Inbound ← Service mode = VPN (نه Proxy و نه System proxy)؛ Strict route را دست نزن.',
+  'Settings ← Routing ← Region = Other (سایر)؛ اگر Iran ماند، قانون Sites in Iran / سایت‌های ایران را خاموش کن تا مقصدهای ایرانی Direct نروند و IP ایران دیده نشود.',
+  'همان‌جا App-based routing خاموش، Auto selection based on region خاموش، Android services خاموش، Ads and malware خاموش (روشنش تبلیغات را می‌بندد) و Bypass LAN روشن بماند.',
+  'Resolve destination خاموش و IPv6 = Off (IPv4 only).',
+  'Settings ← DNS: ‏Remote DNS روی tcp://8.8.8.8 (یا https://1.1.1.1/dns-query)، ‏Remote DNS domain strategy = IPv4 only، ‏Turn on fake DNS خاموش، Outbound server resolver روی 1.1.1.1 بماند. Private DNS اندروید هم خاموش/خودکار باشد.',
+  'اگر تبلیغ یا ویدیو هنوز گیر کرد: Settings ← Routing ← افزودن قانون با Protocol = QUIC و Outbound if match = Block تا اپ سریع به HTTPS روی TCP برگردد.',
+  'قطع و وصل کن، کش اپ تبلیغاتی را پاک کن و با تست نشت IP/DNS بررسی کن: فقط IP و DNS سرور هلند باید دیده شود.',
+];
+
+export const ANTI_LEAK_CHECKLIST_EN: string[] = [
+  'Add/update the new subscription in Hiddify and select the Netherlands server.',
+  'Settings > Inbound > Service mode = VPN (not Proxy, not System proxy); leave Strict route untouched.',
+  'Settings > Routing > Region = Other; if it stays Iran, turn off the Sites in Iran rule so Iranian destinations do not go Direct and expose your Iran IP.',
+  'Same screen: App-based routing off, Auto selection based on region off, Android services off, Ads and malware off (it blocks ads), Bypass LAN on.',
+  'Resolve destination off and IPv6 = Off (IPv4 only).',
+  'Settings > DNS: Remote DNS tcp://8.8.8.8 (or https://1.1.1.1/dns-query), Remote DNS domain strategy = IPv4 only, Turn on fake DNS off, Outbound server resolver stays 1.1.1.1. Android Private DNS off/automatic too.',
+  'If ads or video still stall: Settings > Routing > add a rule with Protocol = QUIC and Outbound if match = Block so apps fall back to HTTPS over TCP quickly.',
+  'Reconnect, clear the ad app cache, and verify with an IP/DNS leak test: only the Netherlands server IP/DNS should appear.',
+];
+
+export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' = 'fa'): string {
+  const fa = lang === 'fa';
+  const L = {
+    title: fa ? 'گزارش تشخیصی پنل AnyTLS (بدون رمز و توکن)' : 'AnyTLS Panel diagnostic report (no passwords/tokens)',
+    generated: fa ? 'زمان ساخت' : 'Generated',
+    panel: fa ? 'نسخه پنل' : 'Panel version',
+    core: fa ? 'نسخه هسته anytls-go' : 'anytls-go core version',
+    coreMissing: fa ? 'نصب نشده' : 'not installed',
+    standalone: fa ? 'نصب مستقل (standalone)' : 'Standalone install',
+    os: fa ? 'سیستم‌عامل' : 'OS',
+    uptime: fa ? 'آپتایم سرور (ثانیه)' : 'Server uptime (seconds)',
+    publicHost: fa ? 'هاست عمومی لینک‌ها' : 'Public host for links',
+    auto: fa ? '(خودکار)' : '(auto)',
+    panelPort: fa ? 'پورت پنل' : 'Panel port',
+    listening: fa ? 'در حال گوش‌دادن' : 'listening',
+    notListening: fa ? 'گوش نمی‌دهد' : 'NOT listening',
+    egress: fa ? 'خروجی عمومی سرور (egress)' : 'Server public egress',
+    egressUnknown: fa ? 'نامشخص' : 'unknown',
+    egressSource: fa ? 'منبع' : 'source',
+    egressError: fa ? 'خطای خواندن خروجی' : 'egress lookup error',
+    serverIpv4: fa ? 'IPv4های سرور' : 'Server IPv4 addresses',
+    serverIpv6: fa ? 'IPv6های سرور' : 'Server IPv6 addresses',
+    none: fa ? 'ندارد' : 'none',
+    dns: fa ? 'DNS resolverهای سرور' : 'Server DNS resolvers',
+    traffic: fa ? 'شمارش ترافیک' : 'Traffic accounting',
+    trafficOn: fa ? 'روشن' : 'enabled',
+    trafficOff: fa ? 'خاموش' : 'disabled',
+    lastSync: fa ? 'آخرین همگام‌سازی' : 'last sync',
+    processes: fa ? 'پروسس‌های AnyTLS' : 'AnyTLS processes',
+    noConfigs: fa ? 'کانفیگی وجود ندارد' : 'no configs',
+    pid: 'PID',
+    errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
+    noErrors: fa ? 'خطای اخیری ثبت نشده' : 'no recent errors',
+    checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (Hiddify)' : 'Client anti-leak checklist (Hiddify)',
+    yes: fa ? 'بله' : 'yes',
+    no: fa ? 'نه' : 'no',
+  };
+
+  const lines: string[] = [];
+  lines.push(`=== ${L.title} ===`);
+  lines.push(`${L.generated}: ${input.generatedAt}`);
+  lines.push(`${L.panel}: ${input.panelVersion}`);
+  lines.push(`${L.core}: ${input.coreInstalled ? input.coreVersion : L.coreMissing}`);
+  lines.push(`${L.standalone}: ${input.standalone ? L.yes : L.no}`);
+  lines.push(`${L.os}: ${input.osInfo}`);
+  lines.push(`${L.uptime}: ${input.uptimeSeconds}`);
+  lines.push(`${L.publicHost}: ${input.publicHost || L.auto}`);
+  lines.push(
+    `${L.panelPort}: ${input.panelPort} (${input.panelListening ? L.listening : L.notListening})`,
+  );
+  lines.push('');
+  const egressPlace = [input.egress.country, input.egress.city].filter(Boolean).join(' / ');
+  lines.push(
+    `${L.egress}: ${input.egress.ipv4 || L.egressUnknown}${egressPlace ? ` (${egressPlace})` : ''} [${L.egressSource}: ${input.egress.source}]`,
+  );
+  if (input.egress.error) lines.push(`${L.egressError}: ${input.egress.error}`);
+  lines.push(`${L.serverIpv4}: ${input.serverIpv4.length ? input.serverIpv4.join(', ') : L.none}`);
+  lines.push(`${L.serverIpv6}: ${input.serverIpv6.length ? input.serverIpv6.join(', ') : L.none}`);
+  lines.push(`${L.dns}: ${input.dnsResolvers.length ? input.dnsResolvers.join(', ') : L.none}`);
+  lines.push('');
+  const ta = input.trafficAccounting;
+  lines.push(
+    `${L.traffic}: ${ta.enabled ? L.trafficOn : L.trafficOff}, method=${ta.method}` +
+      `${ta.lastSyncAt ? `, ${L.lastSync}: ${ta.lastSyncAt}` : ''}${ta.error ? `, error: ${ta.error}` : ''}`,
+  );
+  lines.push('');
+  lines.push(`-- ${L.processes} --`);
+  if (input.processes.length === 0) {
+    lines.push(L.noConfigs);
+  } else {
+    for (const p of input.processes) {
+      lines.push(
+        `- ${p.remark} :${p.port} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
+          `${p.listening ? L.listening : L.notListening}${p.error ? ` error: ${p.error}` : ''}`,
+      );
+    }
+  }
+  lines.push('');
+  lines.push(`-- ${L.errors} --`);
+  if (input.recentErrors.length === 0) lines.push(L.noErrors);
+  else for (const e of input.recentErrors.slice(-20)) lines.push(e);
+  lines.push('');
+  lines.push(`-- ${L.checklist} --`);
+  const checklist = fa ? ANTI_LEAK_CHECKLIST_FA : ANTI_LEAK_CHECKLIST_EN;
+  checklist.forEach((item, i) => lines.push(`${i + 1}. ${item}`));
+  return lines.join('\n') + '\n';
 }
