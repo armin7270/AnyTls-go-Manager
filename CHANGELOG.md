@@ -1,5 +1,20 @@
 # Changelog — تغییرات
 
+## 1.1.7 — 2026-12-18
+
+- Profile grouping in the panel list: one card per user/profile
+  (e.g. khodam.mobile) with every protocol (AnyTLS, VLESS Reality, SSH,
+  Hysteria2 and future engines) as a compact row inside the same card —
+  status, port, traffic and its own edit/logs/toggle/delete buttons —
+  instead of a separate card per protocol. Profile card carries the
+  shared subscription, QR, total traffic, nearest expiry and aggregate
+  status; adding a missing protocol, renewing the whole profile and
+  deleting the whole profile (with a clear confirmation) happen from the
+  card. Search, status filter, sorting, selection and bulk actions work
+  at profile level; the table view groups rows under a profile header.
+  No data migration: grouping mirrors the server rule (groupId, else
+  same remark), and subscriptions/processes are untouched.
+
 ## 1.1.6 — 2026-12-18
 
 - Xray core (official XTLS/Xray-core v26.11.9, zip SHA-256 pinned in

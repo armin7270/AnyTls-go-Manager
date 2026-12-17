@@ -99,6 +99,7 @@ import {
   effectiveSni,
 } from './lib/formatters';
 import { makeT, type Lang, type TFunction } from './lib/i18n';
+import { filterProfiles, groupProfiles, protocolOf, sortProfiles, type Profile } from './lib/profiles';
 
 /* ------------------------------------------------------------------ */
 /* UI context: language, theme, toasts                                 */
@@ -3221,6 +3222,8 @@ interface ConfigActions {
   onToggle: (config: AnyTlsConfig) => void;
   onDelete: (config: AnyTlsConfig) => void;
   onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol) => void;
+  onRenewProfile: (profile: Profile) => void;
+  onDeleteProfile: (profile: Profile) => void;
 }
 
 function ActionButtons({ config, actions }: { config: AnyTlsConfig; actions: ConfigActions }) {
@@ -3298,20 +3301,108 @@ function PasswordCell({ config }: { config: AnyTlsConfig }) {
   );
 }
 
-function ConfigCard({
-  config,
-  selected,
-  onSelect,
-  actions,
-  missingProtocols,
-}: {
-  config: AnyTlsConfig;
-  selected: boolean;
-  onSelect: (id: string, checked: boolean) => void;
-  actions: ConfigActions;
-  missingProtocols?: ConfigProtocol[];
-}) {
+const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
+  anytls: 'AnyTLS',
+  vless: 'VLESS Reality',
+  ssh: 'SSH',
+  hysteria2: 'Hysteria2',
+};
+
+function protocolDetail(config: AnyTlsConfig): string {
+  if (config.protocol === 'hysteria2')
+    return `UDP${config.portRangeEnd ? ` ${config.port}–${config.portRangeEnd}` : ''}${config.sni ? ` · ${config.sni}` : ''}`;
+  if (config.protocol === 'ssh') return `TCP · ${config.sshUsername || ''}`;
+  if (config.protocol === 'vless') return `TCP · Reality · ${config.sni || ''}`;
+  return `TCP · SNI ${effectiveSni(config.sni)}`;
+}
+
+function addProtocolLabelKey(proto: ConfigProtocol) {
+  return proto === 'ssh'
+    ? 'addSshProtocol'
+    : proto === 'vless'
+      ? 'addVlessProtocol'
+      : proto === 'hysteria2'
+        ? 'addHysteriaProtocol'
+        : 'addAnytlsProtocol';
+}
+
+/** One compact protocol row inside a profile card (1.1.7). */
+function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: ConfigActions }) {
   const { t } = useUi();
+  const proto = protocolOf(config);
+  const isOn = config.status === 'active';
+  const buttons: Array<{ key: string; label: string; icon: ReactNode; onClick: () => void; cls?: string }> = [
+    { key: 'copy', label: t('copyLink'), icon: <Link2 size={15} />, onClick: () => actions.onCopyLink(config) },
+    { key: 'edit', label: t('edit'), icon: <Pencil size={15} />, onClick: () => actions.onEdit(config) },
+    { key: 'logs', label: t('viewLogs'), icon: <ScrollText size={15} />, onClick: () => actions.onLogs(config) },
+    {
+      key: 'toggle',
+      label: isOn ? t('disable') : t('enable'),
+      icon: <Power size={15} />,
+      onClick: () => actions.onToggle(config),
+      cls: isOn ? 'on' : '',
+    },
+    { key: 'delete', label: t('delete'), icon: <Trash2 size={15} />, onClick: () => actions.onDelete(config), cls: 'danger' },
+  ];
+  return (
+    <div className="protocol-row">
+      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+        <span className={`badge proto-badge proto-${proto}`}>{PROTOCOL_LABEL[proto]}</span>
+        <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+          :{config.port} · {protocolDetail(config)}
+        </span>
+        <span className="flex-1" />
+        <StatusBadge status={config.status} />
+        <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
+      </div>
+      {config.processStatus === 'failed' && config.processError && (
+        <p className="text-xs mono break-all" dir="ltr" style={{ color: 'var(--error)', textAlign: 'start' }}>
+          {config.processError}
+        </p>
+      )}
+      <div className="flex items-center gap-3 flex-wrap">
+        <span className="text-xs" style={{ color: 'var(--muted)' }}>
+          {t('password')}: <PasswordCell config={config} />
+        </span>
+        <span className="text-xs" style={{ color: 'var(--muted)' }}>
+          {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
+        </span>
+        <span className="flex-1" />
+        <span className="flex gap-1">
+          {buttons.map((b) => (
+            <button
+              key={b.key}
+              type="button"
+              className={`icon-btn ${b.cls || ''}`}
+              style={{ width: '1.95rem', height: '1.95rem' }}
+              onClick={b.onClick}
+              title={`${b.label} — ${PROTOCOL_LABEL[proto]}`}
+              aria-label={`${b.label} — ${config.remark} ${PROTOCOL_LABEL[proto]}`}
+            >
+              {b.icon}
+            </button>
+          ))}
+        </span>
+      </div>
+      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+    </div>
+  );
+}
+
+/** One card per user/profile; protocols live inside it as rows (1.1.7). */
+function ProfileCard({
+  profile,
+  selected,
+  onSelectProfile,
+  actions,
+}: {
+  profile: Profile;
+  selected: boolean;
+  onSelectProfile: (profile: Profile, checked: boolean) => void;
+  actions: ConfigActions;
+}) {
+  const { t, lang } = useUi();
+  const primary = profile.primary;
   return (
     <article className={`card card-hover p-5 flex flex-col gap-4 ${selected ? 'card-selected' : ''}`}>
       <div className="flex items-start gap-3">
@@ -3319,90 +3410,107 @@ function ConfigCard({
           <ShieldCheck size={21} />
         </span>
         <div className="min-w-0 flex-1">
-          <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>
-            {config.remark}
-            {config.groupId && (
-              <span className="badge badge-blue" style={{ marginInlineStart: 8 }}>{t('groupBadge')}</span>
-            )}
+          <h3 className="font-bold truncate" style={{ fontSize: '1.05rem' }}>
+            {profile.remark}
           </h3>
-          <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
-            :{config.port}
-            {config.protocol === 'hysteria2'
-              ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
-              : config.protocol === 'ssh'
-                ? ` · SSH/TCP · ${config.sshUsername || ''}`
-                : config.protocol === 'vless'
-                  ? ` · VLESS Reality/TCP · ${config.sni || ''}`
-                : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
+          <p className="text-xs mt-0.5 flex flex-wrap gap-1.5 items-center" style={{ color: 'var(--muted)' }}>
+            <span className="badge badge-blue">
+              {t('profileProtocols', { count: formatNumber(profile.members.length, lang) })}
+            </span>
+            <span>
+              {t('profileRunning', {
+                running: formatNumber(profile.runningCount, lang),
+                count: formatNumber(profile.members.length, lang),
+              })}
+            </span>
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
             <input
               type="checkbox"
               checked={selected}
-              onChange={(e) => onSelect(config.id, e.target.checked)}
-              aria-label={`${t('selectAll')} — ${config.remark}`}
+              onChange={(e) => onSelectProfile(profile, e.target.checked)}
+              aria-label={`${t('selectProfile')} — ${profile.remark}`}
               style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
             />
-            <span className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>{t('selectItem')}</span>
+            <span className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>{t('selectProfile')}</span>
           </label>
         </div>
-        <div className="flex flex-col items-end gap-1.5">
-          <StatusBadge status={config.status} />
-          <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
-        </div>
+        <StatusBadge status={profile.status} />
       </div>
 
-      {config.processStatus === 'failed' && config.processError && (
-        <p className="text-xs mono break-all" dir="ltr" style={{ color: 'var(--error)', textAlign: 'start' }}>
-          {config.processError}
-        </p>
-      )}
-
-      {(config.tags?.length > 0 || config.notes) && (
+      {(profile.tags.length > 0 || profile.notes) && (
         <div className="flex flex-wrap gap-1.5 items-center">
-          {config.tags?.map((tag) => (
-            <span key={tag} className="badge badge-blue">
-              {tag}
-            </span>
+          {profile.tags.map((tag) => (
+            <span key={tag} className="badge badge-blue">{tag}</span>
           ))}
-          {config.notes && (
-            <span className="text-xs" style={{ color: 'var(--muted)' }}>
-              {config.notes}
-            </span>
+          {profile.notes && (
+            <span className="text-xs" style={{ color: 'var(--muted)' }}>{profile.notes}</span>
           )}
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--muted)' }}>
-        <span>
-          {t('password')}: <PasswordCell config={config} />
-        </span>
-        <Sparkline config={config} />
+      <div>
+        <p className="text-xs font-semibold mb-1" style={{ color: 'var(--muted)' }}>
+          {t('profileTotalTraffic')}
+        </p>
+        <TrafficBar usedBytes={profile.totalUsedBytes} limitGB={profile.totalLimitGB} />
+        <p className="text-xs mt-1.5" style={{ color: 'var(--muted)' }}>
+          {t('profileNearestExpiry')}: <ExpiryText expireAt={profile.nearestExpireAt} />
+        </p>
       </div>
 
-      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+      <div className="flex flex-col gap-2">
+        {profile.members.map((config) => (
+          <ProtocolRow key={config.id} config={config} actions={actions} />
+        ))}
+      </div>
 
-      <p className="text-xs" style={{ color: 'var(--muted)' }}>
-        {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
-      </p>
-
-      {missingProtocols && missingProtocols.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {missingProtocols.map((proto) => (
-            <button
-              key={proto}
-              type="button"
-              className={proto === 'ssh' ? 'btn w-full' : 'btn btn-primary w-full'}
-              onClick={() => actions.onAddProtocol(config, proto)}
-            >
-              <Plus size={16} />
-              {proto === 'ssh' ? t('addSshProtocol') : proto === 'vless' ? t('addVlessProtocol') : t('addSecondProtocol')}
-            </button>
-          ))}
+      {profile.missingProtocols.length > 0 && (
+        <div>
+          <p className="text-xs font-semibold mb-1.5" style={{ color: 'var(--muted)' }}>
+            {t('addProtocolToProfile')}
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {profile.missingProtocols.map((proto) => (
+              <button
+                key={proto}
+                type="button"
+                className="btn btn-sm"
+                onClick={() => actions.onAddProtocol(primary, proto)}
+              >
+                <Plus size={15} />
+                {t(addProtocolLabelKey(proto))}
+              </button>
+            ))}
+          </div>
         </div>
       )}
-      <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.65rem' }}>
-        <ActionButtons config={config} actions={actions} />
+
+      <div
+        className="flex flex-wrap gap-1.5"
+        style={{ borderTop: '1px solid var(--border)', paddingTop: '0.65rem' }}
+      >
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => actions.onShare(primary)}>
+          <Share2 size={15} />
+          {t('shareSub')}
+        </button>
+        <button type="button" className="btn btn-sm" onClick={() => actions.onQr(primary)}>
+          <QrCode size={15} />
+          {t('qrCode')}
+        </button>
+        <button type="button" className="btn btn-sm" onClick={() => actions.onRenewProfile(profile)}>
+          <CalendarClock size={15} />
+          {t('renewProfile')}
+        </button>
+        <span className="flex-1" />
+        <button
+          type="button"
+          className="btn btn-sm btn-danger"
+          onClick={() => actions.onDeleteProfile(profile)}
+        >
+          <Trash2 size={15} />
+          {t('deleteProfile')}
+        </button>
       </div>
     </article>
   );
@@ -3733,7 +3841,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.6';
+    : 'v1.1.7';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3769,42 +3877,14 @@ function Dashboard({
     });
   }, [configs]);
 
-  const visible = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const filtered = configs.filter((c) => {
-      if (filter !== 'all' && c.status !== filter) return false;
-      if (!q) return true;
-      return (
-        c.remark.toLowerCase().includes(q) ||
-        (c.protocol ?? 'anytls').includes(q) ||
-        String(c.port).includes(q) ||
-        (c.tags || []).some((tag) => tag.toLowerCase().includes(q)) ||
-        (c.notes || '').toLowerCase().includes(q)
-      );
-    });
-    const sorted = [...filtered];
-    switch (sort) {
-      case 'name':
-        sorted.sort((a, b) => a.remark.localeCompare(b.remark));
-        break;
-      case 'port':
-        sorted.sort((a, b) => a.port - b.port);
-        break;
-      case 'expiry':
-        sorted.sort((a, b) => {
-          const da = daysRemaining(a.expireAt);
-          const db = daysRemaining(b.expireAt);
-          return (da ?? Number.MAX_SAFE_INTEGER) - (db ?? Number.MAX_SAFE_INTEGER);
-        });
-        break;
-      case 'usage':
-        sorted.sort((a, b) => b.trafficUsedBytes - a.trafficUsedBytes);
-        break;
-      default:
-        sorted.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    }
-    return sorted;
-  }, [configs, search, filter, sort]);
+  const visibleProfiles = useMemo(
+    () => sortProfiles(filterProfiles(groupProfiles(configs), search, filter), sort),
+    [configs, search, filter, sort],
+  );
+  const visibleMemberIds = useMemo(
+    () => visibleProfiles.flatMap((profile) => profile.members.map((m) => m.id)),
+    [visibleProfiles],
+  );
 
   const refresh = async () => {
     setRefreshing(true);
@@ -3823,12 +3903,19 @@ function Dashboard({
       return next;
     });
 
-  const allVisibleSelected = visible.length > 0 && visible.every((c) => selected.has(c.id));
+  const allVisibleSelected =
+    visibleMemberIds.length > 0 && visibleMemberIds.every((id) => selected.has(id));
   const toggleSelectAll = () =>
     setSelected((prev) => {
       const next = new Set(prev);
-      if (allVisibleSelected) visible.forEach((c) => next.delete(c.id));
-      else visible.forEach((c) => next.add(c.id));
+      if (allVisibleSelected) visibleMemberIds.forEach((id) => next.delete(id));
+      else visibleMemberIds.forEach((id) => next.add(id));
+      return next;
+    });
+  const toggleSelectProfile = (profile: Profile, checked: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      profile.members.forEach((m) => (checked ? next.add(m.id) : next.delete(m.id)));
       return next;
     });
 
@@ -3878,6 +3965,29 @@ function Dashboard({
         onConfirm: async () => {
           try {
             await api.deleteConfig(config.id);
+            toast(t('deleted'));
+            await onReload();
+          } catch (err) {
+            toast(errorMessage(err, t), 'error');
+          }
+        },
+      }),
+    onRenewProfile: (profile) => {
+      setSelected(new Set(profile.members.map((m) => m.id)));
+      setModal({ kind: 'bulkRenew' });
+    },
+    onDeleteProfile: (profile) =>
+      setConfirm({
+        title: t('deleteProfile'),
+        message: t('deleteProfileConfirm', {
+          remark: profile.remark,
+          count: formatNumber(profile.members.length, lang),
+        }),
+        confirmLabel: t('deleteProfile'),
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await api.bulkAction(profile.members.map((m) => m.id), 'delete');
             toast(t('deleted'));
             await onReload();
           } catch (err) {
@@ -4181,7 +4291,7 @@ function Dashboard({
             <Loader2 size={28} className="spin" />
             <p className="text-sm font-semibold">{t('loading')}</p>
           </div>
-        ) : visible.length === 0 ? (
+        ) : visibleProfiles.length === 0 ? (
           <div className="card p-10 flex flex-col items-center gap-2 text-center">
             <List size={30} style={{ color: 'var(--muted)' }} />
             <p className="font-bold">{configs.length === 0 ? t('emptyTitle') : t('emptySearch')}</p>
@@ -4209,22 +4319,13 @@ function Dashboard({
               {t('selectAll')}
             </label>
             <section className="config-grid">
-              {visible.map((config) => (
-                <ConfigCard
-                  key={config.id}
-                  config={config}
-                  selected={selected.has(config.id)}
-                  onSelect={toggleSelect}
+              {visibleProfiles.map((profile) => (
+                <ProfileCard
+                  key={profile.key}
+                  profile={profile}
+                  selected={profile.members.every((m) => selected.has(m.id))}
+                  onSelectProfile={toggleSelectProfile}
                   actions={actions}
-                  missingProtocols={(['anytls', 'vless', 'ssh', 'hysteria2'] as ConfigProtocol[]).filter(
-                    (proto) =>
-                      !configs.some(
-                        (c) =>
-                          c.protocol === proto &&
-                          ((config.groupId && c.groupId === config.groupId) ||
-                            c.remark.trim().toLowerCase() === config.remark.trim().toLowerCase()),
-                      ),
-                  )}
                 />
               ))}
             </section>
@@ -4253,63 +4354,87 @@ function Dashboard({
                 </tr>
               </thead>
               <tbody>
-                {visible.map((config) => (
-                  <tr key={config.id}>
+                {visibleProfiles.flatMap((profile) => [
+                  <tr key={`${profile.key}-head`} className="profile-table-head">
                     <td>
                       <input
                         type="checkbox"
-                        checked={selected.has(config.id)}
-                        onChange={(e) => toggleSelect(config.id, e.target.checked)}
-                        aria-label={`${t('selectAll')} — ${config.remark}`}
+                        checked={profile.members.every((m) => selected.has(m.id))}
+                        onChange={(e) => toggleSelectProfile(profile, e.target.checked)}
+                        aria-label={`${t('selectProfile')} — ${profile.remark}`}
                         style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
                       />
                     </td>
-                    <td>
-                      <span className="font-bold">{config.remark}</span>
-                      {config.tags?.length > 0 && (
-                        <span className="flex flex-wrap gap-1 mt-1">
-                          {config.tags.map((tag) => (
-                            <span key={tag} className="badge badge-blue">
-                              {tag}
-                            </span>
-                          ))}
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      <StatusBadge status={config.status} />
-                    </td>
-                    <td>
-                      <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
-                      {config.processStatus === 'failed' && config.processError && (
-                        <p className="text-xs mono break-all mt-1" dir="ltr" style={{ color: 'var(--error)', maxWidth: 220 }}>
-                          {config.processError}
-                        </p>
-                      )}
-                    </td>
-                    <td className="mono" dir="ltr">
-                      {config.port}
-                      <span style={{ color: 'var(--muted)' }}>
-                        {config.protocol === 'hysteria2'
-                          ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
-                          : config.protocol === 'ssh'
-                            ? ` · SSH/TCP · ${config.sshUsername || ''}`
-                            : config.protocol === 'vless'
-                              ? ` · VLESS Reality/TCP · ${config.sni || ''}`
-                            : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
+                    <td colSpan={2}>
+                      <span className="font-bold">{profile.remark}</span>{' '}
+                      <span className="badge badge-blue">
+                        {t('profileProtocols', { count: formatNumber(profile.members.length, lang) })}
                       </span>
                     </td>
                     <td>
-                      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+                      <StatusBadge status={profile.status} />
                     </td>
-                    <td className="text-xs">
-                      <ExpiryText expireAt={config.expireAt} />
+                    <td className="text-xs" style={{ color: 'var(--muted)' }}>
+                      {t('profileRunning', {
+                        running: formatNumber(profile.runningCount, lang),
+                        count: formatNumber(profile.members.length, lang),
+                      })}
                     </td>
                     <td>
-                      <ActionButtons config={config} actions={actions} />
+                      <TrafficBar usedBytes={profile.totalUsedBytes} limitGB={profile.totalLimitGB} />
                     </td>
-                  </tr>
-                ))}
+                    <td className="text-xs">
+                      <ExpiryText expireAt={profile.nearestExpireAt} />
+                    </td>
+                    <td>
+                      <span className="flex gap-1">
+                        <button type="button" className="icon-btn" style={{ width: '1.95rem', height: '1.95rem' }} onClick={() => actions.onShare(profile.primary)} title={t('shareSub')} aria-label={`${t('shareSub')} — ${profile.remark}`}>
+                          <Share2 size={15} />
+                        </button>
+                        <button type="button" className="icon-btn danger" style={{ width: '1.95rem', height: '1.95rem' }} onClick={() => actions.onDeleteProfile(profile)} title={t('deleteProfile')} aria-label={`${t('deleteProfile')} — ${profile.remark}`}>
+                          <Trash2 size={15} />
+                        </button>
+                      </span>
+                    </td>
+                  </tr>,
+                  ...profile.members.map((config) => (
+                    <tr key={config.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selected.has(config.id)}
+                          onChange={(e) => toggleSelect(config.id, e.target.checked)}
+                          aria-label={`${t('selectAll')} — ${config.remark} ${PROTOCOL_LABEL[protocolOf(config)]}`}
+                          style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                        />
+                      </td>
+                      <td>
+                        <span className={`badge proto-badge proto-${protocolOf(config)}`}>
+                          {PROTOCOL_LABEL[protocolOf(config)]}
+                        </span>
+                      </td>
+                      <td>
+                        <StatusBadge status={config.status} />
+                      </td>
+                      <td>
+                        <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
+                      </td>
+                      <td className="mono" dir="ltr">
+                        {config.port}
+                        <span style={{ color: 'var(--muted)' }}> · {protocolDetail(config)}</span>
+                      </td>
+                      <td>
+                        <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
+                      </td>
+                      <td className="text-xs">
+                        <ExpiryText expireAt={config.expireAt} />
+                      </td>
+                      <td>
+                        <ActionButtons config={config} actions={actions} />
+                      </td>
+                    </tr>
+                  )),
+                ])}
               </tbody>
             </table>
           </section>

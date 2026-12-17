@@ -41,8 +41,8 @@
     "lint": "tsc --noEmit",
     "preview": "vite preview",
     "start": "node dist/server.cjs",
-    "test": "tsx --test tests/core.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/profiles.test.ts"
   },
   "type": "module",
-  "version": "1.1.6"
+  "version": "1.1.7"
 }

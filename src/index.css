@@ -813,3 +813,21 @@ button.badge:hover { filter: brightness(1.2); }
   .bottom-nav button { font-size: 0.72rem; padding: 8px 2px; gap: 3px; min-width: 0; }
   .bottom-nav button svg { flex: none; }
 }
+
+/* Profile grouping (1.1.7): one card per user, protocols as compact rows. */
+.protocol-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.7rem 0.8rem;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--glass);
+  min-width: 0;
+}
+.proto-badge { font-weight: 700; white-space: nowrap; }
+.proto-anytls { color: #2196f3; border-color: rgba(33, 150, 243, 0.45); background: rgba(33, 150, 243, 0.12); }
+.proto-vless { color: #8d7cff; border-color: rgba(141, 124, 255, 0.5); background: rgba(141, 124, 255, 0.13); }
+.proto-ssh { color: #64b5f6; border-color: rgba(100, 181, 246, 0.5); background: rgba(100, 181, 246, 0.13); }
+.proto-hysteria2 { color: #22d3ee; border-color: rgba(34, 211, 238, 0.5); background: rgba(34, 211, 238, 0.12); }
+.profile-table-head td { background: var(--glass); font-weight: 600; }
