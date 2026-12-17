@@ -188,6 +188,14 @@ export const api = {
     return apiRequest(`/api/configs/${encodeURIComponent(id)}/rotate-sub`, { method: 'POST' });
   },
 
+  async unshareConfig(id: string): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/unshare`, { method: 'POST', body: JSON.stringify({}) });
+  },
+
+  async refreshExternalSubs(id: string): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/external-subs/refresh`, { method: 'POST' });
+  },
+
   async getConfigProcess(id: string): Promise<ConfigProcessDetails> {
     return apiRequest(`/api/configs/${encodeURIComponent(id)}/process`);
   },

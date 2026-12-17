@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.3';
+export const PANEL_VERSION = '1.2.4';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -25,6 +25,19 @@ export const SINGBOX_SHA256: Record<string, string> = {
   arm64: '4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505',
 };
 export const SS2022_METHOD = '2022-blake3-aes-128-gcm';
+/**
+ * ShadowTLS inner cipher (1.2.4 fix): legacy AEAD, NOT SS2022.
+ * SS2022 inside ShadowTLS failed on the real server with
+ * "cipher: message authentication failed" on both operators while
+ * every other engine carried traffic: SIP022 adds a +-30s timestamp
+ * window, EIH key rules and exact-length base64 PSKs, and several
+ * clients mangle that key when converting the detour pair. Legacy
+ * xchacha20-ietf-poly1305 is the classic ShadowTLS inner cipher,
+ * takes the same stored inner key as a plain password, and has no
+ * clock/EIH fragility. Existing configs keep their inner key value;
+ * clients must refresh the subscription once after updating.
+ */
+export const SHADOWTLS_INNER_METHOD = 'xchacha20-ietf-poly1305';
 /** SS2022 key check: base64 of 16 bytes (aes-128) or 32 bytes (aes-256). */
 export function isValidSs2022Key(v: unknown): v is string {
   if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
@@ -359,25 +372,50 @@ export function buildTlsCenterView(input: {
 /** Private/reserved IP check so the server-side scan can never be aimed
  *  at internal addresses (SSRF guard). */
 export function isPrivateOrReservedIp(ip: string): boolean {
-  const v = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const v = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   if (v.includes(':')) {
-    return (
-      v === '::1' ||
-      v === '::' ||
-      v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb') ||
-      v.startsWith('fc') || v.startsWith('fd') ||
-      v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') || v.startsWith('::ffff:192.168.')
-    );
+    // IPv4-mapped/compatible forms are judged by the embedded IPv4.
+    const mapped = /^::(?:ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v);
+    if (mapped) return isPrivateOrReservedIp(mapped[1]);
+    // URL normalization rewrites ::ffff:127.0.0.1 as ::ffff:7f00:1.
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateOrReservedIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    if (/^::ffff:/.test(v)) return true;
+    const groups = v.split('::');
+    if (groups.length > 2) return true;
+    const head = groups[0] ? groups[0].split(':').filter(Boolean) : [];
+    const tail = groups.length === 2 && groups[1] ? groups[1].split(':').filter(Boolean) : [];
+    const nums = [...head, ...tail].map((g) => parseInt(g, 16));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return true;
+    const first = head.length ? parseInt(head[0], 16) : 0;
+    const second = head.length > 1 ? parseInt(head[1], 16) : tail.length && groups.length === 2 ? 0 : 0;
+    if (v === '::1' || v === '::') return true;
+    if ((first & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((first & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
+    if ((first & 0xff00) === 0xff00) return true; // multicast ff00::/8
+    if (first === 0x2001 && second === 0x0db8) return true; // documentation
+    if (first === 0x0100 && (second & 0xffc0) === 0) return true; // discard 100::/64-ish
+    if (first === 0x2001 && second === 0x0002) return true; // benchmarking
+    return false;
   }
   const parts = v.split('.').map((x) => Number(x));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   return (
     a === 0 || a === 10 || a === 127 ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 169 && b === 254) ||
     (a === 100 && b >= 64 && b <= 127) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
 }
@@ -510,6 +548,75 @@ export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 're
   return members.sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
 }
 
+/**
+ * Protocols that can honestly run as ONE shared multi-user inbound
+ * (1.2.4): Xray clients[] (VLESS/WS/gRPC/VMess), sing-box users[]
+ * (Trojan/TUIC/ShadowTLS v3/AnyTLS/SS2022 EIH), Hysteria2 userpass and
+ * one sshd with several no-shell accounts. Shared AnyTLS runs on the
+ * sing-box core (anytls-go takes a single password); the UI says so.
+ */
+export const SHARED_INBOUND_PROTOCOLS: ConfigProtocol[] = [
+  'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
+  'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic',
+];
+export function isSharedInboundProtocol(p: unknown): boolean {
+  return SHARED_INBOUND_PROTOCOLS.includes(normalizeProtocol(p));
+}
+
+/** All configs sharing cfg's inbound (itself included, creation order). */
+export function inboundMembersOf<T extends Pick<StoredConfig, 'id' | 'inboundId' | 'protocol' | 'port' | 'createdAt'>>(
+  configs: T[],
+  cfg: T,
+): T[] {
+  if (!cfg.inboundId) return [cfg];
+  return configs
+    .filter(
+      (c) =>
+        c.inboundId === cfg.inboundId &&
+        normalizeProtocol(c.protocol) === normalizeProtocol(cfg.protocol) &&
+        c.port === cfg.port,
+    )
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+}
+
+/** Primary (server-settings owner) of cfg's inbound. */
+export function inboundPrimaryOf<T extends Pick<StoredConfig, 'id' | 'inboundId' | 'protocol' | 'port' | 'createdAt'>>(
+  configs: T[],
+  cfg: T,
+): T {
+  return inboundMembersOf(configs, cfg)[0] || cfg;
+}
+
+export function isSharedInbound<T extends Pick<StoredConfig, 'id' | 'inboundId' | 'protocol' | 'port' | 'createdAt'>>(
+  configs: T[],
+  cfg: T,
+): boolean {
+  return inboundMembersOf(configs, cfg).length > 1;
+}
+
+/** Hysteria2 userpass username of a shared member (stable, derived). */
+export function inboundUsernameOf(cfg: Pick<StoredConfig, 'id' | 'inboundUsername'>): string {
+  if (cfg.inboundUsername && /^[A-Za-z0-9_-]{1,32}$/.test(cfg.inboundUsername)) return cfg.inboundUsername;
+  return 'u-' + cfg.id.replace(/^cfg-/, '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12);
+}
+
+/**
+ * Password a client actually sends for cfg. Inside a shared inbound,
+ * Hysteria2 userpass is `username:password` and SS2022 EIH is
+ * `serverKey:userKey`; every other protocol sends the own credential.
+ */
+export function effectiveClientPassword(
+  cfg: Pick<StoredConfig, 'id' | 'protocol' | 'password' | 'inboundId' | 'inboundUsername'>,
+  primary: Pick<StoredConfig, 'sharedServerKey'> | null,
+  shared: boolean,
+): string {
+  if (!shared) return cfg.password;
+  const p = normalizeProtocol(cfg.protocol);
+  if (p === 'hysteria2') return `${inboundUsernameOf(cfg)}:${cfg.password}`;
+  if (p === 'ss2022' && primary?.sharedServerKey) return `${primary.sharedServerKey}:${cfg.password}`;
+  return cfg.password;
+}
+
 export interface TrafficHistoryPoint {
   t: string;
   usedBytes: number;
@@ -585,6 +692,44 @@ export interface StoredConfig {
   lastTrafficResetAt?: string | null;
   /** Last time real traffic was counted (online indicator, 1.2.3). */
   lastTrafficAt?: string | null;
+  /**
+   * Shared multi-user inbound (1.2.4): configs with the same inboundId,
+   * protocol and port are users of ONE server process/inbound. Each keeps
+   * its own credential, expiry, status and subscription; the earliest
+   * created member is the primary and owns the shared server settings
+   * (TLS/SNI/Reality keys/obfs/inner key) and the nftables counter.
+   * Absent = the historical one-config-one-process behaviour.
+   */
+  inboundId?: string;
+  /** Hysteria2 userpass username inside a shared inbound (1.2.4). */
+  inboundUsername?: string;
+  /** SS2022 shared-inbound server PSK, stored on the primary (1.2.4).
+   *  Client password is `${sharedServerKey}:${ownUserKey}` (SIP022 EIH). */
+  sharedServerKey?: string;
+  /** Shared inbound total counted bytes, stored on the primary (1.2.4).
+   *  nftables sees the shared port only, so per-user attribution inside
+   *  a shared inbound is honestly not available; individual
+   *  trafficUsedBytes stays frozen at its pre-join value. */
+  inboundTrafficUsedBytes?: number;
+  /** Extra server addresses (hostname/IP) emitted beside the main host
+   *  for this config in every subscription output (1.2.4). */
+  extraHosts?: string[];
+  /** External subscriptions merged into this config's subscription. */
+  externalSubs?: ExternalSub[];
+}
+
+/** One external subscription source merged into a config (1.2.4). */
+export interface ExternalSub {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  lastFetchedAt?: string | null;
+  lastError?: string | null;
+  /** Cached direct links from the last successful fetch. */
+  cachedLinks?: string[];
+  /** Cached sing-box outbounds from the last successful fetch. */
+  cachedOutbounds?: Array<Record<string, unknown>>;
 }
 
 export interface AuditEntry {
@@ -1248,6 +1393,46 @@ export function summarizeUpdateCheck(input: {
   };
 }
 
+/**
+ * Latest-version resolution that cannot be fooled by a stale CDN copy
+ * (1.2.4): raw.githubusercontent.com serves main/package.json with
+ * `Cache-Control: max-age=300`, so right after a push the menu/panel
+ * could read the previous version and claim "up to date". The fix is
+ * to ask the GitHub API for the current main commit (cache-busted,
+ * no-cache) and read package.json at that immutable commit SHA; the
+ * cache-busted raw-main read stays only as a fallback, and when both
+ * answers exist the HIGHER version wins so a stale copy never hides
+ * a newer release.
+ */
+export function pickLatestPanelVersion(
+  candidates: Array<string | null | undefined>,
+): string | null {
+  let best: string | null = null;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const version = candidate.trim().replace(/^v/, '');
+    if (!/^\d+\.\d+\.\d+$/.test(version)) continue;
+    if (!best || compareVersions(version, best) > 0) best = version;
+  }
+  return best;
+}
+
+export function panelVersionCheckUrls(fork: string, sha: string | null, nowMs: number): {
+  commitApi: string;
+  packageAtCommit: string | null;
+  packageAtMain: string;
+} {
+  const bust = `?_=${nowMs}`;
+  return {
+    commitApi: `https://api.github.com/repos/${fork}/commits/main${bust}`,
+    packageAtCommit:
+      sha && /^[0-9a-f]{40}$/i.test(sha)
+        ? `https://raw.githubusercontent.com/${fork}/${sha}/package.json`
+        : null,
+    packageAtMain: `https://raw.githubusercontent.com/${fork}/main/package.json${bust}`,
+  };
+}
+
 export type PanelUpdateStatus = 'idle' | 'running' | 'success' | 'failed';
 
 export interface PanelUpdateState {
@@ -1466,6 +1651,95 @@ export function sanitizeTags(tags: unknown): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Extra hosts + external subscriptions (1.2.4)
+// ---------------------------------------------------------------------------
+
+export const EXTRA_HOSTS_MAX = 8;
+export const EXTERNAL_SUBS_MAX = 8;
+
+/** Extra addresses for one config: hostnames or IP literals, deduped. */
+export function validateExtraHosts(input: unknown): ValidationResult<string[]> {
+  if (input === undefined || input === null) return { ok: true, value: [] };
+  if (!Array.isArray(input) || input.length > EXTRA_HOSTS_MAX) {
+    return fail(`extraHosts must be an array of at most ${EXTRA_HOSTS_MAX} hostnames or IPs`, 'extraHosts');
+  }
+  const out: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') return fail('extraHosts entries must be strings', 'extraHosts');
+    const host = item.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) continue;
+    if (!isValidHost(host)) return fail(`extraHosts entry is not a valid hostname or IP: ${item}`, 'extraHosts');
+    if (!out.includes(host)) out.push(host);
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * External subscription URL gate (SSRF first line; the fetcher also
+ * resolves DNS, requires every address to be public and pins the
+ * connection to a validated address, re-checking every redirect).
+ * Only http/https, no embedded credentials, no local/internal names,
+ * and IP literals must already be public.
+ */
+export function validateExternalSubUrl(input: unknown): ValidationResult<string> {
+  if (typeof input !== 'string' || !input.trim()) return fail('external subscription url is required', 'externalSubs');
+  const raw = input.trim();
+  if (raw.length > 2048) return fail('external subscription url is too long', 'externalSubs');
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return fail('external subscription url is not a valid URL', 'externalSubs');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return fail('external subscription url must start with https:// or http://', 'externalSubs');
+  }
+  if (url.username || url.password) {
+    return fail('external subscription url must not contain credentials', 'externalSubs');
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.home.arpa')) {
+    return fail('external subscription url must not point to a local/internal host', 'externalSubs');
+  }
+  if (isValidIpv4(host) || isValidIpv6(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return fail('external subscription url must not point to a private/reserved IP', 'externalSubs');
+    }
+  } else if (!isValidHostname(host)) {
+    return fail('external subscription url host is not a valid hostname or IP', 'externalSubs');
+  }
+  return { ok: true, value: url.toString() };
+}
+
+/** Normalized external-sub inputs (cache fields are server-managed). */
+export function validateExternalSubs(
+  input: unknown,
+): ValidationResult<Array<{ id?: string; name: string; url: string; enabled: boolean }>> {
+  if (input === undefined || input === null) return { ok: true, value: [] };
+  if (!Array.isArray(input) || input.length > EXTERNAL_SUBS_MAX) {
+    return fail(`externalSubs must be an array of at most ${EXTERNAL_SUBS_MAX} subscriptions`, 'externalSubs');
+  }
+  const out: Array<{ id?: string; name: string; url: string; enabled: boolean }> = [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (!isPlainObject(item)) return fail('externalSubs entries must be objects', 'externalSubs');
+    const checked = validateExternalSubUrl(item.url);
+    if (!checked.ok) return fail(checked.error || 'invalid external subscription url', 'externalSubs');
+    if (seen.has(checked.value)) continue;
+    seen.add(checked.value);
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 48) : '';
+    if (/[\u0000-\u001f\u007f]/.test(name)) return fail('external subscription name must not contain control characters', 'externalSubs');
+    out.push({
+      id: typeof item.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.id) ? item.id : undefined,
+      name: name || new URL(checked.value).hostname,
+      url: checked.value,
+      enabled: item.enabled !== false,
+    });
+  }
+  return { ok: true, value: out };
+}
+
+// ---------------------------------------------------------------------------
 // Config input validation
 // ---------------------------------------------------------------------------
 
@@ -1498,6 +1772,10 @@ export interface NormalizedConfigInput {
   userGroup: string;
   expireOnFirstUse: boolean;
   trafficResetDays: number;
+  /** Extra addresses emitted beside the main host (1.2.4). */
+  extraHosts: string[];
+  /** External subscriptions merged into this config's outputs (1.2.4). */
+  externalSubs: Array<{ id?: string; name: string; url: string; enabled: boolean }>;
 }
 
 export function validateConfigInput(
@@ -1745,7 +2023,12 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays } };
+  const extraHostsChecked = validateExtraHosts(input.extraHosts);
+  if (!extraHostsChecked.ok) return fail(extraHostsChecked.error || 'invalid extraHosts', 'extraHosts');
+  const externalSubsChecked = validateExternalSubs(input.externalSubs);
+  if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
+
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value } };
 }
 
 // ---------------------------------------------------------------------------
@@ -2018,6 +2301,26 @@ export interface LinkParams {
   /** TUIC congestion control; missing = bbr. */
   congestionControl?: TuicCongestion;
   shadowtlsInnerKey?: string;
+  /** Extra addresses for the same config (1.2.4); expanded by
+   *  expandLinkParamsHosts into one entry per address. */
+  extraHosts?: string[];
+}
+
+/** One params entry per address: main host first, then extraHosts
+ *  (deduped, remark suffixed with the address). */
+export function expandLinkParamsHosts(list: LinkParams[]): LinkParams[] {
+  const out: LinkParams[] = [];
+  for (const params of list) {
+    out.push(params);
+    const seen = new Set([params.host.toLowerCase()]);
+    for (const host of params.extraHosts || []) {
+      const h = host.trim().toLowerCase();
+      if (!h || seen.has(h) || !isValidHost(h)) continue;
+      seen.add(h);
+      out.push({ ...params, host: h, remark: `${params.remark} · ${h}`, extraHosts: undefined });
+    }
+  }
+  return out;
 }
 
 /**
@@ -2128,8 +2431,10 @@ export function generateSshLink(params: LinkParams): string {
   return `ssh://${user}:${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
 }
 
-/** Dedicated sshd config for one tunnel account: forwarding only, no shell. */
-export function buildSshdConfig(opts: { port: number; username: string; hostKeyFile: string; pidFile: string }): string {
+/** Dedicated sshd config for tunnel accounts: forwarding only, no shell.
+ *  Shared inbound (1.2.4): one sshd, several no-shell accounts. */
+export function buildSshdConfig(opts: { port: number; username: string; usernames?: string[]; hostKeyFile: string; pidFile: string }): string {
+  const users = [...new Set((opts.usernames?.length ? opts.usernames : [opts.username]).filter((u) => /^tip-[a-z0-9-]{1,24}$/.test(u)))];
   return [
     `Port ${opts.port}`,
     'ListenAddress 0.0.0.0',
@@ -2141,7 +2446,7 @@ export function buildSshdConfig(opts: { port: number; username: string; hostKeyF
     'ChallengeResponseAuthentication no',
     'KbdInteractiveAuthentication no',
     'PermitRootLogin no',
-    `AllowUsers ${opts.username}`,
+    `AllowUsers ${users.join(' ') || opts.username}`,
     'ForceCommand /bin/false',
     'PermitTTY no',
     'X11Forwarding no',
@@ -2175,16 +2480,19 @@ export function generateVlessRealityLink(params: LinkParams): string {
   return `vless://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
 
-/** Xray server JSON for one VLESS Reality user (written mode 600). */
+/** Xray server JSON for VLESS Reality users (written mode 600).
+ *  Shared inbound (1.2.4): one inbound, one Reality keypair/dest,
+ *  a separate client UUID per user. */
 export function buildXrayRealityServerConfig(opts: {
-  port: number; uuid: string; sni: string; privateKey: string; shortId: string;
+  port: number; uuid: string; uuids?: string[]; sni: string; privateKey: string; shortId: string;
 }): Record<string, unknown> {
   const dest = effectiveSni(opts.sni || DEFAULT_REALITY_SNI);
+  const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
   return {
     log: { loglevel: 'warning' },
     inbounds: [{
       tag: 'vless-reality-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
-      settings: { clients: [{ id: opts.uuid, flow: REALITY_FLOW }], decryption: 'none' },
+      settings: { clients: uuids.map((id) => ({ id, flow: REALITY_FLOW })), decryption: 'none' },
       streamSettings: {
         network: 'tcp', security: 'reality',
         realitySettings: {
@@ -2246,15 +2554,17 @@ export function generateVmessLink(params: LinkParams): string {
   return `vmess://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}`;
 }
 
-/** Xray server JSON for one WS/gRPC/VMess user (written mode 600). */
+/** Xray server JSON for WS/gRPC/VMess users (written mode 600).
+ *  Shared inbound (1.2.4): clients[] carries one UUID per user. */
 export function buildXrayServerConfig(opts: {
-  protocol: ConfigProtocol; port: number; uuid: string;
+  protocol: ConfigProtocol; port: number; uuid: string; uuids?: string[];
   sni?: string; privateKey?: string; shortId?: string;
   wsPath?: string; grpcServiceName?: string;
 }): Record<string, unknown> {
+  const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
   if (opts.protocol === 'vless') {
     return buildXrayRealityServerConfig({
-      port: opts.port, uuid: opts.uuid, sni: opts.sni || DEFAULT_REALITY_SNI,
+      port: opts.port, uuid: opts.uuid, uuids, sni: opts.sni || DEFAULT_REALITY_SNI,
       privateKey: opts.privateKey || '', shortId: opts.shortId || '',
     });
   }
@@ -2262,13 +2572,13 @@ export function buildXrayServerConfig(opts: {
     opts.protocol === 'vmess'
       ? {
           tag: 'vmess-in', listen: '0.0.0.0', port: opts.port, protocol: 'vmess',
-          settings: { clients: [{ id: opts.uuid, alterId: 0 }] },
+          settings: { clients: uuids.map((id) => ({ id, alterId: 0 })) },
           streamSettings: { network: 'tcp', security: 'none' },
         }
       : opts.protocol === 'vless-grpc'
         ? {
             tag: 'vless-grpc-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
-            settings: { clients: [{ id: opts.uuid }], decryption: 'none' },
+            settings: { clients: uuids.map((id) => ({ id })), decryption: 'none' },
             streamSettings: {
               network: 'grpc', security: 'none',
               grpcSettings: { serviceName: effectiveGrpcServiceName(opts) },
@@ -2276,7 +2586,7 @@ export function buildXrayServerConfig(opts: {
           }
         : {
             tag: 'vless-ws-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
-            settings: { clients: [{ id: opts.uuid }], decryption: 'none' },
+            settings: { clients: uuids.map((id) => ({ id })), decryption: 'none' },
             streamSettings: {
               network: 'ws', security: 'none',
               wsSettings: { path: effectiveWsPath(opts) },
@@ -2331,25 +2641,36 @@ export function generateTuicLink(params: LinkParams): string {
   );
 }
 
-/** sing-box server JSON for one Trojan/SS2022/TUIC user (written mode 600). */
+/**
+ * sing-box server JSON (written mode 600). Shared inbound (1.2.4):
+ * users[] carries one credential per user for Trojan/TUIC/ShadowTLS/
+ * AnyTLS; SS2022 uses the SIP022 server PSK plus per-user keys.
+ * Shared AnyTLS runs here because anytls-go takes a single password.
+ */
 export function buildSingBoxServerConfig(opts: {
   protocol: ConfigProtocol; port: number; password: string;
+  users?: Array<{ name: string; password: string; uuid?: string }>;
+  serverKey?: string;
   certFile?: string; keyFile?: string; serverName?: string;
   uuid?: string; congestionControl?: TuicCongestion; shadowtlsInnerKey?: string; shadowtlsInnerPort?: number; handshakeServer?: string;
 }): Record<string, unknown> {
+  const users = opts.users?.length
+    ? opts.users
+    : [{ name: 'user', password: opts.password, uuid: opts.uuid }];
   if (opts.protocol === 'shadowtls') {
     const innerPort = opts.shadowtlsInnerPort || 0;
     return { log:{level:'warn',timestamp:true}, inbounds:[
-      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, version:3, strict_mode:true, users:[{name:'user',password:opts.password}], handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
-      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SS2022_METHOD, password:opts.shadowtlsInnerKey||'' },
+      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
+      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
     ], outbounds:[{type:'direct',tag:'direct'}], route:{final:'direct',auto_detect_interface:true} };
   }
   const inbound: Record<string, unknown> =
     opts.protocol === 'tuic'
       ? {
           type: 'tuic', tag: 'tuic-in', listen: '::', listen_port: opts.port,
-          users: [{ name: 'user', uuid: opts.uuid || '', password: opts.password }],
+          users: users.map((u) => ({ name: u.name, uuid: u.uuid || '', password: u.password })),
           congestion_control: normalizeTuicCongestion(opts.congestionControl),
+          network: ['tcp', 'udp'],
           auth_timeout: '3s',
           zero_rtt_handshake: false,
           heartbeat: '10s',
@@ -2364,11 +2685,26 @@ export function buildSingBoxServerConfig(opts: {
       : opts.protocol === 'ss2022'
       ? {
           type: 'shadowsocks', tag: 'ss2022-in', listen: '::', listen_port: opts.port,
-          network: ['tcp', 'udp'], method: SS2022_METHOD, password: opts.password,
+          network: ['tcp', 'udp'], method: SS2022_METHOD,
+          password: opts.serverKey || opts.password,
+          ...(opts.serverKey
+            ? { users: users.map((u) => ({ name: u.name, password: u.password })) }
+            : {}),
+        }
+      : opts.protocol === 'anytls'
+      ? {
+          type: 'anytls', tag: 'anytls-in', listen: '::', listen_port: opts.port,
+          users: users.map((u) => ({ name: u.name, password: u.password })),
+          tls: {
+            enabled: true,
+            ...(opts.serverName ? { server_name: opts.serverName } : {}),
+            certificate_path: opts.certFile || '',
+            key_path: opts.keyFile || '',
+          },
         }
       : {
           type: 'trojan', tag: 'trojan-in', listen: '::', listen_port: opts.port,
-          users: [{ name: 'user', password: opts.password }],
+          users: users.map((u) => ({ name: u.name, password: u.password })),
           tls: {
             enabled: true,
             ...(opts.serverName ? { server_name: opts.serverName } : {}),
@@ -2388,7 +2724,7 @@ export function generateShadowTlsLink(params: LinkParams): string {
   const query = new URLSearchParams();
   query.set('version','3'); query.set('sni', effectiveSni(params.sni || DEFAULT_REALITY_SNI));
   if (params.shadowtlsInnerKey) query.set('inner_key', params.shadowtlsInnerKey);
-  query.set('inner_method', SS2022_METHOD);
+  query.set('inner_method', SHADOWTLS_INNER_METHOD);
   return `shadowtls://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
 export function generateDirectLink(params: LinkParams): string {
@@ -2407,27 +2743,37 @@ export function generateDirectLink(params: LinkParams): string {
 }
 
 /**
- * Hysteria2 server YAML (one user = one process/UDP port, password auth).
- * Written by the panel with mode 600 because it contains the password.
+ * Hysteria2 server YAML. Single user = password auth; shared inbound
+ * (1.2.4) = userpass map, client sends `username:password`.
+ * Written by the panel with mode 600 because it contains passwords.
  * Masquerade proxies plain HTTPS probes to a real site so the UDP port
  * does not fingerprint as an open proxy to casual scanners.
  */
 export function buildHysteria2ServerYaml(opts: {
   port: number;
   password: string;
+  users?: Array<{ username: string; password: string }>;
   certFile: string;
   keyFile: string;
   masqueradeUrl?: string;
   obfsPassword?: string;
 }): string {
+  const authLines = opts.users?.length
+    ? [
+        'auth:',
+        '  type: userpass',
+        '  userpass:',
+        ...opts.users.map(
+          (u) => `    ${JSON.stringify(u.username)}: ${JSON.stringify(u.password)}`,
+        ),
+      ]
+    : ['auth:', '  type: password', `  password: ${JSON.stringify(opts.password)}`];
   const lines = [
     `listen: ${JSON.stringify(`:${opts.port}`)}`,
     'tls:',
     `  cert: ${JSON.stringify(opts.certFile)}`,
     `  key: ${JSON.stringify(opts.keyFile)}`,
-    'auth:',
-    '  type: password',
-    `  password: ${JSON.stringify(opts.password)}`,
+    ...authLines,
     ...(opts.obfsPassword
       ? ['obfs:', '  type: salamander', '  salamander:', `    password: ${JSON.stringify(opts.obfsPassword)}`]
       : []),
@@ -2606,6 +2952,7 @@ export function singBoxOutbounds(
         type: 'tuic', tag: tagBase, server: params.host, server_port: params.port,
         uuid: params.uuid || '', password: params.password,
         congestion_control: normalizeTuicCongestion(params.congestionControl),
+        network: ['tcp', 'udp'],
         udp_relay_mode: 'native',
         zero_rtt_handshake: false,
         heartbeat: '10s',
@@ -2622,7 +2969,7 @@ export function singBoxOutbounds(
   }
   if (normalizeProtocol(params.protocol) === 'shadowtls') {
     return [
-      { type:'shadowsocks', tag:tagBase, method:SS2022_METHOD, password:params.shadowtlsInnerKey||'', network:'tcp', detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
+      { type:'shadowsocks', tag:tagBase, method:SHADOWTLS_INNER_METHOD, password:params.shadowtlsInnerKey||'', network:'tcp', detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       { type:'shadowtls', tag:`${tagBase}-shadowtls`, server:params.host, server_port:params.port, version:3, password:params.password, tls:{enabled:true, server_name:effectiveSni(params.sni||DEFAULT_REALITY_SNI), utls:{enabled:true,fingerprint:'chrome'}}, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       ...direct,
     ];
@@ -2684,13 +3031,35 @@ export function generateSingBoxFull(
 
 export function generateSingBoxFullMulti(
   paramsList: LinkParams[],
-  options: { hiddify?: boolean } = {},
+  options: { hiddify?: boolean; extraOutbounds?: Array<Record<string, unknown>> } = {},
 ): Record<string, unknown> {
-  const list = [...paramsList].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
+  const list = [...expandLinkParamsHosts(paramsList)].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
   const memberOutbounds: Record<string, unknown>[] = [];
   const selectorTags: string[] = [];
-  if (list.length === 1) {
+  // External subscription outbounds (1.2.4) join the same selector;
+  // tags are deduped against ours, detour chains are kept as parsed.
+  const extras: Array<Record<string, unknown>> = [];
+  const extraTags: string[] = [];
+  for (const raw of options.extraOutbounds || []) {
+    if (!isPlainObject(raw) || typeof raw.type !== 'string' || typeof raw.tag !== 'string') continue;
+    if (['direct', 'block', 'selector', 'urltest', 'dns'].includes(raw.type)) continue;
+    let tag = raw.tag.slice(0, 96);
+    if (extraTags.includes(tag)) tag = `${tag} · ext`;
+    if (extraTags.includes(tag)) continue;
+    const { __detourOnly, ...rest } = raw as Record<string, unknown>;
+    const clean = Object.fromEntries(Object.entries(rest).filter(([k]) => !k.startsWith('__')));
+    extras.push({ ...clean, tag });
+    // Detour helpers (e.g. ShadowTLS under Shadowsocks) are emitted
+    // but never selectable on their own.
+    if (!__detourOnly) extraTags.push(tag);
+  }
+  if (list.length === 1 && extras.length === 0) {
     memberOutbounds.push(...singBoxOutbounds(list[0], { ...options, includeDirect: false }));
+  } else if (list.length === 1) {
+    const label = protocolLabel(list[0].protocol);
+    const tagBase = `${list[0].remark} · ${label}`;
+    selectorTags.push(tagBase);
+    memberOutbounds.push(...singBoxOutbounds(list[0], { ...options, tagBase, includeDirect: false }));
   } else {
     // Reality rotation (1.1.8): several VLESS Reality sub-configs (one dest
     // per inbound) collapse into ONE urltest group inside the selector, so
@@ -2730,12 +3099,16 @@ export function generateSingBoxFullMulti(
       });
     }
   }
+  // Our own entries stay first (AnyTLS is the selector default);
+  // external entries follow inside the same one profile.
+  const allSelectorTags = [...selectorTags, ...extraTags.filter((tag) => !selectorTags.includes(tag))];
   const outbounds =
-    list.length === 1
+    list.length === 1 && extras.length === 0
       ? [...memberOutbounds, { type: 'direct', tag: 'direct' }]
       : [
-          { type: 'selector', tag: 'proxy', outbounds: selectorTags, default: selectorTags[0] },
+          { type: 'selector', tag: 'proxy', outbounds: allSelectorTags, default: allSelectorTags[0] },
           ...memberOutbounds,
+          ...extras.filter((e) => !selectorTags.includes(e.tag as string)),
           { type: 'direct', tag: 'direct' },
         ];
   return {
@@ -2795,8 +3168,11 @@ export function generateHiddifySingBox(params: LinkParams): Record<string, unkno
   return generateSingBoxFull(params, { hiddify: true });
 }
 
-export function generateHiddifySingBoxMulti(paramsList: LinkParams[]): Record<string, unknown> {
-  return generateSingBoxFullMulti(paramsList, { hiddify: true });
+export function generateHiddifySingBoxMulti(
+  paramsList: LinkParams[],
+  options: { extraOutbounds?: Array<Record<string, unknown>> } = {},
+): Record<string, unknown> {
+  return generateSingBoxFullMulti(paramsList, { hiddify: true, extraOutbounds: options.extraOutbounds });
 }
 
 /** Direct links of one config (AnyTLS SNI rotation = one link per SNI). */
@@ -2825,9 +3201,14 @@ export function generateClash(params: LinkParams): string {
 }
 
 /** Mihomo/Clash group config (1.1.1): all member protocols in one PROXY
- *  select group. Single member keeps the exact pre-1.1.1 shape. */
-export function generateClashMulti(paramsList: LinkParams[]): string {
-  const list = paramsList.length ? paramsList : [];
+ *  select group. Single member keeps the exact pre-1.1.1 shape.
+ *  1.2.4: extra addresses expand per config and external subscription
+ *  outbounds join the same PROXY group after our own entries. */
+export function generateClashMulti(
+  paramsList: LinkParams[],
+  options: { extraOutbounds?: Array<Record<string, unknown>> } = {},
+): string {
+  const list = expandLinkParamsHosts(paramsList.length ? paramsList : []);
   const params = list[0];
   const name = yamlString(params.remark);
   const lines = [
@@ -3012,7 +3393,7 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
     } else if (proto === 'shadowtls') {
       lines.push(
         `  - name: ${yamlString(names[0])}`,'    type: ss',`    server: ${yamlString(item.host)}`,`    port: ${item.port}`,
-        `    cipher: ${SS2022_METHOD}`,`    password: ${yamlString(item.shadowtlsInnerKey || '')}`,'    udp: false',
+        `    cipher: ${SHADOWTLS_INNER_METHOD}`,`    password: ${yamlString(item.shadowtlsInnerKey || '')}`,'    udp: false',
         '    plugin: shadow-tls','    plugin-opts:',`      host: ${yamlString(effectiveSni(item.sni || DEFAULT_REALITY_SNI))}`,
         `      password: ${yamlString(item.password)}`,'      version: 3',
       );
@@ -3045,8 +3426,16 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
       });
     }
   }
+  // External subscription proxies (1.2.4) after our own entries.
+  for (const outbound of options.extraOutbounds || []) {
+    const converted = clashProxyLines(outbound, proxyNames);
+    if (!converted) continue;
+    proxyNames.push(converted.name);
+    lines.push(...converted.lines);
+  }
   const rotationOnly =
-    !multi && normalizeProtocol(params.protocol) === 'anytls' && effectiveSniList(params).length > 1;
+    !multi && proxyNames.length === effectiveSniList(params).length &&
+    normalizeProtocol(params.protocol) === 'anytls' && effectiveSniList(params).length > 1;
   const realityNames = proxyNames.filter((n) => n.includes('· VLESS Reality ·'));
   const realityGroup = multi && realityNames.length > 1 ? 'VLESS Reality (rotating)' : '';
   const selectNames = realityGroup
@@ -3094,6 +3483,459 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
     '  - MATCH,PROXY',
   );
   return lines.join('\n') + '\n';
+}
+
+// ---------------------------------------------------------------------------
+// External subscription parsing (1.2.4)
+// ---------------------------------------------------------------------------
+//
+// Accepts what real providers return: a base64 link list, plain links
+// (anytls/hysteria2/vless/vmess/trojan/ss/tuic/ssh/shadowtls), a
+// sing-box JSON config (outbounds), or a Clash/Mihomo YAML (proxies).
+// Everything is validated (host/port/credential shape), capped, and
+// converted to sing-box outbounds + direct links so it can merge into
+// the one Hiddify profile and the existing clash/direct outputs.
+// Unparseable entries are counted as skipped, never guessed.
+
+export const EXTERNAL_SUB_MAX_ENTRIES = 200;
+
+export interface ExternalSubParseResult {
+  links: string[];
+  outbounds: Array<Record<string, unknown>>;
+  skipped: number;
+}
+
+function extName(raw: string, fallback: string): string {
+  const name = String(raw || '').trim().slice(0, 80);
+  return name && !/[\u0000-\u001f\u007f]/.test(name) ? name : fallback;
+}
+
+function validServerPort(host: string, port: number): boolean {
+  return isValidHost(host) && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/** One share link -> sing-box outbound(s), or null when unsupported. */
+export function outboundFromLink(link: string): Array<Record<string, unknown>> | null {
+  const raw = String(link || '').trim();
+  if (!raw || raw.length > 4096) return null;
+  const schemeMatch = /^([a-z0-9+.-]+):\/\//i.exec(raw);
+  if (!schemeMatch) return null;
+  const scheme = schemeMatch[1].toLowerCase();
+
+  if (scheme === 'vmess') {
+    try {
+      const payload = JSON.parse(Buffer.from(raw.slice('vmess://'.length), 'base64').toString('utf8'));
+      const host = String(payload.add || '');
+      const port = Number(payload.port);
+      if (!validServerPort(host, port) || !isValidUuid(payload.id)) return null;
+      const name = extName(payload.ps, `VMess ${host}`);
+      const outbound: Record<string, unknown> = {
+        type: 'vmess', tag: name, server: host, server_port: port,
+        uuid: payload.id, security: payload.scy || 'auto', alter_id: Number(payload.aid) || 0,
+      };
+      if (payload.net === 'ws') {
+        outbound.transport = { type: 'ws', path: payload.path || '/', headers: payload.host ? { Host: payload.host } : undefined };
+      } else if (payload.net === 'grpc') {
+        outbound.transport = { type: 'grpc', service_name: payload.path || '' };
+      }
+      if (payload.tls === 'tls') {
+        outbound.tls = { enabled: true, server_name: payload.sni || payload.host || host, insecure: false };
+      }
+      return [outbound];
+    } catch {
+      return null;
+    }
+  }
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  // Hysteria2 port hopping writes host:port-range in the authority.
+  const portText = url.port || (/^(\d+)-\d+$/.exec(decodeURIComponent(url.pathname.replace(/^\//, '')))?.[1] ?? '');
+  const port = Number(portText || (scheme === 'ssh' ? 22 : 443));
+  if (!validServerPort(host, port)) return null;
+  const q = url.searchParams;
+  const name = extName(decodeURIComponent(url.hash.replace(/^#/, '')), `${scheme} ${host}`);
+  const user = decodeURIComponent(url.username || '');
+  const pass = decodeURIComponent(url.password || '');
+  const sni = q.get('sni') || q.get('peer') || '';
+  const insecure = ['1', 'true'].includes((q.get('insecure') || q.get('allowInsecure') || q.get('allow_insecure') || '').toLowerCase());
+  const tls = (alpn?: string[]) => ({
+    enabled: true,
+    ...(sni && isValidHostname(sni) ? { server_name: sni } : {}),
+    insecure,
+    ...(alpn ? { alpn } : {}),
+  });
+
+  switch (scheme) {
+    case 'anytls': {
+      const password = user || pass;
+      if (!password) return null;
+      return [{
+        type: 'anytls', tag: name, server: host, server_port: port, password,
+        tls: { enabled: true, server_name: isValidHostname(sni) ? sni : effectiveSni(sni), insecure: true },
+      }];
+    }
+    case 'hysteria2':
+    case 'hy2': {
+      const password = pass ? `${user}:${pass}` : user;
+      if (!password) return null;
+      const mport = q.get('mport') || '';
+      const range = /^(\d+)-(\d+)$/.exec(mport);
+      return [{
+        type: 'hysteria2', tag: name, server: host,
+        ...(range ? { server_ports: [`${range[1]}:${range[2]}`], hop_interval: '30s' } : { server_port: port }),
+        password,
+        ...(q.get('obfs') === 'salamander' && q.get('obfs-password')
+          ? { obfs: { type: 'salamander', password: q.get('obfs-password') } }
+          : {}),
+        tls: tls(['h3']),
+      }];
+    }
+    case 'trojan': {
+      const password = user || pass;
+      if (!password) return null;
+      return [{ type: 'trojan', tag: name, server: host, server_port: port, password, tls: tls() }];
+    }
+    case 'tuic': {
+      if (!isValidUuid(user) || !pass) return null;
+      return [{
+        type: 'tuic', tag: name, server: host, server_port: port, uuid: user, password: pass,
+        congestion_control: normalizeTuicCongestion(q.get('congestion_control') || q.get('congestion-controller')),
+        udp_relay_mode: q.get('udp_relay_mode') || 'native',
+        tls: tls(['h3']),
+      }];
+    }
+    case 'ssh': {
+      if (!user || !pass) return null;
+      return [{ type: 'ssh', tag: name, server: host, server_port: port, user, password: pass }];
+    }
+    case 'vless': {
+      if (!isValidUuid(user)) return null;
+      const outbound: Record<string, unknown> = {
+        type: 'vless', tag: name, server: host, server_port: port, uuid: user,
+      };
+      const security = (q.get('security') || '').toLowerCase();
+      if (q.get('flow')) outbound.flow = q.get('flow');
+      if (security === 'reality') {
+        outbound.tls = {
+          enabled: true,
+          server_name: isValidHostname(sni) ? sni : DEFAULT_REALITY_SNI,
+          utls: { enabled: true, fingerprint: q.get('fp') || 'chrome' },
+          reality: { enabled: true, public_key: q.get('pbk') || '', short_id: q.get('sid') || '' },
+        };
+      } else if (security === 'tls') {
+        outbound.tls = tls();
+      }
+      const type = (q.get('type') || 'tcp').toLowerCase();
+      if (type === 'ws') {
+        outbound.transport = { type: 'ws', path: q.get('path') || '/', headers: q.get('host') ? { Host: q.get('host') } : undefined };
+      } else if (type === 'grpc') {
+        outbound.transport = { type: 'grpc', service_name: q.get('serviceName') || q.get('service_name') || '' };
+      }
+      return [outbound];
+    }
+    case 'ss': {
+      // ss://base64(method:password)@host:port or ss://method:password@host:port
+      let method = '';
+      let password = '';
+      if (pass) {
+        method = user;
+        password = pass;
+      } else {
+        try {
+          const decoded = Buffer.from(user, 'base64url').toString('utf8');
+          const idx = decoded.indexOf(':');
+          if (idx < 1) return null;
+          method = decoded.slice(0, idx);
+          password = decoded.slice(idx + 1);
+        } catch {
+          return null;
+        }
+      }
+      if (!method || !password) return null;
+      return [{ type: 'shadowsocks', tag: name, server: host, server_port: port, method, password }];
+    }
+    case 'shadowtls': {
+      const password = user || pass;
+      const innerKey = q.get('inner_key') || '';
+      if (!password || !innerKey) return null;
+      const helperTag = `${name}-shadowtls`;
+      return [
+        {
+          type: 'shadowsocks', tag: name, method: q.get('inner_method') || SS2022_METHOD,
+          password: innerKey, network: 'tcp', detour: helperTag,
+          __clashPlugin: { host: isValidHostname(sni) ? sni : DEFAULT_REALITY_SNI, password },
+        },
+        {
+          type: 'shadowtls', tag: helperTag, server: host, server_port: port, version: 3, password,
+          tls: { enabled: true, server_name: isValidHostname(sni) ? sni : DEFAULT_REALITY_SNI, utls: { enabled: true, fingerprint: 'chrome' } },
+          __detourOnly: true,
+        },
+      ];
+    }
+    default:
+      return null;
+  }
+}
+
+const EXTERNAL_LINK_SCHEMES = ['anytls', 'hysteria2', 'hy2', 'vless', 'vmess', 'trojan', 'ss', 'tuic', 'ssh', 'shadowtls'];
+
+/** Minimal Clash proxies YAML subset: flat fields + one nested level. */
+export function parseClashProxies(text: string): Array<Record<string, unknown>> {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => /^proxies:\s*$/.test(l));
+  if (start < 0) return [];
+  const proxies: Array<Record<string, unknown>> = [];
+  let current: Record<string, unknown> | null = null;
+  let nested: Record<string, unknown> | null = null;
+  const scalar = (v: string): unknown => {
+    const t = v.trim().replace(/^['"]|['"]$/g, '');
+    if (t === 'true') return true;
+    if (t === 'false') return false;
+    if (/^\d+$/.test(t)) return Number(t);
+    if (/^\[.*\]$/.test(t)) return t.slice(1, -1).split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    return t;
+  };
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\S/.test(line) && line.trim()) break;
+    const item = /^(\s*)-\s+(.*)$/.exec(line);
+    if (item && item[1].length <= 2) {
+      current = {};
+      proxies.push(current);
+      nested = null;
+      const rest = item[2];
+      const kv = /^([^:]+):\s*(.*)$/.exec(rest);
+      if (kv) current[kv[1].trim()] = scalar(kv[2]);
+      continue;
+    }
+    if (!current) continue;
+    const kv = /^(\s+)([^:]+):\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const indent = kv[1].length;
+    const key = kv[2].trim();
+    const value = kv[3];
+    if (indent >= 6 && nested) {
+      nested[key] = scalar(value);
+    } else if (value.trim() === '') {
+      nested = {};
+      current[key] = nested;
+    } else {
+      nested = null;
+      current[key] = scalar(value);
+    }
+  }
+  return proxies.slice(0, EXTERNAL_SUB_MAX_ENTRIES);
+}
+
+/** Clash proxy object -> sing-box outbound(s), or null when unsupported. */
+export function outboundFromClashProxy(proxy: Record<string, unknown>): Array<Record<string, unknown>> | null {
+  const type = String(proxy.type || '').toLowerCase();
+  const host = String(proxy.server || '');
+  const port = Number(proxy.port);
+  if (!validServerPort(host, port)) return null;
+  const name = extName(String(proxy.name || ''), `${type} ${host}`);
+  const password = String(proxy.password || '');
+  const sni = String(proxy.sni || proxy.servername || '');
+  const insecure = proxy['skip-cert-verify'] === true;
+  const tls = (alpn?: string[]) => ({
+    enabled: true,
+    ...(sni && isValidHostname(sni) ? { server_name: sni } : {}),
+    insecure,
+    ...(alpn ? { alpn } : {}),
+  });
+  switch (type) {
+    case 'anytls':
+      return password ? [{ type: 'anytls', tag: name, server: host, server_port: port, password, tls: { enabled: true, server_name: isValidHostname(sni) ? sni : effectiveSni(sni), insecure: true } }] : null;
+    case 'hysteria2': {
+      if (!password) return null;
+      const ports = typeof proxy.ports === 'string' ? /^(\d+)-(\d+)$/.exec(proxy.ports) : null;
+      return [{
+        type: 'hysteria2', tag: name, server: host,
+        ...(ports ? { server_ports: [`${ports[1]}:${ports[2]}`], hop_interval: `${Number(proxy['hop-interval']) || 30}s` } : { server_port: port }),
+        password,
+        ...(proxy.obfs === 'salamander' && proxy['obfs-password'] ? { obfs: { type: 'salamander', password: String(proxy['obfs-password']) } } : {}),
+        tls: tls(['h3']),
+      }];
+    }
+    case 'trojan':
+      return password ? [{ type: 'trojan', tag: name, server: host, server_port: port, password, tls: tls() }] : null;
+    case 'tuic':
+      return isValidUuid(proxy.uuid) && password
+        ? [{ type: 'tuic', tag: name, server: host, server_port: port, uuid: proxy.uuid, password, congestion_control: normalizeTuicCongestion(proxy['congestion-controller']), udp_relay_mode: String(proxy['udp-relay-mode'] || 'native'), tls: tls(['h3']) }]
+        : null;
+    case 'ssh':
+      return proxy.username && password
+        ? [{ type: 'ssh', tag: name, server: host, server_port: port, user: String(proxy.username), password }]
+        : null;
+    case 'vless': {
+      if (!isValidUuid(proxy.uuid)) return null;
+      const outbound: Record<string, unknown> = { type: 'vless', tag: name, server: host, server_port: port, uuid: proxy.uuid };
+      if (proxy.flow) outbound.flow = String(proxy.flow);
+      const reality = isPlainObject(proxy['reality-opts']) ? (proxy['reality-opts'] as Record<string, unknown>) : null;
+      if (reality) {
+        outbound.tls = {
+          enabled: true, server_name: isValidHostname(sni) ? sni : DEFAULT_REALITY_SNI,
+          utls: { enabled: true, fingerprint: String(proxy['client-fingerprint'] || 'chrome') },
+          reality: { enabled: true, public_key: String(reality['public-key'] || ''), short_id: String(reality['short-id'] || '') },
+        };
+      } else if (proxy.tls === true) {
+        outbound.tls = tls();
+      }
+      if (proxy.network === 'ws') {
+        const ws = isPlainObject(proxy['ws-opts']) ? (proxy['ws-opts'] as Record<string, unknown>) : {};
+        outbound.transport = { type: 'ws', path: String(ws.path || '/') };
+      } else if (proxy.network === 'grpc') {
+        const grpc = isPlainObject(proxy['grpc-opts']) ? (proxy['grpc-opts'] as Record<string, unknown>) : {};
+        outbound.transport = { type: 'grpc', service_name: String(grpc['grpc-service-name'] || '') };
+      }
+      return [outbound];
+    }
+    case 'vmess':
+      return isValidUuid(proxy.uuid)
+        ? [{ type: 'vmess', tag: name, server: host, server_port: port, uuid: proxy.uuid, security: String(proxy.cipher || 'auto'), alter_id: Number(proxy.alterId) || 0, ...(proxy.tls === true ? { tls: tls() } : {}) }]
+        : null;
+    case 'ss': {
+      const plugin = isPlainObject(proxy['plugin-opts']) ? (proxy['plugin-opts'] as Record<string, unknown>) : null;
+      if (proxy.plugin === 'shadow-tls' && plugin && password) {
+        const helperTag = `${name}-shadowtls`;
+        const pluginHost = String(plugin.host || DEFAULT_REALITY_SNI);
+        return [
+          { type: 'shadowsocks', tag: name, method: String(proxy.cipher || SS2022_METHOD), password, network: 'tcp', detour: helperTag, __clashPlugin: { host: pluginHost, password: String(plugin.password || '') } },
+          { type: 'shadowtls', tag: helperTag, server: host, server_port: port, version: 3, password: String(plugin.password || ''), tls: { enabled: true, server_name: isValidHostname(pluginHost) ? pluginHost : DEFAULT_REALITY_SNI, utls: { enabled: true, fingerprint: 'chrome' } }, __detourOnly: true },
+        ];
+      }
+      return password && proxy.cipher
+        ? [{ type: 'shadowsocks', tag: name, server: host, server_port: port, method: String(proxy.cipher), password }]
+        : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Parses an external subscription body into direct links + sing-box
+ * outbounds. Source name prefixes entry names so merged entries stay
+ * recognizable next to our own configs.
+ */
+export function parseExternalSubscription(text: string, sourceName = ''): ExternalSubParseResult {
+  const body = String(text || '').trim();
+  const links: string[] = [];
+  const outbounds: Array<Record<string, unknown>> = [];
+  let skipped = 0;
+  if (!body) return { links, outbounds, skipped };
+  const prefix = sourceName.trim() ? `${sourceName.trim().slice(0, 32)} · ` : '';
+  const pushOutbounds = (items: Array<Record<string, unknown>> | null) => {
+    if (!items) { skipped++; return; }
+    for (const item of items) {
+      if (outbounds.length >= EXTERNAL_SUB_MAX_ENTRIES) { skipped++; continue; }
+      const tag = typeof item.tag === 'string' ? item.tag : 'external';
+      outbounds.push(prefix && !tag.startsWith(prefix) ? { ...item, tag: `${prefix}${tag}` } : item);
+    }
+  };
+
+  // sing-box JSON config / outbound list.
+  if (body.startsWith('{') || body.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(body);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.outbounds) ? parsed.outbounds : null;
+      if (list) {
+        for (const item of list) {
+          if (!isPlainObject(item) || typeof item.type !== 'string') { skipped++; continue; }
+          if (['direct', 'block', 'selector', 'urltest', 'dns'].includes(item.type)) continue;
+          const tag = extName(String(item.tag || ''), `${item.type} external`);
+          pushOutbounds([{ ...item, tag }]);
+        }
+        return { links, outbounds, skipped };
+      }
+    } catch {
+      // fall through to link parsing
+    }
+  }
+
+  // Clash/Mihomo YAML.
+  if (/^proxies:\s*$/m.test(body)) {
+    for (const proxy of parseClashProxies(body)) pushOutbounds(outboundFromClashProxy(proxy));
+    return { links, outbounds, skipped };
+  }
+
+  // Link list, possibly one base64 blob.
+  let lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const looksLikeLinks = lines.some((l) => EXTERNAL_LINK_SCHEMES.some((s) => l.toLowerCase().startsWith(`${s}://`)));
+  if (!looksLikeLinks && /^[A-Za-z0-9+/=_-]+$/.test(body.replace(/\s/g, ''))) {
+    try {
+      const decoded = Buffer.from(body.replace(/\s/g, ''), 'base64').toString('utf8');
+      const decodedLines = decoded.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (decodedLines.some((l) => l.includes('://'))) lines = decodedLines;
+    } catch {}
+  }
+  for (const line of lines.slice(0, EXTERNAL_SUB_MAX_ENTRIES)) {
+    const converted = outboundFromLink(line);
+    if (!converted) { skipped++; continue; }
+    links.push(line);
+    pushOutbounds(converted);
+  }
+  if (lines.length > EXTERNAL_SUB_MAX_ENTRIES) skipped += lines.length - EXTERNAL_SUB_MAX_ENTRIES;
+  return { links, outbounds, skipped };
+}
+
+/** sing-box outbound -> Mihomo proxy YAML lines, or null when unsupported. */
+export function clashProxyLines(
+  outbound: Record<string, unknown>,
+  usedNames: string[],
+): { name: string; lines: string[] } | null {
+  if (!isPlainObject(outbound) || outbound.__detourOnly) return null;
+  const type = String(outbound.type || '');
+  const host = String(outbound.server || '');
+  const port = Number(outbound.server_port);
+  const ports = Array.isArray(outbound.server_ports) && typeof outbound.server_ports[0] === 'string'
+    ? /^(\d+):(\d+)$/.exec(outbound.server_ports[0] as string)
+    : null;
+  if (!validServerPort(host, ports ? Number(ports[1]) : port)) return null;
+  let name = extName(String(outbound.tag || ''), `${type} ${host}`);
+  if (usedNames.includes(name)) name = `${name} · ext`;
+  if (usedNames.includes(name)) return null;
+  const tlsObj = isPlainObject(outbound.tls) ? (outbound.tls as Record<string, unknown>) : {};
+  const sni = typeof tlsObj.server_name === 'string' ? tlsObj.server_name : '';
+  const insecure = tlsObj.insecure === true;
+  const head = [`  - name: ${yamlString(name)}`];
+  const serverLines = [
+    `    server: ${yamlString(host)}`,
+    `    port: ${ports ? Number(ports[1]) : port}`,
+  ];
+  switch (type) {
+    case 'anytls':
+      return { name, lines: [...head, '    type: anytls', ...serverLines, `    password: ${yamlString(String(outbound.password || ''))}`, ...(sni ? [`    sni: ${yamlString(sni)}`] : []), '    skip-cert-verify: true', '    udp: true'] };
+    case 'hysteria2': {
+      const obfs = isPlainObject(outbound.obfs) ? (outbound.obfs as Record<string, unknown>) : null;
+      return { name, lines: [...head, '    type: hysteria2', ...serverLines, `    password: ${yamlString(String(outbound.password || ''))}`, ...(sni ? [`    sni: ${yamlString(sni)}`] : []), `    skip-cert-verify: ${insecure ? 'true' : 'false'}`, '    alpn: [h3]', ...(ports ? [`    ports: ${yamlString(`${ports[1]}-${ports[2]}`)}`] : []), ...(obfs?.password ? ['    obfs: salamander', `    obfs-password: ${yamlString(String(obfs.password))}`] : []), '    udp: true'] };
+    }
+    case 'trojan':
+      return { name, lines: [...head, '    type: trojan', ...serverLines, `    password: ${yamlString(String(outbound.password || ''))}`, ...(sni ? [`    sni: ${yamlString(sni)}`] : []), `    skip-cert-verify: ${insecure ? 'true' : 'false'}`, '    udp: true'] };
+    case 'tuic':
+      return { name, lines: [...head, '    type: tuic', ...serverLines, `    uuid: ${yamlString(String(outbound.uuid || ''))}`, `    password: ${yamlString(String(outbound.password || ''))}`, ...(sni ? [`    sni: ${yamlString(sni)}`] : []), '    alpn: [h3]', `    skip-cert-verify: ${insecure ? 'true' : 'false'}`, `    congestion-controller: ${normalizeTuicCongestion(outbound.congestion_control)}`, '    udp-relay-mode: native', '    udp: true'] };
+    case 'ssh':
+      return { name, lines: [...head, '    type: ssh', ...serverLines, `    username: ${yamlString(String(outbound.user || ''))}`, `    password: ${yamlString(String(outbound.password || ''))}`, '    udp: false'] };
+    case 'vless': {
+      const reality = isPlainObject(tlsObj.reality) ? (tlsObj.reality as Record<string, unknown>) : null;
+      const transport = isPlainObject(outbound.transport) ? (outbound.transport as Record<string, unknown>) : null;
+      return { name, lines: [...head, '    type: vless', ...serverLines, `    uuid: ${yamlString(String(outbound.uuid || ''))}`, `    network: ${transport?.type === 'ws' ? 'ws' : transport?.type === 'grpc' ? 'grpc' : 'tcp'}`, `    tls: ${tlsObj.enabled ? 'true' : 'false'}`, '    udp: true', ...(outbound.flow ? [`    flow: ${String(outbound.flow)}`] : []), ...(sni ? [`    servername: ${yamlString(sni)}`] : []), ...(reality ? ['    client-fingerprint: chrome', '    reality-opts:', `      public-key: ${yamlString(String(reality.public_key || ''))}`, `      short-id: ${yamlString(String(reality.short_id || ''))}`] : []), ...(transport?.type === 'ws' ? ['    ws-opts:', `      path: ${yamlString(String(transport.path || '/'))}`] : []), ...(transport?.type === 'grpc' ? ['    grpc-opts:', `      grpc-service-name: ${yamlString(String(transport.service_name || ''))}`] : [])] };
+    }
+    case 'vmess':
+      return { name, lines: [...head, '    type: vmess', ...serverLines, `    uuid: ${yamlString(String(outbound.uuid || ''))}`, `    alterId: ${Number(outbound.alter_id) || 0}`, `    cipher: ${String(outbound.security || 'auto')}`, '    network: tcp', `    tls: ${tlsObj.enabled ? 'true' : 'false'}`, '    udp: true'] };
+    case 'shadowsocks': {
+      const plugin = isPlainObject(outbound.__clashPlugin) ? (outbound.__clashPlugin as Record<string, unknown>) : null;
+      return { name, lines: [...head, '    type: ss', ...serverLines, `    cipher: ${String(outbound.method || SS2022_METHOD)}`, `    password: ${yamlString(String(outbound.password || ''))}`, '    udp: true', ...(plugin ? ['    plugin: shadow-tls', '    plugin-opts:', `      host: ${yamlString(String(plugin.host || DEFAULT_REALITY_SNI))}`, `      password: ${yamlString(String(plugin.password || ''))}`, '      version: 3'] : [])] };
+    }
+    default:
+      return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3198,6 +4040,10 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       userGroup: raw.userGroup,
       expireOnFirstUse: raw.expireOnFirstUse,
       trafficResetDays: raw.trafficResetDays,
+      extraHosts: raw.extraHosts,
+      externalSubs: Array.isArray(raw.externalSubs)
+        ? raw.externalSubs.map((s: any) => ({ id: s?.id, name: s?.name, url: s?.url, enabled: s?.enabled }))
+        : undefined,
     },
     { passwordRequired: true, allowEmptySni: true },
   );
@@ -3291,6 +4137,47 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId
           : undefined,
+      inboundId:
+        typeof raw.inboundId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.inboundId)
+          ? raw.inboundId
+          : undefined,
+      inboundUsername:
+        typeof raw.inboundUsername === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(raw.inboundUsername)
+          ? raw.inboundUsername
+          : undefined,
+      sharedServerKey:
+        v.protocol === 'ss2022' && typeof raw.sharedServerKey === 'string' && isValidSs2022Key(raw.sharedServerKey)
+          ? raw.sharedServerKey
+          : undefined,
+      inboundTrafficUsedBytes:
+        typeof raw.inboundTrafficUsedBytes === 'number' && Number.isFinite(raw.inboundTrafficUsedBytes) && raw.inboundTrafficUsedBytes >= 0
+          ? raw.inboundTrafficUsedBytes
+          : undefined,
+      extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
+      externalSubs: v.externalSubs.length
+        ? v.externalSubs.map((s, i) => {
+            const rawSub = Array.isArray(raw.externalSubs)
+              ? raw.externalSubs.find((x: any) => x?.url === s.url) || raw.externalSubs[i]
+              : null;
+            return {
+              id: s.id || `ext-${i + 1}`,
+              name: s.name,
+              url: s.url,
+              enabled: s.enabled,
+              lastFetchedAt:
+                typeof rawSub?.lastFetchedAt === 'string' && Number.isFinite(new Date(rawSub.lastFetchedAt).getTime())
+                  ? rawSub.lastFetchedAt
+                  : null,
+              lastError: typeof rawSub?.lastError === 'string' ? rawSub.lastError.slice(0, 300) : null,
+              cachedLinks: Array.isArray(rawSub?.cachedLinks)
+                ? rawSub.cachedLinks.filter((l: unknown) => typeof l === 'string' && l.length <= 4096).slice(0, EXTERNAL_SUB_MAX_ENTRIES)
+                : undefined,
+              cachedOutbounds: Array.isArray(rawSub?.cachedOutbounds)
+                ? rawSub.cachedOutbounds.filter((o: unknown) => isPlainObject(o)).slice(0, EXTERNAL_SUB_MAX_ENTRIES)
+                : undefined,
+            };
+          })
+        : undefined,
     },
   };
 }
@@ -3349,8 +4236,21 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
     if (!normalized.ok) return fail(normalized.error || 'Invalid config in backup', normalized.field);
     const cfg = normalized.value;
     if (seenIds.has(cfg.id)) return fail(`Duplicate config id in backup: ${cfg.id}`);
-    const portKey = `${isUdpProtocol(cfg.protocol) ? 'udp' : 'tcp'}:${cfg.port}`;
-    if (seenPorts.has(portKey)) return fail(`Duplicate config port in backup: ${cfg.port}`);
+    // Shared inbound members legitimately share protocol+port (1.2.4);
+    // anything else on the same L4 port is still a hard conflict.
+    const portKey = cfg.inboundId
+      ? `shared:${cfg.inboundId}:${normalizeProtocol(cfg.protocol)}:${cfg.port}`
+      : `${isUdpProtocol(cfg.protocol) ? 'udp' : 'tcp'}:${cfg.port}`;
+    const l4Key = `${isUdpProtocol(cfg.protocol) ? 'udp' : 'tcp'}:${cfg.port}`;
+    if (seenPorts.has(portKey) && !cfg.inboundId) return fail(`Duplicate config port in backup: ${cfg.port}`);
+    if (cfg.inboundId) {
+      const clash = configs.find(
+        (c) => c.port === cfg.port && isUdpProtocol(c.protocol) === isUdpProtocol(cfg.protocol) && c.inboundId !== cfg.inboundId,
+      );
+      if (clash) return fail(`Duplicate config port in backup: ${cfg.port}`);
+    } else if (seenPorts.has(l4Key) || configs.some((c) => c.inboundId && c.port === cfg.port && isUdpProtocol(c.protocol) === isUdpProtocol(cfg.protocol))) {
+      return fail(`Duplicate config port in backup: ${cfg.port}`);
+    }
     if (!isUdpProtocol(cfg.protocol) && cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
     seenIds.add(cfg.id);
     seenPorts.add(portKey);

@@ -318,9 +318,33 @@ install_cli_from_panel() {
 
 # --- install / update ---------------------------------------------------------
 latest_panel_version() {
-  # Latest version from the fork's package.json on main (raw, no API limit).
-  curl -fsSL --max-time 15 "https://raw.githubusercontent.com/${GITHUB_FORK}/main/package.json" 2>/dev/null \
-    | grep -m1 '"version"' | sed -E 's/.*"version"[^"]*"([^"]+)".*/\1/'
+  # Latest version of the fork (1.2.4 stale-version fix): raw main is
+  # served through a CDN cache (max-age=300), so a just-pushed release
+  # used to read as the old version and the menu said "up to date".
+  # Ask the GitHub API for the current main commit (cache-busted),
+  # read package.json AT that commit (immutable), keep a cache-busted
+  # raw-main read as fallback, and print the higher version.
+  local bust sha at_commit at_main
+  bust="$(date +%s)"
+  sha="$(curl -fsSL --max-time 15 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+    "https://api.github.com/repos/${GITHUB_FORK}/commits/main?_=${bust}" 2>/dev/null \
+    | grep -m1 '"sha"' | sed -E 's/.*"sha"[^"]*"([0-9a-f]{40})".*/\1/')"
+  at_commit=""
+  if [ -n "$sha" ]; then
+    at_commit="$(curl -fsSL --max-time 15 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+      "https://raw.githubusercontent.com/${GITHUB_FORK}/${sha}/package.json?_=${bust}" 2>/dev/null \
+      | grep -m1 '"version"' | sed -E 's/.*"version"[^"]*"([^"]+)".*/\1/')"
+  fi
+  at_main="$(curl -fsSL --max-time 15 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+    "https://raw.githubusercontent.com/${GITHUB_FORK}/main/package.json?_=${bust}" 2>/dev/null \
+    | grep -m1 '"version"' | sed -E 's/.*"version"[^"]*"([^"]+)".*/\1/')"
+  if [ -n "$at_commit" ] && [ -n "$at_main" ]; then
+    printf '%s\n%s\n' "$at_commit" "$at_main" | sort -V | tail -1
+  elif [ -n "$at_commit" ]; then
+    printf '%s\n' "$at_commit"
+  else
+    printf '%s\n' "$at_main"
+  fi
 }
 version_gt() { # $1 > $2 ?
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | tail -1)" = "$1" ]
@@ -381,7 +405,7 @@ fresh_clone_install() {
 update_menu_self() {
   local tmp; tmp="$(mktemp)"
   echo -e "${CYAN}$(t update_menu)...${NC}"
-  if curl -fsSL "https://raw.githubusercontent.com/${GITHUB_FORK}/main/bin/tip-ui" -o "$tmp" && bash -n "$tmp"; then
+  if curl -fsSL -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' "https://raw.githubusercontent.com/${GITHUB_FORK}/main/bin/tip-ui?_=$(date +%s)" -o "$tmp" && bash -n "$tmp"; then
     mkdir -p "$BIN_DIR"; cp -f "$tmp" "${BIN_DIR}/tip-ui"; chmod +x "${BIN_DIR}/tip-ui"
     ln -sf tip-ui "${BIN_DIR}/anytls" 2>/dev/null || true
     echo -e "${GREEN}$(fa_en "منوی tip-ui به‌روز شد" "tip-ui menu updated") (${BIN_DIR}/tip-ui)${NC}"

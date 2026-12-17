@@ -1,5 +1,51 @@
 # Changelog — تغییرات
 
+## 1.2.4 — 2026-12-18
+
+- **Shared multi-user inbound (roadmap step 1)**: join a new user to an
+  existing inbound or bulk-create many users on one port/process, for
+  every protocol (AnyTLS, Hysteria2, SSH, VLESS Reality/WS/gRPC, VMess,
+  Trojan, Shadowsocks 2022, TUIC, ShadowTLS). Each user keeps its own
+  credential, limit, expiry, subscription and profile; disabling,
+  expiring or deleting one user rebuilds the inbound without them and
+  never cuts the others. Shared AnyTLS runs on the sing-box core
+  (anytls-go is single-password); solo AnyTLS is unchanged. Honest
+  limit, shown in the UI and subscription: traffic counting is the
+  real inbound total, per-user usage inside a shared inbound is not
+  separated, so a personal traffic cap is not auto-enforced there;
+  date expiry and disable apply per user. Unshare gives a user its
+  own port/process again.
+- **External subscriptions + extra addresses**: up to 8 extra hosts per
+  config (one entry each in every output) and up to 8 external
+  subscription URLs merged into the same unified Hiddify profile and
+  the sing-box/Clash/direct/JSON outputs, after your own configs.
+  Server-side fetch is SSRF-hardened: public http/https only, DNS
+  resolved and every address must be public, connection pinned to a
+  validated address, redirects re-validated, size/time capped, last
+  good cache served on failure.
+- **Update-check stale-version fix**: raw.githubusercontent serves
+  main/package.json through a CDN cache, so a just-pushed release read
+  as the old version ("Panel is up to date" on 1.2.2 while 1.2.3 was
+  out) and the panel also cached the check for 6 hours. Both the
+  tip-ui menu and the panel now ask the GitHub API for the current
+  main commit (cache-busted, no-cache headers), read package.json at
+  that commit, keep a cache-busted raw-main fallback, take the higher
+  version, and cache for 15 minutes.
+- **ShadowTLS/TUIC real-server fix**: ShadowTLS inner cipher is now
+  legacy xchacha20-ietf-poly1305 instead of Shadowsocks 2022 (SIP022
+  timestamp/EIH/key-encoding fragility surfaced as "cipher: message
+  authentication failed" with no traffic on both operators); the
+  stored inner key value is kept, refresh the subscription once.
+  Panel copy outputs for ShadowTLS/Trojan/SS2022/WS/gRPC/VMess no
+  longer fall through to an AnyTLS outbound. TUIC server/client now
+  pin network tcp+udp explicitly beside ALPN h3, and a missing
+  ShadowTLS inner key / TUIC UUID is healed (generated, persisted,
+  inbound restarted) before a subscription is emitted. Verified
+  locally end-to-end with the real sing-box 1.14.9 binary: solo,
+  multi-protocol profile and shared two-user ShadowTLS and TUIC all
+  carried real HTTP traffic through the generated subscription
+  client. Server/phone test still pending.
+
 ## 1.2.3 — 2026-12-18
 
 - **User management step of the s-ui roadmap**: expiry can start on

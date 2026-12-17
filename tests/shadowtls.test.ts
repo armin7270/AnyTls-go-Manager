@@ -16,7 +16,7 @@ const params: LinkParams = {
 };
 
 test('1.2.2 shadowtls identity and input', () => {
-  assert.equal(PANEL_VERSION, '1.2.3');
+  assert.equal(PANEL_VERSION, '1.2.4');
   assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
   assert.equal(isSingBoxProtocol('shadowtls'), true);
   assert.equal(isUdpProtocol('shadowtls'), false);
@@ -40,7 +40,7 @@ test('1.2.2 shadowtls server config: v3 strict, detour to loopback SS2022', () =
   assert.equal(cfg.inbounds[0].handshake.server, 'www.microsoft.com');
   assert.equal(cfg.inbounds[0].detour, 'shadowtls-ss-in');
   assert.equal(cfg.inbounds[1].listen, '127.0.0.1');
-  assert.equal(cfg.inbounds[1].method, '2022-blake3-aes-128-gcm');
+  assert.equal(cfg.inbounds[1].method, 'xchacha20-ietf-poly1305'); // 1.2.4: legacy AEAD inner, not SS2022
 });
 
 test('1.2.2 shadowtls outputs: link, sing-box pair, Hiddify selector, Mihomo plugin', () => {

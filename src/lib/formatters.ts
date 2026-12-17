@@ -165,33 +165,33 @@ export function subscriptionFetchWarning(origin: string): boolean {
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();
   if (config.protocol === 'ssh') {
-    return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
+    return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'vless') {
     const q = new URLSearchParams({ encryption: 'none', flow: 'xtls-rprx-vision', security: 'reality', sni: config.sni || DEFAULT_REALITY_SNI, fp: 'chrome', type: 'tcp' });
     if (config.realityPublicKey) q.set('pbk', config.realityPublicKey);
     if (config.realityShortId) q.set('sid', config.realityShortId);
-    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+    return `vless://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'vless-ws') {
     const q = new URLSearchParams({ encryption: 'none', security: 'none', type: 'ws', path: config.wsPath || '/tip-ws', host: cleanHost });
-    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+    return `vless://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'vless-grpc') {
     const q = new URLSearchParams({ encryption: 'none', security: 'none', type: 'grpc', serviceName: config.grpcServiceName || 'tip-grpc', mode: 'gun' });
-    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+    return `vless://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'vmess') {
-    const payload = { v: '2', ps: config.remark, add: cleanHost, port: String(config.port), id: config.password, aid: '0', scy: 'auto', net: 'tcp', type: 'none', host: '', path: '', tls: '', sni: '', alpn: '', fp: '' };
+    const payload = { v: '2', ps: config.remark, add: cleanHost, port: String(config.port), id: (config.clientPassword || config.password), aid: '0', scy: 'auto', net: 'tcp', type: 'none', host: '', path: '', tls: '', sni: '', alpn: '', fp: '' };
     return `vmess://${btoa(JSON.stringify(payload))}`;
   }
   if (config.protocol === 'trojan') {
     const q = new URLSearchParams({ type: 'tcp', allowInsecure: effectiveCertPin(config) ? '1' : '0' });
     if (config.sni) q.set('sni', config.sni);
-    return `trojan://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+    return `trojan://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'ss2022') {
-    const userinfo = btoa(`2022-blake3-aes-128-gcm:${config.password}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const userinfo = btoa(`2022-blake3-aes-128-gcm:${(config.clientPassword || config.password)}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     return `ss://${userinfo}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'tuic') {
@@ -202,7 +202,7 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
       q.set('insecure', '1');
       q.set('allow_insecure', '1');
     }
-    return `tuic://${encodeURIComponent(config.tuicUuid || '')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+    return `tuic://${encodeURIComponent(config.tuicUuid || '')}:${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
@@ -220,12 +220,17 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     if (hopping) query.set('mport', `${config.port}-${config.portRangeEnd}`);
     const qs = query.toString();
     const authorityPort = hopping ? `${config.port}-${config.portRangeEnd}` : String(config.port);
-    return `hysteria2://${encodeURIComponent(config.password)}@${cleanHost}:${authorityPort}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
+    return `hysteria2://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${authorityPort}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'shadowtls') {
+    const q = new URLSearchParams({ version: '3', sni: effectiveSni(config.sni), inner_method: 'xchacha20-ietf-poly1305' });
+    if (config.shadowtlsInnerKey) q.set('inner_key', config.shadowtlsInnerKey);
+    return `shadowtls://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
   // Always sni + insecure=1: self-signed cert, no connect without them.
   const query = `?sni=${encodeURIComponent(effectiveSni(config.sni))}&insecure=1`;
   // Standard AnyTLS URI: anytls://password@host:port?params#remark
-  return `anytls://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}${query}#${encodeURIComponent(config.remark)}`;
+  return `anytls://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}${query}#${encodeURIComponent(config.remark)}`;
 }
 
 /**
@@ -279,7 +284,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       if (config.protocol === 'ssh') {
         return [
           { type: 'ssh', tag: 'proxy', server: cleanHost, server_port: config.port,
-            user: config.sshUsername || 'tip-tunnel', password: config.password,
+            user: config.sshUsername || 'tip-tunnel', password: (config.clientPassword || config.password),
             ...(config.sshHostKey ? { host_key: [config.sshHostKey] } : {}),
             domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
           { type: 'direct', tag: 'direct' },
@@ -288,7 +293,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       if (config.protocol === 'vless') {
         return [
           { type: 'vless', tag: 'proxy', server: cleanHost, server_port: config.port,
-            uuid: config.password, flow: 'xtls-rprx-vision',
+            uuid: (config.clientPassword || config.password), flow: 'xtls-rprx-vision',
             tls: { enabled: true, server_name: config.sni || DEFAULT_REALITY_SNI,
               utls: { enabled: true, fingerprint: 'chrome' },
               reality: { enabled: true, public_key: config.realityPublicKey || '', short_id: config.realityShortId || '' } },
@@ -300,7 +305,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
         return [
           {
             type: 'tuic', tag: 'proxy', server: cleanHost, server_port: config.port,
-            uuid: config.tuicUuid || '', password: config.password,
+            uuid: config.tuicUuid || '', password: (config.clientPassword || config.password),
             congestion_control: config.tuicCongestion || 'bbr',
             udp_relay_mode: 'native', zero_rtt_handshake: false, heartbeat: '10s',
             tls: {
@@ -324,7 +329,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
               ? { server_ports: [`${config.port}:${config.portRangeEnd}`], hop_interval: `${config.hopIntervalSec || 30}s` }
               : { server_port: config.port }),
             ...(config.obfsPassword ? { obfs: { type: 'salamander', password: config.obfsPassword } } : {}),
-            password: config.password,
+            password: (config.clientPassword || config.password),
             tls: {
               enabled: true,
               ...(config.sni ? { server_name: config.sni } : {}),
@@ -335,13 +340,61 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
           { type: 'direct', tag: 'direct' },
         ];
       }
+      // 1.2.4: these protocols previously fell through to an AnyTLS
+      // outbound in the panel copy outputs — an AnyTLS client hitting
+      // a ShadowTLS server surfaces as inner-SS cipher auth failure.
+      if (config.protocol === 'shadowtls') {
+        return [
+          { type: 'shadowsocks', tag: 'proxy', method: 'xchacha20-ietf-poly1305',
+            password: config.shadowtlsInnerKey || '', network: 'tcp', detour: 'proxy-shadowtls',
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'shadowtls', tag: 'proxy-shadowtls', server: cleanHost, server_port: config.port,
+            version: 3, password: (config.clientPassword || config.password),
+            tls: { enabled: true, server_name: effectiveSni(config.sni), utls: { enabled: true, fingerprint: 'chrome' } },
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'trojan') {
+        return [
+          { type: 'trojan', tag: 'proxy', server: cleanHost, server_port: config.port,
+            password: (config.clientPassword || config.password),
+            tls: { enabled: true, ...(config.sni ? { server_name: config.sni } : {}),
+              insecure: config.tlsSource === 'panel' ? false : Boolean(effectiveCertPin(config)) },
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'ss2022') {
+        return [
+          { type: 'shadowsocks', tag: 'proxy', server: cleanHost, server_port: config.port,
+            method: '2022-blake3-aes-128-gcm', password: (config.clientPassword || config.password), network: 'tcp',
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'vless-ws' || config.protocol === 'vless-grpc' || config.protocol === 'vmess') {
+        const transport = config.protocol === 'vless-ws'
+          ? { type: 'ws', path: config.wsPath || '/' }
+          : config.protocol === 'vless-grpc'
+            ? { type: 'grpc', service_name: config.grpcServiceName || '' }
+            : undefined;
+        return [
+          { type: config.protocol === 'vmess' ? 'vmess' : 'vless', tag: 'proxy', server: cleanHost,
+            server_port: config.port, uuid: (config.clientPassword || config.password),
+            ...(config.protocol === 'vmess' ? { security: 'auto', alter_id: 0 } : {}),
+            ...(transport ? { transport } : {}),
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
       const list = effectiveSniList(config);
       const make = (tag: string, sni: string) => ({
         type: 'anytls',
         tag,
         server: cleanHost,
         server_port: config.port,
-        password: config.password,
+        password: (config.clientPassword || config.password),
         idle_session_check_interval: '30s',
         idle_session_timeout: '30s',
         min_idle_session: 1,
@@ -451,7 +504,8 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
   const isTuic = config.protocol === 'tuic';
   const isVless = config.protocol === 'vless';
   const isSsh = config.protocol === 'ssh';
-  const sniList = isHy2 || isTuic || isVless || isSsh ? [config.sni || ''] : effectiveSniList(config);
+  const isOther = ['shadowtls', 'trojan', 'ss2022', 'vless-ws', 'vless-grpc', 'vmess'].includes(config.protocol ?? '');
+  const sniList = isHy2 || isTuic || isVless || isSsh || isOther ? [config.sni || ''] : effectiveSniList(config);
   const proxyNames = sniList.map((sni) => (sniList.length === 1 ? config.remark : `${config.remark} · ${sni}`));
   if (isHy2) {
     lines.push(
@@ -459,7 +513,7 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       '    type: hysteria2',
       `    server: ${yamlQuote(cleanHost)}`,
       `    port: ${config.port}`,
-      `    password: ${yamlQuote(config.password)}`,
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`,
       ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
       `    skip-cert-verify: ${config.tlsSource !== 'panel' && (effectiveCertPin(config) || config.insecure) ? 'true' : 'false'}`,
       ...(effectiveCertPin(config) ? [`    fingerprint: ${yamlQuote(effectiveCertPin(config) as string)}`] : []),
@@ -478,7 +532,7 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       `  - name: ${yamlQuote(config.remark)}`, '    type: tuic',
       `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
       `    uuid: ${yamlQuote(config.tuicUuid || '')}`,
-      `    password: ${yamlQuote(config.password)}`,
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`,
       ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
       '    alpn: [h3]',
       `    skip-cert-verify: ${config.tlsSource !== 'panel' && effectiveCertPin(config) ? 'true' : 'false'}`,
@@ -491,7 +545,7 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     lines.push(
       `  - name: ${yamlQuote(config.remark)}`, '    type: vless',
       `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
-      `    uuid: ${yamlQuote(config.password)}`, '    network: tcp', '    tls: true', '    udp: true',
+      `    uuid: ${yamlQuote((config.clientPassword || config.password))}`, '    network: tcp', '    tls: true', '    udp: true',
       '    flow: xtls-rprx-vision',
       `    servername: ${yamlQuote(config.sni || DEFAULT_REALITY_SNI)}`,
       '    client-fingerprint: chrome', '    reality-opts:',
@@ -504,16 +558,58 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       `  - name: ${yamlQuote(config.remark)}`, '    type: ssh',
       `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
       `    username: ${yamlQuote(config.sshUsername || 'tip-tunnel')}`,
-      `    password: ${yamlQuote(config.password)}`, '    udp: false',
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`, '    udp: false',
     );
   }
-  (isHy2 || isTuic || isVless || isSsh ? [] : sniList).forEach((sni, i) => {
+  if (config.protocol === 'shadowtls') {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: ss',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      '    cipher: xchacha20-ietf-poly1305',
+      `    password: ${yamlQuote(config.shadowtlsInnerKey || '')}`, '    udp: false',
+      '    plugin: shadow-tls', '    plugin-opts:',
+      `      host: ${yamlQuote(effectiveSni(config.sni))}`,
+      `      password: ${yamlQuote((config.clientPassword || config.password))}`, '      version: 3',
+    );
+  }
+  if (config.protocol === 'trojan') {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: trojan',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`,
+      ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
+      `    skip-cert-verify: ${config.tlsSource !== 'panel' && effectiveCertPin(config) ? 'true' : 'false'}`,
+      '    udp: true',
+    );
+  }
+  if (config.protocol === 'ss2022') {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: ss',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      '    cipher: 2022-blake3-aes-128-gcm',
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`, '    udp: true',
+    );
+  }
+  if (config.protocol === 'vless-ws' || config.protocol === 'vless-grpc' || config.protocol === 'vmess') {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`,
+      `    type: ${config.protocol === 'vmess' ? 'vmess' : 'vless'}`,
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      `    uuid: ${yamlQuote((config.clientPassword || config.password))}`,
+      ...(config.protocol === 'vmess' ? ['    alterId: 0', '    cipher: auto'] : []),
+      `    network: ${config.protocol === 'vless-ws' ? 'ws' : config.protocol === 'vless-grpc' ? 'grpc' : 'tcp'}`,
+      ...(config.protocol === 'vless-ws' ? ['    ws-opts:', `      path: ${yamlQuote(config.wsPath || '/')}`] : []),
+      ...(config.protocol === 'vless-grpc' ? ['    grpc-opts:', `      grpc-service-name: ${yamlQuote(config.grpcServiceName || '')}`] : []),
+      '    udp: true',
+    );
+  }
+  (isHy2 || isTuic || isVless || isSsh || isOther ? [] : sniList).forEach((sni, i) => {
     lines.push(
       `  - name: ${yamlQuote(proxyNames[i])}`,
       '    type: anytls',
       `    server: ${yamlQuote(cleanHost)}`,
       `    port: ${config.port}`,
-      `    password: ${yamlQuote(config.password)}`,
+      `    password: ${yamlQuote((config.clientPassword || config.password))}`,
       `    sni: ${yamlQuote(sni)}`,
       '    skip-cert-verify: true',
       '    udp: true',

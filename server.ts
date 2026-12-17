@@ -20,6 +20,7 @@ import crypto from 'crypto';
 import dns from 'dns';
 import tls from 'tls';
 import https from 'https';
+import http from 'http';
 import { spawn, ChildProcess, execFile } from 'child_process';
 import * as archiverModule from 'archiver';
 
@@ -141,6 +142,18 @@ import {
   sslJobFinish,
   type SslJob,
   type SslJobStepId,
+  inboundMembersOf,
+  inboundPrimaryOf,
+  isSharedInbound,
+  isSharedInboundProtocol,
+  inboundUsernameOf,
+  effectiveClientPassword,
+  expandLinkParamsHosts,
+  parseExternalSubscription,
+  validateExternalSubUrl,
+  pickLatestPanelVersion,
+  panelVersionCheckUrls,
+  type ExternalSub,
 } from './server/core';
 
 function createZipArchive(options?: any) {
@@ -639,6 +652,8 @@ function knownSecrets(): string[] {
     if (cfg.tuicUuid) secrets.push(cfg.tuicUuid);
     if (cfg.shadowtlsInnerKey) secrets.push(cfg.shadowtlsInnerKey);
     if (cfg.realityPrivateKey) secrets.push(cfg.realityPrivateKey);
+    if (cfg.sharedServerKey) secrets.push(cfg.sharedServerKey);
+    for (const sub of cfg.externalSubs || []) if (sub.url) secrets.push(sub.url);
   }
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   try {
@@ -1173,7 +1188,51 @@ async function ensureHysteria2SelfSigned(
   return { cert, key, pin };
 }
 
-async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boolean> {
+// --- Shared multi-user inbound (1.2.4) -----------------------------------
+// Members share one process/port; the primary owns server settings and
+// the process slot. A member's own status/expiry only removes ITS
+// credential from the rebuilt inbound, never the whole inbound.
+function inboundMembers(cfg: StoredConfig): StoredConfig[] {
+  return inboundMembersOf(appData.configs, cfg);
+}
+function inboundPrimary(cfg: StoredConfig): StoredConfig {
+  return inboundPrimaryOf(appData.configs, cfg);
+}
+function sharedInbound(cfg: StoredConfig): boolean {
+  return isSharedInbound(appData.configs, cfg);
+}
+function activeInboundMembers(cfg: StoredConfig): StoredConfig[] {
+  return inboundMembers(cfg).filter((m) => m.status === 'active' && !isExpired(m));
+}
+/** Copy shared server settings from old primary to a promoted member. */
+function copyInboundServerSettings(from: StoredConfig, to: StoredConfig): void {
+  to.sni = from.sni;
+  to.sniList = from.sniList;
+  to.certPinSha256 = from.certPinSha256;
+  to.tlsSource = from.tlsSource;
+  to.obfsPassword = from.obfsPassword;
+  to.portRangeEnd = from.portRangeEnd;
+  to.hopIntervalSec = from.hopIntervalSec;
+  to.realityPrivateKey = from.realityPrivateKey;
+  to.realityPublicKey = from.realityPublicKey;
+  to.realityShortId = from.realityShortId;
+  to.wsPath = from.wsPath;
+  to.grpcServiceName = from.grpcServiceName;
+  to.tuicCongestion = from.tuicCongestion;
+  to.shadowtlsInnerKey = from.shadowtlsInnerKey;
+  to.shadowtlsInnerPort = from.shadowtlsInnerPort;
+  to.sharedServerKey = from.sharedServerKey;
+  to.inboundTrafficUsedBytes = from.inboundTrafficUsedBytes;
+  to.lastCounterBytes = from.lastCounterBytes;
+  if (from.sshHostKey && !to.sshHostKey) to.sshHostKey = from.sshHostKey;
+}
+
+async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<boolean> {
+  // Any member start request rebuilds the whole shared inbound.
+  const config = inboundPrimary(configIn);
+  const members = inboundMembers(config);
+  const shared = members.length > 1;
+  const liveMembers = shared ? activeInboundMembers(config) : [config];
   const existing = activeProcesses.get(config.id);
   const keepAlive = existing?.keepAlive ?? true;
   const previousLogs = existing?.logs ?? [];
@@ -1205,12 +1264,13 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     );
   }
 
-  if (config.status !== 'active') {
+  if (shared ? liveMembers.length === 0 : config.status !== 'active') {
     return false;
   }
 
   const protocol = normalizeProtocol(config.protocol);
-  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
+  // Shared AnyTLS runs on sing-box (users[]); anytls-go is single-password.
+  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) || (protocol === 'anytls' && shared) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
   if (!binaryPath) {
     info.status = 'failed';
     info.error =
@@ -1220,7 +1280,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
           ? 'sshd not found. Run the panel update (install.sh) on the server to install OpenSSH server.'
           : isXrayProtocol(protocol)
             ? 'xray binary not found. Run the panel update (install.sh) on the server to install Xray core.'
-            : isSingBoxProtocol(protocol)
+            : isSingBoxProtocol(protocol) || (protocol === 'anytls' && shared)
               ? 'sing-box binary not found. Run the panel update (install.sh) on the server to install sing-box core.'
           : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
     addProcessLog(config.id, info.error, 'error');
@@ -1301,7 +1361,10 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       fs.mkdirSync(path.dirname(yamlPath), { recursive: true, mode: 0o700 });
       fs.writeFileSync(
         yamlPath,
-        buildHysteria2ServerYaml({ port: config.port, password: config.password, certFile, keyFile, obfsPassword: config.obfsPassword }),
+        buildHysteria2ServerYaml({
+          port: config.port, password: config.password, certFile, keyFile, obfsPassword: config.obfsPassword,
+          users: shared ? liveMembers.map((m) => ({ username: inboundUsernameOf(m), password: m.password })) : undefined,
+        }),
         { mode: 0o600 },
       );
       try { fs.chmodSync(yamlPath, 0o600); } catch {}
@@ -1312,13 +1375,18 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
         detached: false,
       });
     } else if (protocol === 'ssh') {
-      await ensureSshAccount(config, true);
+      // Shared inbound: one sshd, every live member's no-shell account;
+      // inactive members are locked so expiry/disable really cuts them.
+      for (const m of members) {
+        if (liveMembers.includes(m)) await ensureSshAccount(m, true);
+        else if (shared) await ensureSshAccount(m, false).catch(() => {});
+      }
       const { keyFile } = await ensureSshHostKey(config);
       const dir = path.join(DATA_DIR, 'ssh', config.id);
       const cfgPath = path.join(dir, 'sshd_config');
-      fs.writeFileSync(cfgPath, buildSshdConfig({ port: config.port, username: sshUsernameFor(config), hostKeyFile: keyFile, pidFile: path.join(dir, 'sshd.pid') }), { mode: 0o600 });
+      fs.writeFileSync(cfgPath, buildSshdConfig({ port: config.port, username: sshUsernameFor(config), usernames: liveMembers.map((m) => sshUsernameFor(m)), hostKeyFile: keyFile, pidFile: path.join(dir, 'sshd.pid') }), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
-      addProcessLog(config.id, `Starting sshd tunnel on TCP ${config.port} for ${sshUsernameFor(config)} (no shell, local forwarding only)`);
+      addProcessLog(config.id, `Starting sshd tunnel on TCP ${config.port} for ${liveMembers.map((m) => sshUsernameFor(m)).join(', ')} (no shell, local forwarding only)`);
       child = spawn(binaryPath, ['-D', '-e', '-f', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
     } else if (isXrayProtocol(protocol)) {
       if (protocol === 'vless') ensureRealityKeys(config);
@@ -1328,7 +1396,8 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const cfgPath = path.join(dir, `${config.id}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildXrayServerConfig({
-        protocol, port: config.port, uuid: config.password, sni: config.sni,
+        protocol, port: config.port, uuid: config.password,
+        uuids: liveMembers.map((m) => m.password), sni: config.sni,
         privateKey: config.realityPrivateKey, shortId: config.realityShortId,
         wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
       }), null, 2), { mode: 0o600 });
@@ -1336,8 +1405,16 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       addProcessLog(config.id, `Starting Xray ${protocol} on TCP ${config.port}${protocol === 'vless' ? ` dest=${config.sni}:443` : ''}`);
       const assetDir = fs.existsSync('/usr/local/share/xray/geoip.dat') ? '/usr/local/share/xray' : path.dirname(binaryPath);
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false, env: { ...process.env, XRAY_LOCATION_ASSET: assetDir } });
-    } else if (isSingBoxProtocol(protocol)) {
+    } else if (isSingBoxProtocol(protocol) || (protocol === 'anytls' && shared)) {
       let certFile = ''; let keyFile = ''; let serverName = '';
+      if (protocol === 'anytls') {
+        // Shared AnyTLS on sing-box: self-signed cert for the primary
+        // SNI; clients already connect with insecure=1 + that SNI.
+        if (!config.sni) config.sni = DEFAULT_SNI;
+        const selfSigned = await ensureHysteria2SelfSigned(config);
+        certFile = selfSigned.cert; keyFile = selfSigned.key; serverName = config.sni;
+        addProcessLog(config.id, `Shared AnyTLS inbound on sing-box core, ${liveMembers.length} user(s), sni=${serverName}`);
+      }
       if (protocol === 'trojan' || protocol === 'tuic') {
         // TLS center (1.2.0) source choice, same rules as Hysteria2.
         const tlsSource = normalizeTlsSource(config.tlsSource);
@@ -1363,11 +1440,20 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
           addProcessLog(config.id, `Using self-signed certificate for ${config.sni} (clients pin it via pinSHA256)`);
         }
       }
-      if (protocol === 'ss2022' && !isValidSs2022Key(config.password)) {
-        config.password = generateSs2022Key(); saveData(appData);
+      if (protocol === 'ss2022') {
+        for (const m of liveMembers) {
+          if (!isValidSs2022Key(m.password)) m.password = generateSs2022Key();
+        }
+        if (shared && !isValidSs2022Key(config.sharedServerKey || '')) {
+          config.sharedServerKey = generateSs2022Key();
+        }
+        saveData(appData);
       }
-      if (protocol === 'tuic' && !isValidUuid(config.tuicUuid)) {
-        config.tuicUuid = crypto.randomUUID(); saveData(appData);
+      if (protocol === 'tuic') {
+        for (const m of liveMembers) {
+          if (!isValidUuid(m.tuicUuid)) m.tuicUuid = crypto.randomUUID();
+        }
+        saveData(appData);
       }
       if (protocol === 'shadowtls') {
         if (!isValidSs2022Key(config.shadowtlsInnerKey || '')) config.shadowtlsInnerKey = generateSs2022Key();
@@ -1380,6 +1466,8 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       const cfgPath = path.join(dir, `${config.id}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildSingBoxServerConfig({
         protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
+        users: liveMembers.map((m) => ({ name: m.id, password: m.password, uuid: m.tuicUuid })),
+        serverKey: shared && protocol === 'ss2022' ? config.sharedServerKey : undefined,
         uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion), shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort, handshakeServer: config.sni,
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
@@ -1417,7 +1505,10 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     // "Listening" info lines never show up as errors in diagnostics.
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
-        const msg = maskSecret(maskSecret(maskSecret(maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || ''), config.realityPrivateKey || ''), config.tuicUuid || ''), config.shadowtlsInnerKey || '');
+        let msg = stripAnsi(rawLine).trim();
+        for (const secret of [config.password, config.obfsPassword || '', config.realityPrivateKey || '', config.tuicUuid || '', config.shadowtlsInnerKey || '', config.sharedServerKey || '', ...members.flatMap((m) => [m.password, m.tuicUuid || ''])]) {
+          msg = maskSecret(msg, secret);
+        }
         if (!msg) continue;
         if (protocol === 'anytls') {
           const seenVersion = parseCoreVersion(msg);
@@ -1469,25 +1560,70 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
 
 function processStatusFor(cfg: StoredConfig): ProcessStatus {
   if (cfg.status !== 'active') return 'disabled';
-  const proc = activeProcesses.get(cfg.id);
+  const proc = activeProcesses.get(inboundPrimary(cfg).id);
   if (!proc) return 'stopped';
   return proc.status;
 }
 
 function toAdminConfig(cfg: StoredConfig) {
-  const proc = activeProcesses.get(cfg.id);
-  const { realityPrivateKey: _realityPrivateKey, ...safeCfg } = cfg;
+  const primary = inboundPrimary(cfg);
+  const members = inboundMembers(cfg);
+  const shared = members.length > 1;
+  const proc = activeProcesses.get(primary.id);
+  const { realityPrivateKey: _realityPrivateKey, sharedServerKey: _sharedServerKey, ...safeCfg } = cfg;
+  // Shared members display the primary's server settings (that is what
+  // clients actually receive); own credential/limits stay their own.
+  const serverView = shared
+    ? {
+        sni: primary.sni,
+        sniList: primary.sniList,
+        certPinSha256: primary.certPinSha256,
+        tlsSource: primary.tlsSource,
+        obfsPassword: primary.obfsPassword,
+        portRangeEnd: primary.portRangeEnd,
+        hopIntervalSec: primary.hopIntervalSec,
+        realityPublicKey: primary.realityPublicKey,
+        realityShortId: primary.realityShortId,
+        wsPath: primary.wsPath,
+        grpcServiceName: primary.grpcServiceName,
+        tuicCongestion: primary.tuicCongestion,
+        sshHostKey: primary.sshHostKey,
+      }
+    : {};
+  const viewCfg = { ...cfg, ...serverView };
   const tlsResolved = isTlsSourceProtocol(cfg.protocol)
-    ? resolveTlsLinkParams(cfg, appData.ssl, effectiveHost())
+    ? resolveTlsLinkParams(viewCfg, appData.ssl, effectiveHost())
     : null;
   return {
     ...safeCfg,
-    tlsSource: tlsResolved ? tlsResolved.tlsSource : undefined,
-    sni: tlsResolved ? tlsResolved.serverName : cfg.sni,
+    ...serverView,
+    tlsSource: tlsResolved ? tlsResolved.tlsSource : serverView.tlsSource,
+    sni: tlsResolved ? tlsResolved.serverName : viewCfg.sni,
+    clientPassword: effectiveClientPassword(cfg, primary, shared),
+    sharedInbound: shared
+      ? {
+          id: cfg.inboundId,
+          primaryId: primary.id,
+          isPrimary: primary.id === cfg.id,
+          memberCount: members.length,
+          activeMemberCount: activeInboundMembers(cfg).length,
+          totalUsedBytes: primary.inboundTrafficUsedBytes || 0,
+          counting: 'shared' as const,
+        }
+      : null,
+    externalSubs: (cfg.externalSubs || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      url: s.url,
+      enabled: s.enabled,
+      lastFetchedAt: s.lastFetchedAt || null,
+      lastError: s.lastError || null,
+      entryCount: (s.cachedOutbounds || []).filter((o) => !o.__detourOnly).length,
+    })),
     processRunning: proc?.status === 'running',
     processPid: proc?.pid ?? null,
     processStatus: processStatusFor(cfg),
-    processError: proc?.error || cfg.processError || '',
+    processError: proc?.error || primary.processError || cfg.processError || '',
     online: isRecentlyOnline(cfg),
     subUrlPath: `/sub/${cfg.subToken}`,
   };
@@ -1495,15 +1631,20 @@ function toAdminConfig(cfg: StoredConfig) {
 
 async function syncAllAnyTlsProcesses(): Promise<void> {
   const activeIds = new Set<string>();
+  const handledInbounds = new Set<string>();
   for (const cfg of appData.configs) {
-    if (cfg.status === 'active' && !isExpired(cfg)) {
-      activeIds.add(cfg.id);
-      const existing = activeProcesses.get(cfg.id);
+    const primary = inboundPrimary(cfg);
+    if (handledInbounds.has(primary.id)) continue;
+    handledInbounds.add(primary.id);
+    const live = activeInboundMembers(cfg);
+    if (live.length > 0) {
+      activeIds.add(primary.id);
+      const existing = activeProcesses.get(primary.id);
       if (!existing || existing.status !== 'running' || existing.port !== cfg.port || normalizeProtocol(existing.protocol) !== normalizeProtocol(cfg.protocol)) {
-        await startAnyTlsServer(cfg);
+        await startAnyTlsServer(primary);
       }
     } else {
-      await stopAnyTlsServer(cfg.id);
+      await stopAnyTlsServer(primary.id);
     }
   }
   for (const id of Array.from(activeProcesses.keys())) {
@@ -1735,18 +1876,32 @@ async function syncTrafficCounters(): Promise<void> {
 
   let changed = false;
   const nowIso = new Date().toISOString();
+  const countedInbounds = new Set<string>();
   for (const cfg of appData.configs) {
-    const current = counters[`${normalizeProtocol(cfg.protocol)}:${cfg.port}`];
+    const primary = inboundPrimary(cfg);
+    if (countedInbounds.has(primary.id)) continue;
+    countedInbounds.add(primary.id);
+    const current = counters[`${normalizeProtocol(primary.protocol)}:${primary.port}`];
     if (current === undefined) continue;
-    const delta = counterDelta(current, cfg.lastCounterBytes);
+    const delta = counterDelta(current, primary.lastCounterBytes);
     if (delta > 0) {
-      cfg.trafficUsedBytes += delta;
-      markTrafficUse(cfg, delta, new Date(nowIso));
-      cfg.trafficHistory = [...(cfg.trafficHistory || []), { t: nowIso, usedBytes: cfg.trafficUsedBytes }].slice(-72);
+      if (sharedInbound(primary)) {
+        // Honest shared counting (1.2.4): nftables sees the shared
+        // port only. The delta lands on the inbound total; per-user
+        // attribution is NOT fabricated. First-use/online signals are
+        // shared too and the UI/subscription say so.
+        primary.inboundTrafficUsedBytes = (primary.inboundTrafficUsedBytes || 0) + delta;
+        for (const m of activeInboundMembers(primary)) markTrafficUse(m, delta, new Date(nowIso));
+        primary.trafficHistory = [...(primary.trafficHistory || []), { t: nowIso, usedBytes: primary.inboundTrafficUsedBytes }].slice(-72);
+      } else {
+        primary.trafficUsedBytes += delta;
+        markTrafficUse(primary, delta, new Date(nowIso));
+        primary.trafficHistory = [...(primary.trafficHistory || []), { t: nowIso, usedBytes: primary.trafficUsedBytes }].slice(-72);
+      }
       changed = true;
     }
-    if (cfg.lastCounterBytes !== current) {
-      cfg.lastCounterBytes = current;
+    if (primary.lastCounterBytes !== current) {
+      primary.lastCounterBytes = current;
       changed = true;
     }
   }
@@ -1765,21 +1920,34 @@ async function syncTrafficCounters(): Promise<void> {
 
 async function expireOverdueConfigs(): Promise<void> {
   let changed = false;
+  const rebuildInbounds = new Set<string>();
   for (const cfg of appData.configs) {
     if (applyTrafficResetIfDue(cfg)) {
       changed = true;
       addAudit(appData, 'config.traffic-auto-reset', `${cfg.remark} port ${cfg.port} period=${cfg.trafficResetDays}d`);
-      if (cfg.status === 'active') { await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd); await startAnyTlsServer(cfg, 'traffic auto-reset'); }
+      if (cfg.status === 'active') rebuildInbounds.add(inboundPrimary(cfg).id);
     }
   }
   for (const cfg of appData.configs) {
     if (cfg.status === 'active' && isExpired(cfg)) {
-      console.log(`[Watchdog] Config "${cfg.remark}" expired. Stopping process.`);
+      console.log(`[Watchdog] Config "${cfg.remark}" expired. Removing its credential.`);
       cfg.status = 'expired';
       changed = true;
       if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
-      await stopAnyTlsServer(cfg.id);
-      await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+      rebuildInbounds.add(inboundPrimary(cfg).id);
+    }
+  }
+  // Shared inbound: rebuild without expired members; only when nobody
+  // live remains does the process/counter actually go away.
+  for (const primaryId of rebuildInbounds) {
+    const primary = appData.configs.find((c) => c.id === primaryId);
+    if (!primary) continue;
+    if (activeInboundMembers(primary).length > 0) {
+      await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
+      await startAnyTlsServer(primary, 'member expiry/reset');
+    } else {
+      await stopAnyTlsServer(primary.id);
+      await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
     }
   }
   if (changed) saveData(appData);
@@ -1790,9 +1958,13 @@ function startWatchdog(): void {
     try {
       await expireOverdueConfigs();
       const now = Date.now();
+      const handledInbounds = new Set<string>();
       for (const cfg of appData.configs) {
-        if (cfg.status !== 'active') continue;
-        const proc = activeProcesses.get(cfg.id);
+        const primary = inboundPrimary(cfg);
+        if (handledInbounds.has(primary.id)) continue;
+        handledInbounds.add(primary.id);
+        if (activeInboundMembers(cfg).length === 0) continue;
+        const proc = activeProcesses.get(primary.id);
         if (proc && proc.status === 'running') continue;
         // Keep-alive only for configs that were running or freshly
         // created/enabled, and never retry a failed start more than
@@ -1907,6 +2079,7 @@ function portConflict(
   excludeId?: string,
   protocol: ConfigProtocol = 'anytls',
   portRangeEnd?: number,
+  sharedInboundId?: string,
 ): string | null {
   const end = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port ? portRangeEnd : port;
   const l4 = isUdpProtocol(protocol) ? 'udp' : 'tcp';
@@ -1925,6 +2098,12 @@ function portConflict(
   const other = appData.configs.find((c) => {
     const cL4 = isUdpProtocol(c.protocol) ? 'udp' : 'tcp';
     if (c.id === excludeId || cL4 !== l4) return false;
+    // Members of the same shared inbound share protocol+port by design.
+    if (sharedInboundId && (c.inboundId === sharedInboundId || c.id === sharedInboundId) && normalizeProtocol(c.protocol) === protocol && c.port === port) return false;
+    if (excludeId) {
+      const self = appData.configs.find((x) => x.id === excludeId);
+      if (self?.inboundId && c.inboundId === self.inboundId && normalizeProtocol(c.protocol) === protocol && c.port === port) return false;
+    }
     const cEnd = normalizeProtocol(c.protocol) === 'hysteria2' && c.portRangeEnd ? c.portRangeEnd : c.port;
     return port <= cEnd && c.port <= end;
   });
@@ -1983,6 +2162,17 @@ function createStoredConfig(
     shadowtlsInnerPort: v.protocol === 'shadowtls' ? 30000 + (v.port % 20000) : undefined,
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
+    extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
+    externalSubs: v.externalSubs.length
+      ? v.externalSubs.map((s) => ({
+          id: s.id || 'ext-' + crypto.randomBytes(6).toString('hex'),
+          name: s.name,
+          url: s.url,
+          enabled: s.enabled,
+          lastFetchedAt: null,
+          lastError: null,
+        }))
+      : undefined,
     lastCounterBytes: null,
     trafficHistory: [],
   };
@@ -2035,30 +2225,58 @@ function applyRenew(cfg: StoredConfig, opts: RenewOptions): void {
 
 async function activateConfig(cfg: StoredConfig): Promise<void> {
   cfg.status = 'active';
-  const proc = activeProcesses.get(cfg.id);
+  const primary = inboundPrimary(cfg);
+  const proc = activeProcesses.get(primary.id);
   if (proc) proc.keepAlive = true;
-  await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-  await startAnyTlsServer(cfg);
+  await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
+  await startAnyTlsServer(primary);
 }
 
 async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired'): Promise<void> {
   cfg.status = status;
   if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
-  const proc = activeProcesses.get(cfg.id);
-  if (proc) proc.keepAlive = false;
+  const primary = inboundPrimary(cfg);
   await syncTrafficCounters().catch(() => {});
-  await stopAnyTlsServer(cfg.id);
-  await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+  if (activeInboundMembers(cfg).length > 0) {
+    // Shared inbound keeps running for the others, minus this user.
+    await startAnyTlsServer(primary, 'member disabled');
+  } else {
+    const proc = activeProcesses.get(primary.id);
+    if (proc) proc.keepAlive = false;
+    await stopAnyTlsServer(primary.id);
+    await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+  }
 }
 
 async function deleteConfig(cfg: StoredConfig): Promise<void> {
   if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
   await syncTrafficCounters().catch(() => {});
-  await stopAnyTlsServer(cfg.id);
-  activeProcesses.delete(cfg.id);
-  await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
-  await ufwDelete(cfg.port, normalizeProtocol(cfg.protocol));
+  const members = inboundMembers(cfg);
+  const primary = inboundPrimary(cfg);
+  const remaining = members.filter((m) => m.id !== cfg.id);
   appData.configs = appData.configs.filter((c) => c.id !== cfg.id);
+  if (remaining.length === 0) {
+    await stopAnyTlsServer(primary.id);
+    activeProcesses.delete(primary.id);
+    await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+    await ufwDelete(cfg.port, normalizeProtocol(cfg.protocol));
+    return;
+  }
+  if (primary.id === cfg.id) {
+    // Promote the next member: server settings + shared total move
+    // over, the process slot is re-keyed, nobody else is cut off.
+    const next = remaining[0];
+    copyInboundServerSettings(cfg, next);
+    await stopAnyTlsServer(cfg.id);
+    activeProcesses.delete(cfg.id);
+    saveData(appData);
+    if (activeInboundMembers(next).length > 0) await startAnyTlsServer(next, 'primary promoted');
+  } else if (activeInboundMembers(remaining[0]).length > 0) {
+    await startAnyTlsServer(primary, 'member deleted');
+  } else {
+    await stopAnyTlsServer(primary.id);
+    await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2212,6 +2430,139 @@ async function getXrayVersion(): Promise<string> {
     if (m) { cachedXrayVersion = 'v' + m[1]; return cachedXrayVersion; }
   } catch {}
   return 'unknown';
+}
+
+// ---------------------------------------------------------------------------
+// External subscription fetch (1.2.4, SSRF-hardened)
+// ---------------------------------------------------------------------------
+//
+// The panel fetches an admin-supplied URL, so it must never be usable
+// to reach internal services: scheme/host validated in core, DNS is
+// resolved first and EVERY address must be public, the TCP connection
+// is pinned to a validated address (no DNS-rebinding window; TLS SNI
+// and Host keep the real hostname), redirects are re-validated the
+// same way (max 3), and size/time are capped.
+
+const EXTERNAL_SUB_MAX_BYTES = 2 * 1024 * 1024;
+const EXTERNAL_SUB_TIMEOUT_MS = 8000;
+const EXTERNAL_SUB_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function resolvePublicAddresses(hostname: string): Promise<Array<{ address: string; family: number }>> {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  if (isValidHost(host) && (host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host))) {
+    if (isPrivateOrReservedIp(host)) throw new Error('external subscription host resolves to a private/reserved address (blocked)');
+    return [{ address: host, family: host.includes(':') ? 6 : 4 }];
+  }
+  const addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
+  if (!addresses.length) throw new Error('external subscription host has no DNS address');
+  if (addresses.some((a) => isPrivateOrReservedIp(a.address))) {
+    throw new Error('external subscription host resolves to a private/reserved address (blocked)');
+  }
+  return addresses;
+}
+
+function fetchExternalOnce(url: URL, pinned: { address: string; family: number }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const req = lib.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers: {
+          Accept: 'text/plain, application/json, text/yaml, */*',
+          'User-Agent': 'TipsTopNetwork-TipUI/1.2.4',
+          'Cache-Control': 'no-cache',
+        },
+        // Pin to the validated address; hostname stays for Host/SNI.
+        lookup: (_hostname: string, _opts: unknown, cb: (err: Error | null, address: string, family: number) => void) =>
+          cb(null, pinned.address, pinned.family),
+        servername: isHttps && !/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) ? url.hostname : undefined,
+        timeout: EXTERNAL_SUB_TIMEOUT_MS,
+      } as http.RequestOptions,
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > EXTERNAL_SUB_MAX_BYTES) {
+            req.destroy(new Error('external subscription is larger than 2 MB (blocked)'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('external subscription fetch timed out')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fetchExternalSubscriptionText(rawUrl: string): Promise<string> {
+  const checked = validateExternalSubUrl(rawUrl);
+  if (!checked.ok) throw new Error(checked.error || 'invalid external subscription url');
+  let url = new URL(checked.value);
+  for (let hop = 0; hop <= 3; hop++) {
+    const addresses = await resolvePublicAddresses(url.hostname);
+    const res = await fetchExternalOnce(url, addresses[0]);
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.location;
+      if (!location || hop === 3) throw new Error('external subscription redirect limit reached');
+      const next = new URL(location, url);
+      const nextChecked = validateExternalSubUrl(next.toString());
+      if (!nextChecked.ok) throw new Error(nextChecked.error || 'external subscription redirect blocked');
+      url = new URL(nextChecked.value);
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`external subscription server responded ${res.status}`);
+    }
+    return res.body;
+  }
+  throw new Error('external subscription redirect limit reached');
+}
+
+/** Refresh one external sub cache; failures keep the old cache. */
+async function refreshExternalSub(cfg: StoredConfig, sub: ExternalSub): Promise<boolean> {
+  try {
+    const text = await fetchExternalSubscriptionText(sub.url);
+    const parsed = parseExternalSubscription(text, sub.name);
+    if (parsed.outbounds.length === 0) {
+      throw new Error('no usable entries found in external subscription');
+    }
+    sub.cachedLinks = parsed.links;
+    sub.cachedOutbounds = parsed.outbounds;
+    sub.lastFetchedAt = new Date().toISOString();
+    sub.lastError = parsed.skipped > 0 ? `${parsed.skipped} entr${parsed.skipped === 1 ? 'y' : 'ies'} skipped (unsupported/invalid)` : null;
+    return true;
+  } catch (err: any) {
+    sub.lastError = String(err?.message || 'fetch failed').slice(0, 300);
+    console.warn(`[ExternalSub] ${cfg.remark}/${sub.name}: ${sub.lastError}`);
+    return false;
+  }
+}
+
+/** Refresh stale enabled external subs of these configs (bounded). */
+async function refreshStaleExternalSubs(configs: StoredConfig[], force = false): Promise<void> {
+  const jobs: Array<Promise<boolean>> = [];
+  for (const cfg of configs) {
+    for (const sub of cfg.externalSubs || []) {
+      if (!sub.enabled) continue;
+      const age = sub.lastFetchedAt ? Date.now() - new Date(sub.lastFetchedAt).getTime() : Infinity;
+      if (force || age > EXTERNAL_SUB_TTL_MS || !sub.cachedOutbounds?.length) {
+        jobs.push(refreshExternalSub(cfg, sub));
+      }
+    }
+  }
+  if (jobs.length) {
+    await Promise.all(jobs.slice(0, 16));
+    saveData(appData);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3544,18 +3895,59 @@ async function startServer() {
   };
 
   api.post('/configs', requireAuth, async (req: Request, res: Response) => {
-    const validated = validateConfigInput(req.body || {});
+    const body = req.body || {};
+    // Shared inbound join (1.2.4): protocol/port/server settings come
+    // from the target inbound; the new user keeps own credential,
+    // limit, expiry and subscription.
+    let joinTarget: StoredConfig | null = null;
+    if (typeof body.sharedInboundId === 'string' && body.sharedInboundId) {
+      joinTarget = appData.configs.find((c) => c.id === body.sharedInboundId) || null;
+      if (!joinTarget) {
+        res.status(404).json({ error: 'Shared inbound target not found', field: 'sharedInboundId' });
+        return;
+      }
+      if (!isSharedInboundProtocol(joinTarget.protocol)) {
+        res.status(400).json({ error: 'This protocol cannot run as a shared multi-user inbound', field: 'sharedInboundId' });
+        return;
+      }
+      body.protocol = normalizeProtocol(joinTarget.protocol);
+      body.port = joinTarget.port;
+      body.sni = joinTarget.sni;
+      body.sniList = joinTarget.sniList;
+      body.tlsSource = joinTarget.tlsSource;
+      body.obfsEnabled = Boolean(joinTarget.obfsPassword);
+      body.obfsPassword = joinTarget.obfsPassword;
+      body.portHopping = Boolean(joinTarget.portRangeEnd);
+      body.portRangeEnd = joinTarget.portRangeEnd;
+      body.hopIntervalSec = joinTarget.hopIntervalSec;
+      body.tuicCongestion = joinTarget.tuicCongestion;
+    }
+    const validated = validateConfigInput(body);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
       return;
     }
-    const conflict = portConflict(validated.value.port, undefined, validated.value.protocol, validated.value.portRangeEnd);
+    const joinInboundId = joinTarget ? joinTarget.inboundId || joinTarget.id : undefined;
+    const conflict = portConflict(validated.value.port, undefined, validated.value.protocol, validated.value.portRangeEnd, joinInboundId);
     if (conflict) {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
     }
-    const groupId = resolveGroupId(validated.value.remark, (req.body || {}).groupId);
+    const groupId = resolveGroupId(validated.value.remark, body.groupId);
     const config = createStoredConfig(validated, groupId);
+    if (joinTarget && joinInboundId) {
+      // Stamp the target too (first join turns it into an inbound).
+      for (const m of inboundMembers(joinTarget)) m.inboundId = joinInboundId;
+      config.inboundId = joinInboundId;
+      config.inboundUsername = inboundUsernameOf(config);
+      // Server settings are the primary's; drop own copies that would
+      // shadow them (reality keys, ws path, inner key, ...).
+      copyInboundServerSettings(inboundPrimary(joinTarget), config);
+      if (normalizeProtocol(config.protocol) === 'ss2022' && !isValidSs2022Key(inboundPrimary(joinTarget).sharedServerKey || '')) {
+        inboundPrimary(joinTarget).sharedServerKey = generateSs2022Key();
+        config.sharedServerKey = inboundPrimary(joinTarget).sharedServerKey;
+      }
+    }
     if (groupId) {
       for (const m of appData.configs) {
         if (configGroupKey(m) === `g:${groupId}` || m.id === groupId) {
@@ -3570,11 +3962,14 @@ async function startServer() {
     addAudit(
       appData,
       'config.create',
-      `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}`,
+      `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}${joinTarget ? ` (shared inbound ${config.port}, ${inboundMembers(config).length} users)` : ''}`,
     );
     saveData(appData);
     await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
-    await startAnyTlsServer(config);
+    await startAnyTlsServer(config, joinTarget ? 'shared member joined' : '');
+    if (config.externalSubs?.length) {
+      await refreshStaleExternalSubs([config], true).catch(() => {});
+    }
     let siblings: StoredConfig[] = [];
     if (config.protocol === 'vless' && (config.sniList?.length || 0) > 1) {
       siblings = await createRealitySiblings(config, (config.sniList as string[]).slice(1));
@@ -3723,38 +4118,66 @@ async function startServer() {
       return;
     }
 
+    // Shared inbound bulk (1.2.4): every created user joins ONE
+    // inbound on the start port, each with its own credential.
+    const sharedInboundBulk = body.sharedInbound === true;
+    if (sharedInboundBulk && !isSharedInboundProtocol(shared.value.protocol)) {
+      res.status(400).json({ error: 'This protocol cannot run as a shared multi-user inbound', field: 'sharedInbound' });
+      return;
+    }
     const created: StoredConfig[] = [];
     const skipped: { port: number; reason: string }[] = [];
     let port = firstPort;
+    let bulkInboundId: string | undefined;
     while (created.length < count && port <= 65535) {
-      const conflict = portConflict(port, undefined, shared.value.protocol, shared.value.portHopping ? port + 99 : undefined);
+      const conflict = portConflict(port, undefined, shared.value.protocol, shared.value.portHopping ? port + 99 : undefined, bulkInboundId);
       if (conflict) {
+        if (sharedInboundBulk && created.length > 0) {
+          skipped.push({ port, reason: conflict });
+          break;
+        }
         skipped.push({ port, reason: conflict });
         port++;
         continue;
       }
       const index = created.length + 1;
       const remark = `${remarkPrefix.trim()}-${String(index).padStart(2, '0')}`.slice(0, 64);
-      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined, obfsPassword: undefined, tuicUuid: undefined, portRangeEnd: shared.value.portHopping ? port + 99 : undefined });
+      const validated = validateConfigInput({ ...shared.value, remark, port, password: undefined, obfsPassword: sharedInboundBulk && created.length > 0 ? created[0].obfsPassword : undefined, tuicUuid: undefined, portRangeEnd: shared.value.portHopping ? port + 99 : undefined });
       if (!validated.ok) {
         skipped.push({ port, reason: validated.error });
+        if (sharedInboundBulk) break;
         port++;
         continue;
       }
       const config = createStoredConfig(validated);
+      if (sharedInboundBulk) {
+        if (!bulkInboundId) bulkInboundId = config.id;
+        config.inboundId = bulkInboundId;
+        config.inboundUsername = inboundUsernameOf(config);
+        if (created.length > 0) copyInboundServerSettings(created[0], config);
+        if (normalizeProtocol(config.protocol) === 'ss2022' && !isValidSs2022Key(created[0]?.sharedServerKey || config.sharedServerKey || '')) {
+          config.sharedServerKey = generateSs2022Key();
+          if (created[0]) created[0].sharedServerKey = config.sharedServerKey;
+        }
+      }
       appData.configs.unshift(config);
       created.push(config);
-      port += shared.value.portHopping ? 100 : 1;
+      if (!sharedInboundBulk) port += shared.value.portHopping ? 100 : 1;
     }
     if (created.length < count) {
       skipped.push({ port: 65535, reason: 'No more free ports available' });
     }
 
-    addAudit(appData, 'config.bulk-create', `${created.length} configs from prefix "${remarkPrefix.trim()}"`);
+    addAudit(appData, 'config.bulk-create', `${created.length} configs from prefix "${remarkPrefix.trim()}"${sharedInboundBulk ? ` (shared inbound port ${firstPort})` : ''}`);
     saveData(appData);
-    for (const config of created) {
-      await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
-      await startAnyTlsServer(config);
+    if (sharedInboundBulk && created.length) {
+      await nftAddConfigRules(created[0].port, normalizeProtocol(created[0].protocol), created[0].portRangeEnd);
+      await startAnyTlsServer(created[0], 'shared inbound bulk create');
+    } else {
+      for (const config of created) {
+        await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
+        await startAnyTlsServer(config);
+      }
     }
     res.json({ success: true, created: created.map(toAdminConfig), skipped });
   });
@@ -3846,7 +4269,36 @@ async function startServer() {
       userGroup: body.userGroup !== undefined ? body.userGroup : cfg.userGroup,
       expireOnFirstUse: body.expireOnFirstUse !== undefined ? body.expireOnFirstUse : cfg.expireOnFirstUse,
       trafficResetDays: body.trafficResetDays !== undefined ? body.trafficResetDays : cfg.trafficResetDays,
+      extraHosts: body.extraHosts !== undefined ? body.extraHosts : cfg.extraHosts,
+      externalSubs: body.externalSubs !== undefined ? body.externalSubs : cfg.externalSubs,
     };
+    // Shared inbound member: port/protocol are the inbound's, server
+    // settings belong to the primary. Editing them here would silently
+    // diverge, so reject port/protocol changes and ignore server
+    // fields for non-primary members (UI explains this).
+    const sharedMembers = inboundMembers(cfg);
+    const isSharedMember = sharedMembers.length > 1;
+    const isPrimaryMember = inboundPrimary(cfg).id === cfg.id;
+    if (isSharedMember && ((body.port !== undefined && body.port !== cfg.port) || (body.protocol !== undefined && body.protocol !== normalizeProtocol(cfg.protocol)))) {
+      res.status(409).json({
+        error: 'This user is on a shared inbound; port and protocol belong to the inbound. Unshare the user first to change them.',
+        field: 'port',
+        code: 'shared-inbound-locked',
+      });
+      return;
+    }
+    if (isSharedMember && !isPrimaryMember) {
+      const primary = inboundPrimary(cfg);
+      merged.sni = primary.sni;
+      merged.sniList = primary.sniList;
+      merged.tlsSource = primary.tlsSource;
+      merged.obfsEnabled = Boolean(primary.obfsPassword);
+      merged.obfsPassword = primary.obfsPassword;
+      merged.portHopping = Boolean(primary.portRangeEnd);
+      merged.portRangeEnd = primary.portRangeEnd;
+      merged.hopIntervalSec = primary.hopIntervalSec;
+      merged.tuicCongestion = primary.tuicCongestion;
+    }
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
     const validated = validateConfigInput(merged, { passwordRequired: true });
@@ -3905,6 +4357,10 @@ async function startServer() {
       if (v.protocol === 'vless-grpc' && !cfg.grpcServiceName) cfg.grpcServiceName = 'tip-' + crypto.randomBytes(6).toString('hex');
     }
     cfg.port = v.port;
+    if (isSharedMember && isPrimaryMember) {
+      // The inbound moved: every member moves with it.
+      for (const m of sharedMembers) m.port = v.port;
+    }
     cfg.password = v.password as string;
     cfg.sni = v.sni;
     cfg.sniList = v.sniList;
@@ -3912,6 +4368,15 @@ async function startServer() {
     cfg.userGroup = v.userGroup || undefined;
     cfg.expireOnFirstUse = v.expireOnFirstUse || undefined;
     cfg.trafficResetDays = v.trafficResetDays || undefined;
+    cfg.extraHosts = v.extraHosts.length ? v.extraHosts : undefined;
+    cfg.externalSubs = v.externalSubs.length
+      ? v.externalSubs.map((s) => {
+          const existing = (cfg.externalSubs || []).find((x) => x.url === s.url);
+          return existing
+            ? { ...existing, name: s.name, enabled: s.enabled }
+            : { id: s.id || 'ext-' + crypto.randomBytes(6).toString('hex'), name: s.name, url: s.url, enabled: s.enabled, lastFetchedAt: null, lastError: null };
+        })
+      : undefined;
     cfg.notes = v.notes;
     cfg.tags = v.tags;
     cfg.insecure = v.insecure;
@@ -3952,18 +4417,21 @@ async function startServer() {
       saveData(appData);
       await ufwDelete(oldPort, oldProtocol);
     }
-    if (cfg.status === 'active') {
+    if (activeInboundMembers(cfg).length > 0) {
       if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running') {
+      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running' || isSharedMember) {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
         );
       }
     } else {
-      await stopAnyTlsServer(cfg.id);
+      await stopAnyTlsServer(inboundPrimary(cfg).id);
       await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
+    }
+    if (cfg.externalSubs?.length) {
+      await refreshStaleExternalSubs([cfg]).catch(() => {});
     }
     res.json({ success: true, config: toAdminConfig(cfg) });
   });
@@ -4038,6 +4506,80 @@ async function startServer() {
     res.json({ success: true, subToken: cfg.subToken, subUrlPath: `/sub/${cfg.subToken}` });
   });
 
+  // Leave a shared inbound (1.2.4): own free port + own process again.
+  // The remaining members keep running; a promoted primary inherits
+  // the server settings. Clients must refresh the subscription.
+  api.post('/configs/:id/unshare', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const members = inboundMembers(cfg);
+    if (members.length <= 1) {
+      res.status(400).json({ error: 'This config is not on a shared inbound' });
+      return;
+    }
+    const primary = inboundPrimary(cfg);
+    const remaining = members.filter((m) => m.id !== cfg.id);
+    let port = typeof req.body?.port === 'number' ? req.body.port : 0;
+    if (!port) {
+      port = 20000;
+      while (portConflict(port, cfg.id, normalizeProtocol(cfg.protocol), normalizeProtocol(cfg.protocol) === 'hysteria2' ? port + 99 : undefined) && port < 65436) port += 100;
+    }
+    const conflict = portConflict(port, cfg.id, normalizeProtocol(cfg.protocol), normalizeProtocol(cfg.protocol) === 'hysteria2' ? port + 99 : undefined);
+    if (conflict) {
+      res.status(409).json({ error: conflict, field: 'port' });
+      return;
+    }
+    await syncTrafficCounters().catch(() => {});
+    // Own copy of the server settings so the solo config keeps working;
+    // a promoted primary inherits them before anything is cleared.
+    if (primary.id === cfg.id && remaining.length > 1) {
+      copyInboundServerSettings(cfg, remaining[0]);
+    }
+    copyInboundServerSettings(primary, cfg);
+    cfg.inboundId = undefined;
+    cfg.inboundUsername = undefined;
+    cfg.sharedServerKey = undefined;
+    cfg.inboundTrafficUsedBytes = undefined;
+    cfg.lastCounterBytes = null;
+    cfg.port = port;
+    if (normalizeProtocol(cfg.protocol) === 'hysteria2' && cfg.portRangeEnd) cfg.portRangeEnd = port + 99;
+    if (remaining.length === 1) {
+      // Last member becomes a normal solo config again.
+      remaining[0].inboundId = undefined;
+      remaining[0].inboundUsername = undefined;
+      remaining[0].sharedServerKey = undefined;
+    }
+    addAudit(appData, 'config.unshare', `${cfg.remark} left shared inbound -> port ${port}`);
+    saveData(appData);
+    if (primary.id === cfg.id && remaining.length > 1) {
+      await stopAnyTlsServer(cfg.id);
+      activeProcesses.delete(cfg.id);
+      saveData(appData);
+      if (activeInboundMembers(remaining[0]).length > 0) await startAnyTlsServer(remaining[0], 'primary promoted after unshare');
+    } else if (activeInboundMembers(remaining[0]).length > 0) {
+      await startAnyTlsServer(remaining[0], 'member unshared');
+    }
+    if (cfg.status === 'active' && !isExpired(cfg)) {
+      await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
+      await startAnyTlsServer(cfg, 'unshared');
+    }
+    res.json({ success: true, config: toAdminConfig(cfg) });
+  });
+
+  api.post('/configs/:id/external-subs/refresh', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    await refreshStaleExternalSubs([cfg], true);
+    addAudit(appData, 'config.external-subs-refresh', cfg.remark);
+    res.json({ success: true, config: toAdminConfig(cfg) });
+  });
+
   api.get('/configs/:id/process', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
@@ -4045,8 +4587,8 @@ async function startServer() {
       return;
     }
     const protocol = normalizeProtocol(cfg.protocol);
-    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
-    const info = activeProcesses.get(cfg.id);
+    const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) || (protocol === 'anytls' && sharedInbound(cfg)) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
+    const info = activeProcesses.get(inboundPrimary(cfg).id);
     const portCheck = await checkPortListening(cfg.port, protocol);
     res.json({
       binaryPath,
@@ -4072,10 +4614,10 @@ async function startServer() {
       res.json({ success: false, status: 'disabled', pid: null, error: 'Config is not active' });
       return;
     }
-    const proc = activeProcesses.get(cfg.id);
+    const proc = activeProcesses.get(inboundPrimary(cfg).id);
     if (proc) proc.keepAlive = true;
     const started = await startAnyTlsServer(cfg);
-    const after = activeProcesses.get(cfg.id);
+    const after = activeProcesses.get(inboundPrimary(cfg).id);
     res.json({
       success: started,
       status: processStatusFor(cfg),
@@ -4175,7 +4717,7 @@ async function startServer() {
   // 1.0.2: a ?format= query inside the hiddify://import/ deep link made
   // Hiddify 5.9.15 fail the profile fetch with NET_TIMEOUT. The legacy
   // query form stays supported for already-shared links.
-  const handleSubscription = (req: Request, res: Response) => {
+  const handleSubscription = async (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
     const hits = (subHits.get(ip) || []).filter((t) => now - t < SUB_RATE_WINDOW_MS);
@@ -4207,36 +4749,69 @@ async function startServer() {
     const members = groupMembers(appData.configs, cfg);
     const liveMembers = members.filter((m) => m.status === 'active' && !isExpired(m));
     const emitMembers = liveMembers.length ? liveMembers : members;
+    // Self-heal (1.2.4): a ShadowTLS/TUIC config whose inner key /
+    // UUID is missing would emit a subscription that can never
+    // authenticate (inner-SS cipher auth failure / TUIC silence).
+    // Generate once, persist, restart that inbound, then emit.
+    for (const m of emitMembers) {
+      const proto = normalizeProtocol(m.protocol);
+      let healed = false;
+      if (proto === 'shadowtls' && !isValidSs2022Key(inboundPrimary(m).shadowtlsInnerKey || '')) {
+        inboundPrimary(m).shadowtlsInnerKey = generateSs2022Key();
+        healed = true;
+      }
+      if (proto === 'tuic' && !isValidUuid(m.tuicUuid)) {
+        m.tuicUuid = crypto.randomUUID();
+        healed = true;
+      }
+      if (healed) {
+        addAudit(appData, 'config.key-healed', `${m.remark} ${proto} key regenerated; refresh subscription`);
+        saveData(appData);
+        await startAnyTlsServer(m, 'key healed').catch(() => {});
+      }
+    }
     const toParams = (m: StoredConfig) => {
+      // Shared inbound: server settings are the primary's, credential
+      // is the member's own effective client password (1.2.4).
+      const primary = inboundPrimary(m);
+      const shared = inboundMembers(m).length > 1;
+      const serverCfg = shared ? { ...m, sni: primary.sni, sniList: primary.sniList, tlsSource: primary.tlsSource, certPinSha256: primary.certPinSha256 } : m;
       const tls = isTlsSourceProtocol(m.protocol)
-        ? resolveTlsLinkParams(m, appData.ssl, host)
+        ? resolveTlsLinkParams(serverCfg, appData.ssl, host)
         : null;
       return {
       host,
+      extraHosts: m.extraHosts,
       protocol: normalizeProtocol(m.protocol),
       port: m.port,
-      password: m.password,
-      sni: tls ? tls.serverName : m.sni,
-      sniList: m.sniList,
+      password: effectiveClientPassword(m, primary, shared),
+      sni: tls ? tls.serverName : primary.sni,
+      sniList: primary.sniList,
       insecure: tls ? tls.certMode === 'pinSHA256' : m.insecure,
       remark: m.remark,
       tlsSource: tls ? tls.tlsSource : undefined,
-      certPinSha256: tls ? tls.certPinSha256 : m.certPinSha256,
-      obfsPassword: m.obfsPassword,
-      portRangeEnd: m.portRangeEnd,
-      hopIntervalSec: m.hopIntervalSec,
+      certPinSha256: tls ? tls.certPinSha256 : primary.certPinSha256,
+      obfsPassword: primary.obfsPassword,
+      portRangeEnd: primary.portRangeEnd,
+      hopIntervalSec: primary.hopIntervalSec,
       sshUsername: m.sshUsername,
-      sshHostKey: m.sshHostKey,
-      realityPublicKey: m.realityPublicKey,
-      realityShortId: m.realityShortId,
-      wsPath: m.wsPath,
-      grpcServiceName: m.grpcServiceName,
+      sshHostKey: primary.sshHostKey,
+      realityPublicKey: primary.realityPublicKey,
+      realityShortId: primary.realityShortId,
+      wsPath: primary.wsPath,
+      grpcServiceName: primary.grpcServiceName,
       uuid: m.tuicUuid,
-      congestionControl: normalizeTuicCongestion(m.tuicCongestion),
-      shadowtlsInnerKey: m.shadowtlsInnerKey,
+      congestionControl: normalizeTuicCongestion(primary.tuicCongestion),
+      shadowtlsInnerKey: primary.shadowtlsInnerKey,
       certDomain: tls ? tls.certDomain : undefined,
       };
     };
+    // External subscriptions of the whole profile, refreshed when
+    // stale; on fetch failure the last good cache is served.
+    await refreshStaleExternalSubs(emitMembers).catch(() => {});
+    const externalSubs = emitMembers.flatMap((m) => (m.externalSubs || []).filter((s) => s.enabled));
+    const externalOutbounds = externalSubs.flatMap((s) => s.cachedOutbounds || []);
+    const externalLinks = externalSubs.flatMap((s) => s.cachedLinks || []);
     const paramsList = emitMembers.map(toParams);
     const params = paramsList[0] || toParams(cfg);
     const format =
@@ -4270,15 +4845,19 @@ async function startServer() {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
         format === 'direct' ? paramsList : paramsList.filter((x) => x.protocol === format);
-      res.send(wanted.flatMap((x) => directLinksFor(x)).join('\n') + '\n');
+      const ownLinks = wanted.flatMap((x) =>
+        expandLinkParamsHosts([x]).flatMap((y) => directLinksFor(y)),
+      );
+      const extra = format === 'direct' ? externalLinks : [];
+      res.send([...ownLinks, ...extra].join('\n') + '\n');
       return;
     }
     if (format === 'hiddify' || format === 'singbox') {
       setSubHeaders();
       res.json(
         format === 'hiddify'
-          ? generateHiddifySingBoxMulti(paramsList)
-          : generateSingBoxFullMulti(paramsList),
+          ? generateHiddifySingBoxMulti(paramsList, { extraOutbounds: externalOutbounds })
+          : generateSingBoxFullMulti(paramsList, { extraOutbounds: externalOutbounds }),
       );
       return;
     }
@@ -4288,7 +4867,7 @@ async function startServer() {
     }
     if (format === 'clash') {
       res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
-      res.send(generateClashMulti(paramsList));
+      res.send(generateClashMulti(paramsList, { extraOutbounds: externalOutbounds }));
       return;
     }
     if (format !== 'json') {
@@ -4317,7 +4896,27 @@ async function startServer() {
       port: cfg.port,
       sni: cfg.sni,
       link,
-      links: paramsList.flatMap((x) => directLinksFor(x)),
+      links: [
+        ...paramsList.flatMap((x) => expandLinkParamsHosts([x]).flatMap((y) => directLinksFor(y))),
+        ...externalLinks,
+      ],
+      sharedInbound: (() => {
+        const sharedMembers = members.filter((m) => sharedInbound(m));
+        if (!sharedMembers.length) return null;
+        const primary = inboundPrimary(sharedMembers[0]);
+        return {
+          memberCount: inboundMembers(sharedMembers[0]).length,
+          totalUsedBytes: primary.inboundTrafficUsedBytes || 0,
+          counting: 'shared',
+          note: 'Traffic counting is shared for this inbound: the total is real, per-user usage inside a shared inbound is not separated, so a personal traffic cap is not auto-enforced there. Expiry and disable still apply per user.',
+        };
+      })(),
+      externalSubs: externalSubs.map((s) => ({
+        name: s.name,
+        entryCount: (s.cachedOutbounds || []).filter((o) => !o.__detourOnly).length,
+        lastFetchedAt: s.lastFetchedAt || null,
+        lastError: s.lastError || null,
+      })),
       members: members.map((m) => {
         const ms = subscriptionSummary(m);
         return {
@@ -4804,7 +5403,13 @@ async function startServer() {
     try {
       const res = await fetch(url, {
         signal: controller.signal,
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'TipsTopNetwork-AnyTLS-Panel' },
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'TipsTopNetwork-TipUI',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
+        cache: 'no-store',
       });
       if (!res.ok) throw new Error(`GitHub API responded ${res.status}`);
       return await res.json();
@@ -4816,7 +5421,9 @@ async function startServer() {
   api.get('/update/check', requireAuth, async (req: Request, res: Response) => {
     const now = Date.now();
     const force = req.query.force === '1' || req.query.force === 'true';
-    if (!force && updateCheckCache && now - updateCheckCache.at < 6 * 60 * 60 * 1000) {
+    // 15 minutes, not 6 hours: a fresh release must show up quickly
+    // (the stale "up to date" bug, 1.2.4).
+    if (!force && updateCheckCache && now - updateCheckCache.at < 15 * 60 * 1000) {
       res.json({ ...updateCheckCache.payload, cached: true });
       return;
     }
@@ -4835,16 +5442,30 @@ async function startServer() {
 
     let panelRepo: any;
     try {
-      const pkg = await fetchJson(
-        `https://raw.githubusercontent.com/${GITHUB_FORK}/main/package.json`,
-      ).catch(() => null);
-      const commit = await fetchJson(`https://api.github.com/repos/${GITHUB_FORK}/commits/main`).catch(
-        () => null,
-      );
-      if (!pkg && !commit) throw new Error('GitHub unreachable');
+      // Root cause of the stale-version bug: raw.githubusercontent
+      // serves main/package.json through a CDN cache (max-age=300),
+      // so a just-pushed release read as the old version. Fix: ask
+      // the GitHub API for the current main commit (cache-busted),
+      // read package.json AT that commit (immutable, never stale),
+      // and keep a cache-busted raw-main read as fallback. The
+      // higher of the two versions wins.
+      const bust = now;
+      const urls = panelVersionCheckUrls(GITHUB_FORK, null, bust);
+      const commit = await fetchJson(urls.commitApi).catch(() => null);
+      const sha = typeof commit?.sha === 'string' ? commit.sha : null;
+      const atCommitUrls = panelVersionCheckUrls(GITHUB_FORK, sha, bust);
+      const [pkgAtCommit, pkgRaw] = await Promise.all([
+        sha ? fetchJson(atCommitUrls.packageAtCommit as string).catch(() => null) : Promise.resolve(null),
+        fetchJson(urls.packageAtMain).catch(() => null),
+      ]);
+      const latestVersion = pickLatestPanelVersion([
+        pkgAtCommit && typeof pkgAtCommit.version === 'string' ? pkgAtCommit.version : null,
+        pkgRaw && typeof pkgRaw.version === 'string' ? pkgRaw.version : null,
+      ]);
+      if (!latestVersion && !commit) throw new Error('GitHub unreachable');
       panelRepo = {
-        latestVersion: pkg && typeof pkg.version === 'string' ? pkg.version : null,
-        latestCommit: commit?.sha ? String(commit.sha).slice(0, 7) : null,
+        latestVersion,
+        latestCommit: sha ? sha.slice(0, 7) : null,
         latestCommitDate: commit?.commit?.committer?.date || null,
         url: `https://github.com/${GITHUB_FORK}`,
       };
@@ -4871,7 +5492,7 @@ async function startServer() {
       checkedAt: new Date(now).toISOString(),
       cached: false,
     };
-    // Never cache a failed panel check for 6h: the admin must be able to
+    // Never cache a failed panel check: the admin must be able to
     // retry and see a fresh, honest result.
     if (!summary.error) updateCheckCache = { at: now, payload };
     else updateCheckCache = null;

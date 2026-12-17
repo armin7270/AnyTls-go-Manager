@@ -91,6 +91,7 @@ export interface AnyTlsConfig {
   grpcServiceName?: string;
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
+  shadowtlsInnerKey?: string;
   userGroup?: string;
   expireOnFirstUse?: boolean;
   firstUsedAt?: string | null;
@@ -98,6 +99,32 @@ export interface AnyTlsConfig {
   lastTrafficResetAt?: string | null;
   lastTrafficAt?: string | null;
   online?: boolean;
+  /** Effective client credential (shared inbound: userpass / server:user). */
+  clientPassword?: string;
+  inboundId?: string;
+  extraHosts?: string[];
+  externalSubs?: ExternalSubInfo[];
+  sharedInbound?: SharedInboundInfo | null;
+}
+
+export interface ExternalSubInfo {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  lastFetchedAt?: string | null;
+  lastError?: string | null;
+  entryCount?: number;
+}
+
+export interface SharedInboundInfo {
+  id: string;
+  primaryId: string;
+  isPrimary: boolean;
+  memberCount: number;
+  activeMemberCount: number;
+  totalUsedBytes: number;
+  counting: 'shared';
 }
 
 export interface SslState {
@@ -185,6 +212,9 @@ export interface ConfigPayload {
   userGroup?: string;
   expireOnFirstUse?: boolean;
   trafficResetDays?: number;
+  extraHosts?: string[];
+  externalSubs?: Array<{ name: string; url: string; enabled: boolean }>;
+  sharedInboundId?: string;
 }
 
 export interface ToggleResponse {
@@ -221,6 +251,10 @@ export interface BulkCreatePayload {
   hopIntervalSec?: number;
   tlsSource?: TlsSource;
   tuicCongestion?: TuicCongestion;
+  sharedInbound?: boolean;
+  userGroup?: string;
+  expireOnFirstUse?: boolean;
+  trafficResetDays?: number;
 }
 
 export interface BulkCreateResponse {
@@ -390,6 +424,18 @@ export interface SubInfo {
     certMode?: string;
     tlsSource?: TlsSource;
     tuicCongestion?: TuicCongestion;
+  }>;
+  sharedInbound?: {
+    memberCount: number;
+    totalUsedBytes: number;
+    counting: 'shared';
+    note: string;
+  } | null;
+  externalSubs?: Array<{
+    name: string;
+    entryCount: number;
+    lastFetchedAt: string | null;
+    lastError: string | null;
   }>;
 }
 

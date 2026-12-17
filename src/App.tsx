@@ -1451,6 +1451,16 @@ function ConfigFormModal({
   const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? crypto.randomUUID());
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
+  const [sharedJoinId, setSharedJoinId] = useState('');
+  const [extraHostsText, setExtraHostsText] = useState((editing?.extraHosts ?? []).join('\n'));
+  const [externalSubsText, setExternalSubsText] = useState(
+    (editing?.externalSubs ?? []).map((x) => (x.name && x.name !== 'External' ? `${x.name}|${x.url}` : x.url)).join('\n'),
+  );
+  const editingShared = Boolean(editing?.sharedInbound);
+  const joinTarget = sharedJoinId ? configs.find((c) => c.id === sharedJoinId) : undefined;
+  const joinOptions = configs.filter(
+    (c, i) => configs.findIndex((x) => (x.inboundId || x.id) === (c.inboundId || c.id)) === i,
+  );
 
   const applyTemplate = (d: number, gb: number) => {
     setDays(String(d));
@@ -1465,7 +1475,7 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (configs.some((c) => c.port === portNum && (['hysteria2', 'tuic'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic'].includes(protocol)) && c.id !== editing?.id))
+    else if (!joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic'].includes(protocol)) && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
@@ -1519,6 +1529,18 @@ function ConfigFormModal({
           ? Number(portRangeEnd) || Math.min(portNum + 99, 65535)
           : undefined,
       hopIntervalSec: protocol === 'hysteria2' ? Number(hopInterval) || 30 : undefined,
+      extraHosts: extraHostsText.split('\n').map((x) => x.trim()).filter(Boolean),
+      externalSubs: externalSubsText
+        .split('\n')
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const sep = line.indexOf('|');
+          return sep > 0 && !line.slice(0, sep).includes('://')
+            ? { name: line.slice(0, sep).trim(), url: line.slice(sep + 1).trim(), enabled: true }
+            : { name: 'External', url: line, enabled: true };
+        }),
+      sharedInboundId: !editing && joinTarget ? joinTarget.id : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1577,6 +1599,44 @@ function ConfigFormModal({
             }
           }}
         />
+        {!editing && joinOptions.length > 0 && (
+          <Field label={t('sharedJoin')}>
+            <select
+              className="input"
+              value={sharedJoinId}
+              onChange={(e) => {
+                setSharedJoinId(e.target.value);
+                const target = configs.find((c) => c.id === e.target.value);
+                if (target) {
+                  setProtocol(target.protocol ?? 'anytls');
+                  setPort(String(target.port));
+                  if (['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(target.protocol ?? '') && !/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
+                  if (target.protocol === 'ss2022') setPassword(btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))));
+                }
+              }}
+            >
+              <option value="">{t('sharedJoinNone')}</option>
+              {joinOptions.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {(c.protocol ?? 'anytls')} · {c.remark} · :{c.port}
+                  {c.sharedInbound ? ` · ${t('sharedInboundUsers', { count: c.sharedInbound.memberCount })}` : ''}
+                </option>
+              ))}
+            </select>
+            {joinTarget && (
+              <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>
+                {t('sharedJoinNote')} {t('sharedCountingNote')}
+                {(joinTarget.protocol ?? 'anytls') === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''} {t('refreshSubAfterJoin')}
+              </span>
+            )}
+          </Field>
+        )}
+        {editingShared && (
+          <p className="text-sm leading-7 rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+            <Users size={15} className="inline ms-1" />
+            {t('sharedInbound')} · {t('sharedInboundUsers', { count: editing?.sharedInbound?.memberCount ?? 0 })} — {t('sharedPrimaryNote')} {t('sharedCountingNote')}
+          </p>
+        )}
         {converting && (
           <div
             className="rounded-xl p-3 text-sm leading-7"
@@ -1606,7 +1666,7 @@ function ConfigFormModal({
           </Field>
           <Field label={t('fieldPort')} error={errors.port}>
             <span className="flex gap-2">
-              <input className="input mono" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
+              <input className="input mono" dir="ltr" inputMode="numeric" value={port} disabled={Boolean(joinTarget) || editingShared} onChange={(e) => setPort(e.target.value)} />
               <button type="button" className="btn btn-sm" onClick={() => setPort(String(suggestFreePort(configs)))}>
                 <Dices size={15} />
                 {t('suggestPort')}
@@ -1695,6 +1755,16 @@ function ConfigFormModal({
         {protocol === 'tuic' && (
           <TuicOptionsField congestion={tuicCongestion} setCongestion={setTuicCongestion} uuid={tuicUuid} setUuid={setTuicUuid} />
         )}
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('extraHosts')}>
+            <textarea className="input mono" dir="ltr" rows={3} value={extraHostsText} onChange={(e) => setExtraHostsText(e.target.value)} placeholder="cdn.example.com" />
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('extraHostsNote')}</span>
+          </Field>
+          <Field label={t('externalSubs')}>
+            <textarea className="input mono" dir="ltr" rows={3} value={externalSubsText} onChange={(e) => setExternalSubsText(e.target.value)} placeholder="https://example.com/sub" />
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('externalSubsNote')}</span>
+          </Field>
+        </div>
         <InsecureField insecure={insecure} setInsecure={setInsecure} />
 
         {serverError && (
@@ -1744,6 +1814,7 @@ function BulkCreateModal({
   const [tlsSource, setTlsSource] = useState<TlsSource>('auto');
   const [selfSignedName, setSelfSignedName] = useState('');
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>('bbr');
+  const [sharedInboundBulk, setSharedInboundBulk] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -1787,6 +1858,7 @@ function BulkCreateModal({
         hopIntervalSec: protocol === 'hysteria2' ? 30 : undefined,
         tags: parseTags(tags),
         notes: notes.trim(),
+        sharedInbound: sharedInboundBulk,
       });
       const created = Array.isArray(res.created) ? res.created.length : res.created;
       const skipped = Array.isArray(res.skipped) ? res.skipped.length : res.skipped;
@@ -1819,6 +1891,15 @@ function BulkCreateModal({
           </button>
         </div>
         <ProtocolField protocol={protocol} setProtocol={(p) => { setProtocol(p); if (p === 'vless' && sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI); if (p === 'anytls' && sni === DEFAULT_REALITY_SNI) setSni(DEFAULT_SNI); }} />
+        <label className="flex items-start gap-2 cursor-pointer">
+          <input type="checkbox" checked={sharedInboundBulk} onChange={(e) => setSharedInboundBulk(e.target.checked)} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)', marginTop: '0.25rem' }} />
+          <span className="text-sm font-semibold leading-7">
+            {t('sharedBulk')}
+            <span className="block text-xs font-normal" style={{ color: 'var(--muted)' }}>
+              {t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
+            </span>
+          </span>
+        </label>
         <div className="grid sm:grid-cols-2 gap-4">
           <Field label={t('bulkCount')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} />
@@ -3539,6 +3620,8 @@ interface ConfigActions {
   onToggle: (config: AnyTlsConfig) => void;
   onDelete: (config: AnyTlsConfig) => void;
   onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol) => void;
+  onUnshare: (config: AnyTlsConfig) => void;
+  onRefreshExternal: (config: AnyTlsConfig) => void;
   onRenewProfile: (profile: Profile) => void;
   onAddRealityRotation: (profile: Profile) => void;
   onDeleteProfile: (profile: Profile) => void;
@@ -3686,12 +3769,32 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
       onClick: () => actions.onToggle(config),
       cls: isOn ? 'on' : '',
     },
+    ...(config.sharedInbound
+      ? [{ key: 'unshare', label: t('sharedUnshare'), icon: <Users size={15} />, onClick: () => actions.onUnshare(config) }]
+      : []),
+    ...(config.externalSubs?.length
+      ? [{ key: 'ext-refresh', label: t('externalSubRefresh'), icon: <RefreshCw size={15} />, onClick: () => actions.onRefreshExternal(config) }]
+      : []),
     { key: 'delete', label: t('delete'), icon: <Trash2 size={15} />, onClick: () => actions.onDelete(config), cls: 'danger' },
   ];
   return (
     <div className="protocol-row">
       <div className="flex items-center gap-2 min-w-0 flex-wrap">
         <span className={`badge proto-badge proto-${proto}`}>{PROTOCOL_LABEL[proto]}</span>
+        {config.sharedInbound && (
+          <span className="badge badge-blue" title={t('sharedCountingNote')}>
+            <Users size={12} className="inline ms-1" />
+            {t('sharedInbound')} · {t('sharedInboundUsers', { count: config.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(config.sharedInbound.totalUsedBytes) })}
+          </span>
+        )}
+        {Boolean(config.extraHosts?.length) && (
+          <span className="badge" dir="ltr">+{config.extraHosts?.length} hosts</span>
+        )}
+        {Boolean(config.externalSubs?.length) && (
+          <span className="badge badge-blue">
+            {t('externalSubEntries', { count: (config.externalSubs || []).reduce((a, x) => a + (x.entryCount || 0), 0) })}
+          </span>
+        )}
         <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
           :{config.port} · {protocolDetail(config)}
         </span>
@@ -4522,7 +4625,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.3';
+    : 'v1.2.4';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4657,6 +4760,32 @@ function Dashboard({
       try {
         await api.addProtocol(profile.primary.id, 'vless', { rotation: true });
         toast(t('realityRotationDone'));
+        await onReload();
+      } catch (err) {
+        toast(errorMessage(err, t), 'error');
+      }
+    },
+    onUnshare: (config) =>
+      setConfirm({
+        title: t('sharedUnshare'),
+        message: `${config.remark} — ${t('sharedCountingNote')}`,
+        confirmLabel: t('sharedUnshare'),
+        onConfirm: async () => {
+          try {
+            await api.unshareConfig(config.id);
+            toast(t('sharedUnshareDone'));
+            await onReload();
+          } catch (err) {
+            toast(errorMessage(err, t), 'error');
+          }
+        },
+      }),
+    onRefreshExternal: async (config) => {
+      try {
+        const res = await api.refreshExternalSubs(config.id);
+        const failed = (res.config.externalSubs || []).find((x) => x.lastError);
+        if (failed?.lastError) toast(t('externalSubError', { error: failed.lastError }), 'error');
+        else toast(t('externalSubEntries', { count: (res.config.externalSubs || []).reduce((a, x) => a + (x.entryCount || 0), 0) }));
         await onReload();
       } catch (err) {
         toast(errorMessage(err, t), 'error');
@@ -5528,6 +5657,16 @@ function SubPage({ token }: { token: string }) {
               </span>
             </div>
 
+            {info.sharedInbound && (
+              <p className="w-full text-sm leading-7 rounded-2xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+                {t('sharedInbound')} · {t('sharedInboundUsers', { count: info.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(info.sharedInbound.totalUsedBytes) })} — {t('sharedCountingNote')}
+              </p>
+            )}
+            {Boolean(info.externalSubs?.length) && (
+              <p className="w-full text-sm leading-7" style={{ color: 'var(--muted)' }}>
+                {t('externalSubEntries', { count: (info.externalSubs || []).reduce((a, x) => a + x.entryCount, 0) })}
+              </p>
+            )}
             <div className="w-full grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))' }}>
               <div
                 className="rounded-2xl p-4 flex items-center gap-4"
