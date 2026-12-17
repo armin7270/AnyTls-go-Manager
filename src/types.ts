@@ -34,6 +34,7 @@ export interface AnyTlsConfig {
   processError: string | null;
   trafficHistory: TrafficPoint[];
   certPinSha256?: string;
+  groupId?: string;
 }
 
 export interface SslState {
@@ -102,6 +103,8 @@ export interface ConfigPayload {
   insecure: boolean;
   notes: string;
   tags: string[];
+  groupId?: string;
+  confirmProtocolChange?: boolean;
 }
 
 export interface ToggleResponse {
@@ -280,9 +283,22 @@ export interface SubInfo {
   updatedAt: string;
   host: string;
   protocol?: ConfigProtocol;
+  protocols?: ConfigProtocol[];
   port: number;
   sni: string;
   link: string;
+  links?: string[];
+  members?: Array<{
+    remark: string;
+    protocol: ConfigProtocol;
+    port: number;
+    status: string;
+    trafficUsedBytes: number;
+    trafficLimitBytes: number | null;
+    expireAt: string | null;
+    sni: string;
+    certMode?: string;
+  }>;
 }
 
 export type LogLevel = 'info' | 'warn' | 'error';

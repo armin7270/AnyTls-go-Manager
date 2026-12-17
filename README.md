@@ -315,6 +315,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
+## نسخه 1.1.1
+
+گروه چندپروتکلی: AnyTLS و Hysteria2 یک کاربر در یک اشتراک کنار هم‌اند؛ دکمه «افزودن پروتکل دوم» روی کارت کانفیگ، هشدار و تأیید هنگام تبدیل پروتکل در ویرایش، اصلاح سطح لاگ Hysteria2 و نمایش صادقانه گواهی دامنه/pin.
+
 ## نسخه 1.1.0
 
 - شاخه چندپروتکلی، قدم ۱: **Hysteria2** کنار AnyTLS. در فرم ساخت/ویرایش/گروهی پروتکل انتخاب می‌شود؛ کانفیگ‌های قبلی AnyTLS می‌مانند.

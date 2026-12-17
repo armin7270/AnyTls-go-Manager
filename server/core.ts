@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.0';
+export const PANEL_VERSION = '1.1.1';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -127,6 +127,29 @@ export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' ? 'hysteria2' : 'anytls';
 }
 
+/** Group key of a config: explicit groupId, else its remark (legacy rows). */
+export function configGroupKey(cfg: Pick<StoredConfig, 'groupId' | 'remark'>): string {
+  const gid = typeof cfg.groupId === 'string' ? cfg.groupId.trim() : '';
+  return gid ? `g:${gid}` : `r:${String(cfg.remark || '').trim().toLowerCase()}`;
+}
+
+/** All configs in the same user group as `cfg` (itself included, stable order). */
+export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 'remark' | 'protocol'>>(
+  configs: T[],
+  cfg: T,
+): T[] {
+  const key = configGroupKey(cfg);
+  const members = configs.filter((c) => configGroupKey(c) === key);
+  // AnyTLS first, then Hysteria2, so clients list TCP before UDP.
+  return members.sort((a, b) =>
+    normalizeProtocol(a.protocol) === normalizeProtocol(b.protocol)
+      ? 0
+      : normalizeProtocol(a.protocol) === 'anytls'
+        ? -1
+        : 1,
+  );
+}
+
 export interface TrafficHistoryPoint {
   t: string;
   usedBytes: number;
@@ -157,6 +180,13 @@ export interface StoredConfig {
   processError?: string;
   /** Hysteria2 self-signed cert SHA-256 fingerprint (pinSHA256), when used. */
   certPinSha256?: string;
+  /**
+   * Multi-protocol user group (1.1.1): configs sharing a groupId — or, for
+   * legacy rows, the same remark — form ONE subscription containing every
+   * protocol side by side (AnyTLS + Hysteria2), so the user picks in
+   * Hiddify instead of losing the previous protocol.
+   */
+  groupId?: string;
 }
 
 export interface AuditEntry {
@@ -1349,6 +1379,34 @@ export function subscriptionSummary(
   };
 }
 
+/**
+ * Group subscription summary (1.1.1): usage is the SUM of members (each
+ * protocol counted separately by nftables), the limit is the sum of member
+ * limits (unlimited if any member is unlimited), expiry is the earliest
+ * member expiry. Transparent in the UI; per-protocol detail stays visible.
+ */
+export function subscriptionGroupSummary(
+  members: Array<Pick<StoredConfig, 'status' | 'expireAt' | 'trafficLimitGB' | 'trafficUsedBytes'>>,
+  now: Date = new Date(),
+): SubscriptionSummary {
+  if (members.length <= 1) return subscriptionSummary(members[0], now);
+  const used = members.reduce((a, m) => a + Math.max(0, Math.round(m.trafficUsedBytes || 0)), 0);
+  const anyUnlimited = members.some((m) => !(m.trafficLimitGB > 0));
+  const limitGB = anyUnlimited ? 0 : members.reduce((a, m) => a + m.trafficLimitGB, 0);
+  const expiries = members.map((m) => m.expireAt).filter(Boolean) as string[];
+  const expireAt = expiries.length ? expiries.sort()[0] : null;
+  const anyActive = members.some((m) => m.status === 'active' && !isExpired(m, now));
+  return subscriptionSummary(
+    {
+      status: anyActive ? 'active' : members.every((m) => m.status === 'disabled') ? 'disabled' : 'expired',
+      expireAt,
+      trafficLimitGB: limitGB,
+      trafficUsedBytes: used,
+    },
+    now,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Client link / outbound generators
 // ---------------------------------------------------------------------------
@@ -1517,15 +1575,17 @@ function yamlString(value: string): string {
  */
 export function singBoxOutbounds(
   params: LinkParams,
-  options: { hiddify?: boolean } = {},
+  options: { hiddify?: boolean; tagBase?: string; includeDirect?: boolean } = {},
 ): Record<string, unknown>[] {
+  const tagBase = options.tagBase || 'proxy';
+  const direct = options.includeDirect === false ? [] : [{ type: 'direct', tag: 'direct' }];
   if (normalizeProtocol(params.protocol) === 'hysteria2') {
     const serverName =
       params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
     return [
       {
         type: 'hysteria2',
-        tag: 'proxy',
+        tag: tagBase,
         server: params.host,
         server_port: params.port,
         password: params.password,
@@ -1538,7 +1598,7 @@ export function singBoxOutbounds(
           ? {}
           : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
-      { type: 'direct', tag: 'direct' },
+      ...direct,
     ];
   }
   const list = effectiveSniList(params);
@@ -1563,20 +1623,20 @@ export function singBoxOutbounds(
       : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
   });
   if (list.length === 1) {
-    return [make('proxy', list[0]), { type: 'direct', tag: 'direct' }];
+    return [make(tagBase, list[0]), ...direct];
   }
-  const tags = list.map((_, i) => `proxy-${i + 1}`);
+  const tags = list.map((_, i) => `${tagBase}-${i + 1}`);
   return [
     {
       type: 'urltest',
-      tag: 'proxy',
+      tag: tagBase,
       outbounds: tags,
       url: 'https://www.gstatic.com/generate_204',
       interval: '3m',
       tolerance: 50,
     },
     ...list.map((sni, i) => make(tags[i], sni)),
-    { type: 'direct', tag: 'direct' },
+    ...direct,
   ];
 }
 
@@ -1584,6 +1644,43 @@ export function generateSingBoxFull(
   params: LinkParams,
   options: { hiddify?: boolean } = {},
 ): Record<string, unknown> {
+  return generateSingBoxFullMulti([params], options);
+}
+
+/**
+ * Multi-protocol group config (1.1.1): every member protocol side by side
+ * under one selector tagged "proxy", so Hiddify/sing-box show AnyTLS and
+ * Hysteria2 together and the user chooses. A single member keeps the exact
+ * pre-1.1.1 shape (urltest SNI rotation / plain outbound).
+ */
+export function generateSingBoxFullMulti(
+  paramsList: LinkParams[],
+  options: { hiddify?: boolean } = {},
+): Record<string, unknown> {
+  const list = paramsList.length ? paramsList : [];
+  const memberOutbounds: Record<string, unknown>[] = [];
+  const selectorTags: string[] = [];
+  if (list.length === 1) {
+    memberOutbounds.push(...singBoxOutbounds(list[0], { ...options, includeDirect: false }));
+  } else {
+    for (const params of list) {
+      const label = normalizeProtocol(params.protocol) === 'hysteria2' ? 'Hysteria2' : 'AnyTLS';
+      let tagBase = `${params.remark} · ${label}`;
+      if (selectorTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
+      selectorTags.push(tagBase);
+      memberOutbounds.push(
+        ...singBoxOutbounds(params, { ...options, tagBase, includeDirect: false }),
+      );
+    }
+  }
+  const outbounds =
+    list.length === 1
+      ? [...memberOutbounds, { type: 'direct', tag: 'direct' }]
+      : [
+          { type: 'selector', tag: 'proxy', outbounds: selectorTags, default: selectorTags[0] },
+          ...memberOutbounds,
+          { type: 'direct', tag: 'direct' },
+        ];
   return {
     log: { level: 'info', timestamp: true },
     dns: {
@@ -1621,7 +1718,7 @@ export function generateSingBoxFull(
       },
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
-    outbounds: singBoxOutbounds(params, options),
+    outbounds,
     route: {
       rules: [
         { action: 'sniff' },
@@ -1647,6 +1744,24 @@ export function generateHiddifySingBox(params: LinkParams): Record<string, unkno
   return generateSingBoxFull(params, { hiddify: true });
 }
 
+/** Group subscription for Hiddify: all protocols, no dns-bootstrap refs. */
+export function generateHiddifySingBoxMulti(paramsList: LinkParams[]): Record<string, unknown> {
+  return generateSingBoxFullMulti(paramsList, { hiddify: true });
+}
+
+/** Direct links of one config (AnyTLS SNI rotation = one link per SNI). */
+export function directLinksFor(params: LinkParams): string[] {
+  if (normalizeProtocol(params.protocol) === 'hysteria2') return [generateHysteria2Link(params)];
+  const list = effectiveSniList(params);
+  return list.map((sni) =>
+    generateAnyTlsLink({
+      ...params,
+      sni,
+      remark: list.length === 1 ? params.remark : `${params.remark} · ${sni}`,
+    }),
+  );
+}
+
 /**
  * Full anti-leak Mihomo/Clash.Meta config. DNS is fake-ip with
  * respect-rules and nameservers pinned to the PROXY group, the only DIRECT
@@ -1656,6 +1771,14 @@ export function generateHiddifySingBox(params: LinkParams): Record<string, unkno
  * No ad-filtering DNS and no ECS: ads must resolve cleanly.
  */
 export function generateClash(params: LinkParams): string {
+  return generateClashMulti([params]);
+}
+
+/** Mihomo/Clash group config (1.1.1): all member protocols in one PROXY
+ *  select group. Single member keeps the exact pre-1.1.1 shape. */
+export function generateClashMulti(paramsList: LinkParams[]): string {
+  const list = paramsList.length ? paramsList : [];
+  const params = list[0];
   const name = yamlString(params.remark);
   const lines = [
     '# TipsTopNetwork AnyTLS — full-tunnel anti-leak config for Mihomo/Clash.Meta',
@@ -1713,56 +1836,66 @@ export function generateClash(params: LinkParams): string {
     '',
     'proxies:',
   ];
-  const isHy2 = normalizeProtocol(params.protocol) === 'hysteria2';
-  const sniList = isHy2 ? [params.sni || ''] : effectiveSniList(params);
-  const proxyNames = sniList.map((sni, i) =>
-    sniList.length === 1 ? params.remark : `${params.remark} · ${sni}`,
-  );
-  if (isHy2) {
-    const serverName =
-      params.sni && isValidHostname(params.sni) ? params.sni : isValidHostname(params.host) ? params.host : '';
-    lines.push(
-      `  - name: ${yamlString(params.remark)}`,
-      '    type: hysteria2',
-      `    server: ${yamlString(params.host)}`,
-      `    port: ${params.port}`,
-      `    password: ${yamlString(params.password)}`,
-      ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
-      `    skip-cert-verify: ${params.certPinSha256 || params.insecure ? 'true' : 'false'}`,
-      ...(params.certPinSha256 ? [`    fingerprint: ${yamlString(params.certPinSha256)}`] : []),
-      '    udp: true',
-    );
+  const proxyNames: string[] = [];
+  const multi = list.length > 1;
+  for (const item of list) {
+    const isHy2 = normalizeProtocol(item.protocol) === 'hysteria2';
+    const label = isHy2 ? 'Hysteria2' : 'AnyTLS';
+    const sniList = isHy2 ? [item.sni || ''] : effectiveSniList(item);
+    const baseName = multi ? `${item.remark} · ${label}` : item.remark;
+    const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
+    for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
+    if (isHy2) {
+      const serverName =
+        item.sni && isValidHostname(item.sni) ? item.sni : isValidHostname(item.host) ? item.host : '';
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: hysteria2',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    password: ${yamlString(item.password)}`,
+        ...(serverName ? [`    sni: ${yamlString(serverName)}`] : []),
+        `    skip-cert-verify: ${item.certPinSha256 || item.insecure ? 'true' : 'false'}`,
+        ...(item.certPinSha256 ? [`    fingerprint: ${yamlString(item.certPinSha256)}`] : []),
+        '    udp: true',
+      );
+    } else {
+      sniList.forEach((sni, idx) => {
+        lines.push(
+          `  - name: ${yamlString(names[idx])}`,
+          '    type: anytls',
+          `    server: ${yamlString(item.host)}`,
+          `    port: ${item.port}`,
+          `    password: ${yamlString(item.password)}`,
+          `    sni: ${yamlString(sni)}`,
+          '    skip-cert-verify: true',
+          '    udp: true',
+          '    idle-session-check-interval: 30',
+          '    idle-session-timeout: 30',
+          '    min-idle-session: 1',
+        );
+      });
+    }
   }
-  (isHy2 ? [] : sniList).forEach((sni, i) => {
-    lines.push(
-      `  - name: ${yamlString(proxyNames[i])}`,
-      '    type: anytls',
-      `    server: ${yamlString(params.host)}`,
-      `    port: ${params.port}`,
-      `    password: ${yamlString(params.password)}`,
-      `    sni: ${yamlString(sni)}`,
-      '    skip-cert-verify: true',
-      '    udp: true',
-      '    idle-session-check-interval: 30',
-      '    idle-session-timeout: 30',
-      '    min-idle-session: 1',
-    );
-  });
+  const rotationOnly =
+    !multi && normalizeProtocol(params.protocol) !== 'hysteria2' && effectiveSniList(params).length > 1;
   lines.push(
     '',
     'proxy-groups:',
     '  - name: PROXY',
-    sniList.length === 1 ? '    type: select' : '    type: url-test',
-    ...(sniList.length === 1
-      ? []
-      : [
+    rotationOnly ? '    type: url-test' : '    type: select',
+    ...(rotationOnly
+      ? [
           "    url: 'https://www.gstatic.com/generate_204'",
           '    interval: 180',
           '    tolerance: 50',
           '    lazy: true',
-        ]),
+        ]
+      : []),
     '    proxies:',
     ...proxyNames.map((n) => `      - ${yamlString(n)}`),
+  );
+  lines.push(
     '',
     'rules:',
     '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
@@ -1937,6 +2070,10 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           : null,
       trafficHistory: history,
       processError: typeof raw.processError === 'string' ? raw.processError.slice(0, 500) : undefined,
+      groupId:
+        typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
+          ? raw.groupId
+          : undefined,
     },
   };
 }
@@ -2176,13 +2313,35 @@ export function parseCoreVersion(text: string): string | null {
  * `level=info|warning|error` to stderr too, so "came from stderr" must
  * not turn Listening/info lines into errors in diagnostics.
  */
+/** Strip ANSI colour codes (Hysteria2 logs INFO in blue, etc.). */
+export function stripAnsi(text: string): string {
+  return String(text ?? '').replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+/**
+ * Real level of a core log line. anytls-go writes logrus-style
+ * `level=info|warning|error` to stderr; Hysteria2 writes a bare
+ * `INFO`/`WARN`/`ERROR` word (ANSI-coloured) to stderr too. "Came from
+ * stderr" must never turn those info lines into errors in diagnostics
+ * (1.1.0 bug: Hysteria2 "server up and running" showed as [error]).
+ */
 export function classifyLogLevel(message: string, fallback: LogLevel = 'info'): LogLevel {
-  const m = /\blevel=(trace|debug|info|warn|warning|error|fatal|panic)\b/i.exec(String(message ?? ''));
-  if (!m) return fallback;
-  const level = m[1].toLowerCase();
-  if (level === 'error' || level === 'fatal' || level === 'panic') return 'error';
-  if (level === 'warn' || level === 'warning') return 'warn';
-  return 'info';
+  const text = stripAnsi(String(message ?? ''));
+  const m = /\blevel=(trace|debug|info|warn|warning|error|fatal|panic)\b/i.exec(text);
+  if (m) {
+    const level = m[1].toLowerCase();
+    if (level === 'error' || level === 'fatal' || level === 'panic') return 'error';
+    if (level === 'warn' || level === 'warning') return 'warn';
+    return 'info';
+  }
+  const bare = /(?:^|[\s\t])(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|PANIC)(?=[\s\t]|$)/.exec(text);
+  if (bare) {
+    const level = bare[1].toLowerCase();
+    if (level === 'error' || level === 'fatal' || level === 'panic') return 'error';
+    if (level === 'warn' || level === 'warning') return 'warn';
+    return 'info';
+  }
+  return fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -2201,6 +2360,8 @@ export interface DiagnosticProcess {
   sni: string;
   /** insecure=1 emitted in links; must be true for the self-signed cert. */
   insecure: boolean;
+  /** Hysteria2 cert mode: 'domain' (panel SSL cert) or 'pinSHA256' (self-signed). */
+  certMode?: string;
   /** Seconds since this process instance started; null when not running. */
   uptimeSeconds?: number | null;
   /** Starts after the first one since panel boot (fluctuation signal). */
@@ -2392,7 +2553,10 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     for (const p of input.processes) {
       lines.push(
         `- ${p.remark} [${p.protocol || 'anytls'}] :${p.port}${p.protocol === 'hysteria2' ? '/udp' : '/tcp'} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
-          `${p.listening ? L.listening : L.notListening} sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}` +
+          `${p.listening ? L.listening : L.notListening} ` +
+          (p.protocol === 'hysteria2'
+            ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`
+            : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,

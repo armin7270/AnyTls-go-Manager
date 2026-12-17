@@ -1,5 +1,28 @@
 # Changelog — تغییرات
 
+
+## 1.1.1 — 2026-12-18
+
+- Multi-protocol user groups: AnyTLS and Hysteria2 of the same user live in
+  ONE subscription side by side (Hiddify/sing-box selector, Mihomo select
+  group, direct link list, subscription page members). Same-remark configs
+  join automatically; "Add second protocol" on a config card creates the
+  other protocol without touching the running one. Usage is the sum of
+  members, each protocol still counted separately by nftables.
+- Editing a config and changing its protocol now warns clearly that THIS
+  config is converted and the previous tunnel stops, and requires explicit
+  confirmation (`confirmProtocolChange`); the AnyTLS camouflage SNI no
+  longer survives conversion to Hysteria2, and an active panel domain
+  certificate always wins over a leftover SNI (no forced self-signed pin).
+- Hysteria2 log lines (`INFO`, ANSI-coloured, on stderr) are classified by
+  their real level and stripped of colour codes, so "server up and running"
+  no longer appears as an error in diagnostics/live logs.
+- Diagnostics and cards show the Hysteria2 certificate mode honestly
+  (`cert=domain|pinSHA256`, `server_name=...`) instead of a camouflage SNI
+  with `insecure=1`; restart log lines state the reason (edit, conversion,
+  second protocol added). Watchdog also restarts on protocol change and
+  waits for the UDP port on Hysteria2 restarts.
+
 ## 1.1.0 — 2026-12-18
 
 - **Multi-protocol branch, step 1: Hysteria2.** Create/edit/bulk forms

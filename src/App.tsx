@@ -1120,6 +1120,8 @@ function ConfigFormModal({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmConvert, setConfirmConvert] = useState(false);
+  const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
 
   const applyTemplate = (d: number, gb: number) => {
     setDays(String(d));
@@ -1161,6 +1163,7 @@ function ConfigFormModal({
       insecure,
       notes: notes.trim(),
       tags: parseTags(tags),
+      confirmProtocolChange: converting ? confirmConvert : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1200,11 +1203,35 @@ function ConfigFormModal({
           protocol={protocol}
           setProtocol={(p) => {
             setProtocol(p);
-            // AnyTLS camouflage presets are not a Hysteria2 server_name.
-            if (p === 'hysteria2' && !editing && (SNI_PRESETS as readonly string[]).includes(sni)) setSni('');
+            // AnyTLS camouflage SNI is never a Hysteria2 server_name: clear
+            // it on switch (also when editing) so the domain cert is used.
+            if (p === 'hysteria2' && (editing?.protocol ?? 'anytls') !== 'hysteria2') setSni('');
             if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
           }}
         />
+        {converting && (
+          <div
+            className="rounded-xl p-3 text-sm leading-7"
+            style={{ background: 'var(--surface2)', border: '1px solid var(--connecting)', color: 'var(--text)' }}
+            role="alert"
+          >
+            <p className="font-semibold">{t('protocolConvertWarning')}</p>
+            <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
+              <input
+                type="checkbox"
+                checked={confirmConvert}
+                onChange={(e) => setConfirmConvert(e.target.checked)}
+                style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+              />
+              <span className="font-bold">{t('protocolConvertConfirm')}</span>
+            </label>
+          </div>
+        )}
+        {!editing && remark.trim() && configs.some((c) => c.remark.trim().toLowerCase() === remark.trim().toLowerCase()) && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--accent)' }}>
+            {t('groupSubNote')}
+          </p>
+        )}
         <div className="grid sm:grid-cols-2 gap-4">
           <Field label={t('fieldRemark')} error={errors.remark}>
             <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} />
@@ -1266,7 +1293,7 @@ function ConfigFormModal({
           <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>
             {t('cancel')}
           </button>
-          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy || (converting && !confirmConvert)}>
             {busy && <Loader2 size={16} className="spin" />}
             {editing ? t('save') : t('create')}
           </button>
@@ -1611,6 +1638,11 @@ function QrShareModal({
           </button>
         </div>
 
+        {config.groupId && (
+          <p className="text-sm font-semibold w-full" style={{ color: 'var(--accent)' }}>
+            {t('groupSubNote')}
+          </p>
+        )}
         <AntiLeakGuide />
 
         <div className="w-full">
@@ -3029,6 +3061,7 @@ interface ConfigActions {
   onLogs: (config: AnyTlsConfig) => void;
   onToggle: (config: AnyTlsConfig) => void;
   onDelete: (config: AnyTlsConfig) => void;
+  onAddProtocol: (config: AnyTlsConfig) => void;
 }
 
 function ActionButtons({ config, actions }: { config: AnyTlsConfig; actions: ConfigActions }) {
@@ -3046,6 +3079,7 @@ function ActionButtons({ config, actions }: { config: AnyTlsConfig; actions: Con
     { key: 'share', label: t('shareSub'), icon: <Share2 size={16} />, onClick: () => actions.onShare(config) },
     { key: 'renew', label: t('renew'), icon: <CalendarClock size={16} />, onClick: () => actions.onRenew(config) },
     { key: 'edit', label: t('edit'), icon: <Pencil size={16} />, onClick: () => actions.onEdit(config) },
+    { key: 'add-protocol', label: t('addSecondProtocol'), icon: <Plus size={16} />, onClick: () => actions.onAddProtocol(config) },
     { key: 'logs', label: t('viewLogs'), icon: <ScrollText size={16} />, onClick: () => actions.onLogs(config) },
     {
       key: 'toggle',
@@ -3124,11 +3158,16 @@ function ConfigCard({
           <ShieldCheck size={21} />
         </span>
         <div className="min-w-0 flex-1">
-          <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>{config.remark}</h3>
+          <h3 className="font-bold truncate" style={{ fontSize: '1.02rem' }}>
+            {config.remark}
+            {config.groupId && (
+              <span className="badge badge-blue" style={{ marginInlineStart: 8 }}>{t('groupBadge')}</span>
+            )}
+          </h3>
           <p className="text-xs mono mt-0.5" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
             :{config.port}
             {config.protocol === 'hysteria2'
-              ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''}`
+              ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''} · ${config.certPinSha256 ? t('certPin') : t('certDomain')}`
               : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
@@ -3514,7 +3553,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.0';
+    : 'v1.1.1';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3630,6 +3669,15 @@ function Dashboard({
     onShare: (config) => setModal({ kind: 'qr', config }),
     onRenew: (config) => setModal({ kind: 'renew', config }),
     onEdit: (config) => setModal({ kind: 'edit', config }),
+    onAddProtocol: async (config) => {
+      try {
+        await api.addProtocol(config.id);
+        toast(t('addSecondProtocolDone'));
+        await onReload();
+      } catch (err) {
+        toast(errorMessage(err, t), 'error');
+      }
+    },
     onLogs: (config) => setModal({ kind: 'logs', config }),
     onToggle: async (config) => {
       try {
@@ -4054,7 +4102,7 @@ function Dashboard({
                       {config.port}
                       <span style={{ color: 'var(--muted)' }}>
                         {config.protocol === 'hysteria2'
-                          ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''}`
+                          ? ` · Hysteria2/UDP${config.sni ? ` · ${config.sni}` : ''} · ${config.certPinSha256 ? t('certPin') : t('certDomain')}`
                           : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
                       </span>
                     </td>
@@ -4544,11 +4592,15 @@ function SubPage({ token }: { token: string }) {
                 <div>
                   <span className="field-label">{t('subHost')}</span>
                   <p className="mono text-xs break-all" dir="ltr" style={{ textAlign: 'start' }}>
-                    {info.host}:{info.port}
+                    {info.host}
                     <span className="block" style={{ color: 'var(--muted)' }}>
-                      {info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'}
+                      {info.members && info.members.length > 1
+                        ? info.members
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .join(' · ')
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
-                    {info.sni ? (
+                    {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
                         {info.sni}
                       </span>
@@ -4584,6 +4636,32 @@ function SubPage({ token }: { token: string }) {
               />
             )}
 
+            {info.members && info.members.length > 1 && (
+              <div className="w-full">
+                <h2 className="text-base font-bold self-start mb-2">{t('subMembers')}</h2>
+                <div className="flex flex-col gap-2">
+                  {info.members.map((m) => (
+                    <div
+                      key={`${m.protocol}-${m.port}`}
+                      className="rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
+                      style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+                    >
+                      <span className="font-bold mono" dir="ltr">
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : 'AnyTLS · TCP'} :{m.port}
+                      </span>
+                      <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                        {formatBytes(m.trafficUsedBytes)}
+                        {m.certMode ? ` · ${m.certMode === 'pinSHA256' ? t('certPin') : t('certDomain')}` : ''}
+                      </span>
+                      <span className={`badge ${m.status === 'active' ? 'badge-green' : 'badge-red'}`} style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+                        {m.status === 'active' ? t('statusActive') : m.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>{t('groupSubNote')}</p>
+              </div>
+            )}
             <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>
             <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}>
               <Share2 size={16} />

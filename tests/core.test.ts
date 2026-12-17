@@ -694,8 +694,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.1.0 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.0');
+test('panel version is 1.1.1 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.1.1');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1223,4 +1223,72 @@ test('backup migration keeps legacy anytls and hysteria2 rows apart', () => {
 test('redact masks hysteria2 links', () => {
   const out = redactLogText('link hysteria2://secret123@host:8444/?sni=x#r end', []);
   assert.ok(!out.includes('secret123'));
+});
+
+// --- 1.1.1: multi-protocol group, conversion guard, hy2 log level ---
+import {
+  generateHiddifySingBoxMulti,
+  generateSingBoxFullMulti,
+  generateClashMulti,
+  directLinksFor,
+  groupMembers,
+  configGroupKey,
+  subscriptionGroupSummary,
+  stripAnsi,
+} from '../server/core';
+
+const groupParams = [
+  { host: 'api.example.com', protocol: 'anytls', port: 14464, password: 'x', remark: 'khodam.mobile', sni: 'www.amazon.com', sniList: ['www.amazon.com'] },
+  { host: 'api.example.com', protocol: 'hysteria2', port: 14464, password: 'x', remark: 'khodam.mobile', sni: 'api.example.com' },
+] as any[];
+
+test('1.1.1 group subscription carries AnyTLS and Hysteria2 side by side', () => {
+  const hiddify: any = generateHiddifySingBoxMulti(groupParams);
+  const types = hiddify.outbounds.map((o: any) => o.type);
+  assert.ok(types.includes('selector') && types.includes('anytls') && types.includes('hysteria2'));
+  const selector = hiddify.outbounds.find((o: any) => o.type === 'selector');
+  assert.deepEqual(selector.outbounds, ['khodam.mobile · AnyTLS', 'khodam.mobile · Hysteria2']);
+  assert.ok(!JSON.stringify(hiddify.outbounds).includes('dns-bootstrap'));
+  assert.equal(hiddify.route.final, 'proxy');
+  const full: any = generateSingBoxFullMulti(groupParams);
+  assert.ok(full.outbounds.some((o: any) => o.type === 'hysteria2'));
+  const clash = generateClashMulti(groupParams);
+  assert.match(clash, /type: anytls/);
+  assert.match(clash, /type: hysteria2/);
+  assert.match(clash, /khodam\.mobile · AnyTLS/);
+  assert.match(clash, /khodam\.mobile · Hysteria2/);
+  assert.match(clash, /type: select/);
+  const links = groupParams.flatMap((x) => directLinksFor(x));
+  assert.ok(links[0].startsWith('anytls://') && links[1].startsWith('hysteria2://'));
+  // Single member keeps the old shape (no selector).
+  const single: any = generateHiddifySingBoxMulti([groupParams[0]]);
+  assert.ok(!single.outbounds.some((o: any) => o.type === 'selector'));
+});
+
+test('1.1.1 groupMembers: same remark or groupId is one user, anytls first', () => {
+  const cfgs: any[] = [
+    { id: 'a', remark: 'khodam.mobile', protocol: 'hysteria2' },
+    { id: 'b', remark: 'khodam.mobile', protocol: 'anytls' },
+    { id: 'c', remark: 'other', protocol: 'anytls' },
+    { id: 'd', remark: 'renamed', protocol: 'hysteria2', groupId: 'b' },
+  ];
+  assert.deepEqual(groupMembers(cfgs, cfgs[0]).map((c) => c.id), ['b', 'a']);
+  assert.equal(configGroupKey(cfgs[3]), 'g:b');
+  const summary = subscriptionGroupSummary([
+    { status: 'active', expireAt: null, trafficLimitGB: 50, trafficUsedBytes: 100 },
+    { status: 'active', expireAt: null, trafficLimitGB: 50, trafficUsedBytes: 200 },
+  ] as any);
+  assert.equal(summary.trafficUsedBytes, 300);
+  assert.equal(summary.trafficLimitBytes, 100 * 1024 ** 3);
+  assert.equal(summary.status, 'active');
+});
+
+test('1.1.1 classifyLogLevel: hysteria2 INFO on stderr is not an error', () => {
+  const line = '2026-12-17T21:10:24Z\t\x1b[34mINFO\x1b[0m\tserver up and running\t{"listen": ":14464"}';
+  assert.equal(classifyLogLevel(line, 'error'), 'info');
+  assert.equal(classifyLogLevel('2026-12-17T21:10:24Z\tERROR\tbind failed', 'info'), 'error');
+  assert.equal(classifyLogLevel('WARN slow client', 'error'), 'warn');
+  assert.equal(stripAnsi(line).includes('\x1b'), false);
+  // Words containing INFO inside other text must not misclassify.
+  assert.equal(classifyLogLevel('plain stderr text', 'error'), 'error');
 });

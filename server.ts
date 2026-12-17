@@ -35,6 +35,7 @@ import {
   generateAnyTlsLink,
   generateDirectLink,
   generateHysteria2Link,
+  generateHiddifySingBoxMulti,
   buildHysteria2ServerYaml,
   normalizeProtocol,
   HYSTERIA_VERSION,
@@ -56,7 +57,14 @@ import {
   effectiveSniList,
   parseCoreVersion,
   classifyLogLevel,
+  stripAnsi,
   subscriptionSummary,
+  subscriptionGroupSummary,
+  groupMembers,
+  configGroupKey,
+  generateSingBoxFullMulti,
+  generateClashMulti,
+  directLinksFor,
   SNI_SCAN_CANDIDATES,
   SNI_SCAN_MAX_CANDIDATES,
   isPrivateOrReservedIp,
@@ -383,6 +391,26 @@ function normalizeData(data: AppData): boolean {
       );
       addAudit(data, 'config.sni-migrated', `${cfg.remark} port ${cfg.port} sni=${cfg.sni}`);
     }
+    // 1.1.1 migration: a Hysteria2 config converted from AnyTLS kept the
+    // camouflage SNI (e.g. www.amazon.com), which blocked the panel domain
+    // certificate and forced a self-signed pin. If the SNI is not the SSL
+    // domain and a rotation list survived, clear it so the domain cert is
+    // used on next start; the link then carries the real server_name.
+    if (
+      cfg.protocol === 'hysteria2' &&
+      cfg.sni &&
+      (d.ssl?.domain || '').trim() !== '' &&
+      cfg.sni !== (d.ssl?.domain || '').trim().toLowerCase()
+    ) {
+      console.warn(
+        `[Panel] Migration 1.1.1: Hysteria2 config "${cfg.remark}" leftover AnyTLS SNI "${cfg.sni}" cleared so the panel domain certificate can be used.`,
+      );
+      addAudit(data, 'config.hy2-sni-cleared', `${cfg.remark} port ${cfg.port}`);
+      cfg.sni = '';
+      cfg.sniList = [];
+      cfg.certPinSha256 = undefined;
+      changed = true;
+    }
     if (typeof cfg.insecure !== 'boolean') {
       cfg.insecure = true;
       changed = true;
@@ -398,6 +426,27 @@ function normalizeData(data: AppData): boolean {
     if (cfg.lastCounterBytes === undefined) {
       cfg.lastCounterBytes = null;
       changed = true;
+    }
+  }
+
+  // 1.1.1: same-remark configs are one multi-protocol user group. Stamp a
+  // shared groupId so renames keep the group (and its single subscription).
+  {
+    const byRemark = new Map<string, StoredConfig[]>();
+    for (const cfg of d.configs as StoredConfig[]) {
+      const key = String(cfg.remark || '').trim().toLowerCase();
+      if (!key) continue;
+      byRemark.set(key, [...(byRemark.get(key) || []), cfg]);
+    }
+    for (const members of byRemark.values()) {
+      if (members.length < 2) continue;
+      const gid = members.find((m) => m.groupId)?.groupId || members[0].id;
+      for (const m of members) {
+        if (m.groupId !== gid) {
+          m.groupId = gid;
+          changed = true;
+        }
+      }
     }
   }
 
@@ -601,6 +650,7 @@ type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
 interface ProcessInfo {
   configId: string;
   port: number;
+  protocol?: ConfigProtocol;
   process?: ChildProcess;
   pid?: number;
   status: 'running' | 'stopped' | 'failed';
@@ -841,13 +891,18 @@ function stopAnyTlsServer(configId: string): Promise<void> {
   });
 }
 
-async function waitPortFree(port: number, timeoutMs = 2500): Promise<boolean> {
+async function waitPortFree(
+  port: number,
+  timeoutMs = 2500,
+  protocol: ConfigProtocol = 'anytls',
+): Promise<boolean> {
+  const occupied = () => (protocol === 'hysteria2' ? isUdpPortOccupied(port) : isPortOccupied(port));
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (!(await isPortOccupied(port))) return true;
+    if (!(await occupied())) return true;
     await new Promise((r) => setTimeout(r, 150));
   }
-  return !(await isPortOccupied(port));
+  return !(await occupied());
 }
 
 
@@ -915,7 +970,7 @@ async function ensureHysteria2SelfSigned(
   return { cert, key, pin };
 }
 
-async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
+async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boolean> {
   const existing = activeProcesses.get(config.id);
   const keepAlive = existing?.keepAlive ?? true;
   const previousLogs = existing?.logs ?? [];
@@ -924,12 +979,13 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   // Stop our own process for this config first, then wait for the port.
   if (existing?.process) {
     await stopAnyTlsServer(config.id);
-    await waitPortFree(existing.port);
+    await waitPortFree(existing.port, 2500, normalizeProtocol(existing.protocol));
   }
 
   const info: ProcessInfo = {
     configId: config.id,
     port: config.port,
+    protocol: normalizeProtocol(config.protocol),
     status: 'stopped',
     error: '',
     logs: previousLogs,
@@ -939,6 +995,12 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     restartCount,
   };
   activeProcesses.set(config.id, info);
+  if (existing && restartCount > 0) {
+    addProcessLog(
+      config.id,
+      `Restart #${restartCount}${reason ? ` (${reason})` : ''}: ${normalizeProtocol(config.protocol)} on ${config.port}/${normalizeProtocol(config.protocol) === 'hysteria2' ? 'udp' : 'tcp'}`,
+    );
+  }
 
   if (config.status !== 'active') {
     return false;
@@ -982,10 +1044,22 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
       const domainCert = findDomainCert();
       let certFile: string;
       let keyFile: string;
-      if (domainCert && (!config.sni || config.sni === domainCert.domain)) {
+      if (domainCert) {
+        // Active panel domain cert always wins (1.1.1): a leftover AnyTLS
+        // camouflage SNI must not force a self-signed pin.
         certFile = domainCert.cert;
         keyFile = domainCert.key;
-        if (!config.sni) config.sni = domainCert.domain;
+        if (config.sni !== domainCert.domain) {
+          if (config.sni) {
+            addProcessLog(
+              config.id,
+              `Server name "${config.sni}" replaced by panel domain ${domainCert.domain} (domain certificate)`,
+            );
+          }
+          config.sni = domainCert.domain;
+          config.sniList = [domainCert.domain];
+          saveData(appData);
+        }
         if (config.certPinSha256) {
           config.certPinSha256 = undefined;
           saveData(appData);
@@ -1048,7 +1122,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     // "Listening" info lines never show up as errors in diagnostics.
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
-        const msg = maskSecret(rawLine.trim(), config.password);
+        const msg = maskSecret(stripAnsi(rawLine).trim(), config.password);
         if (!msg) continue;
         const seenVersion = parseCoreVersion(msg);
         if (seenVersion) observedCoreVersion = seenVersion;
@@ -1121,7 +1195,7 @@ async function syncAllAnyTlsProcesses(): Promise<void> {
     if (cfg.status === 'active' && !isExpired(cfg)) {
       activeIds.add(cfg.id);
       const existing = activeProcesses.get(cfg.id);
-      if (!existing || existing.status !== 'running' || existing.port !== cfg.port) {
+      if (!existing || existing.status !== 'running' || existing.port !== cfg.port || normalizeProtocol(existing.protocol) !== normalizeProtocol(cfg.protocol)) {
         await startAnyTlsServer(cfg);
       }
     } else {
@@ -1499,6 +1573,7 @@ function portConflict(
 
 function createStoredConfig(
   value: ReturnType<typeof validateConfigInput>,
+  groupId?: string,
 ): StoredConfig {
   const v = value.value;
   const now = new Date();
@@ -1520,6 +1595,7 @@ function createStoredConfig(
     notes: v.notes,
     tags: v.tags,
     subToken: crypto.randomBytes(24).toString('base64url'),
+    groupId,
     lastCounterBytes: null,
     trafficHistory: [],
   };
@@ -2937,6 +3013,20 @@ async function startServer() {
     }
   });
 
+  // 1.1.1 group resolution: an explicit groupId from "add second protocol",
+  // else a same-remark config joins that user's group (one subscription
+  // with every protocol side by side). Creating never replaces a config.
+  const resolveGroupId = (remark: string, requested: unknown): string | undefined => {
+    if (typeof requested === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(requested)) {
+      const member = appData.configs.find((c) => configGroupKey(c) === `g:${requested}` || c.id === requested);
+      if (member) return member.groupId || member.id;
+    }
+    const sameName = appData.configs.find(
+      (c) => c.remark.trim().toLowerCase() === remark.trim().toLowerCase(),
+    );
+    return sameName ? sameName.groupId || sameName.id : undefined;
+  };
+
   // -------------------------------------------------- Configs CRUD
   api.get('/configs', requireAuth, async (_req: Request, res: Response) => {
     await expireOverdueConfigs();
@@ -2965,13 +3055,81 @@ async function startServer() {
       res.status(409).json({ error: conflict, field: 'port' });
       return;
     }
-    const config = createStoredConfig(validated);
+    const groupId = resolveGroupId(validated.value.remark, (req.body || {}).groupId);
+    const config = createStoredConfig(validated, groupId);
+    if (groupId) {
+      for (const m of appData.configs) {
+        if (configGroupKey(m) === `g:${groupId}` || m.id === groupId) {
+          m.groupId = groupId;
+          // One subscription link for the whole group: the existing link
+          // now carries every protocol, nothing already shared breaks.
+          config.subToken = m.subToken;
+        }
+      }
+    }
     appData.configs.unshift(config);
-    addAudit(appData, 'config.create', `${config.remark} port ${config.port}`);
+    addAudit(
+      appData,
+      'config.create',
+      `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}`,
+    );
     saveData(appData);
     await nftAddConfigRules(config.port, normalizeProtocol(config.protocol));
     await startAnyTlsServer(config);
     res.json({ success: true, config: toAdminConfig(config) });
+  });
+
+  // Add the OTHER protocol to the same user group (1.1.1): the existing
+  // config keeps running untouched; the new one joins its subscription.
+  api.post('/configs/:id/add-protocol', requireAuth, async (req: Request, res: Response) => {
+    const base = appData.configs.find((c) => c.id === req.params.id);
+    if (!base) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const body = req.body || {};
+    const other: ConfigProtocol = normalizeProtocol(base.protocol) === 'hysteria2' ? 'anytls' : 'hysteria2';
+    const protocol: ConfigProtocol =
+      body.protocol === 'anytls' || body.protocol === 'hysteria2' ? body.protocol : other;
+    let port = typeof body.port === 'number' ? body.port : 0;
+    if (!port) {
+      port = 20000;
+      while (portConflict(port, undefined, protocol) && port < 65535) port++;
+    }
+    const validated = validateConfigInput({
+      remark: base.remark,
+      protocol,
+      port,
+      password: typeof body.password === 'string' && body.password ? body.password : base.password,
+      sni: protocol === 'hysteria2' ? '' : DEFAULT_SNI,
+      sniList: protocol === 'hysteria2' ? [] : [DEFAULT_SNI],
+      trafficLimitGB: base.trafficLimitGB,
+      expireDays: base.expireDays,
+      notes: base.notes,
+      tags: base.tags,
+      insecure: true,
+    });
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const conflict = portConflict(validated.value.port, undefined, protocol);
+    if (conflict) {
+      res.status(409).json({ error: conflict, field: 'port' });
+      return;
+    }
+    const groupId = base.groupId || base.id;
+    base.groupId = groupId;
+    const config = createStoredConfig(validated, groupId);
+    config.subToken = base.subToken;
+    // Same expiry moment as the base config, not a fresh period.
+    config.expireAt = base.expireAt;
+    appData.configs.unshift(config);
+    addAudit(appData, 'config.add-protocol', `${config.remark} +${protocol} port ${config.port} (group)`);
+    saveData(appData);
+    await nftAddConfigRules(config.port, protocol);
+    await startAnyTlsServer(config, 'second protocol added');
+    res.json({ success: true, config: toAdminConfig(config), group: groupMembers(appData.configs, config).map(toAdminConfig) });
   });
 
   // Bulk create must be registered before /api/configs/:id routes.
@@ -3139,13 +3297,34 @@ async function startServer() {
     const oldPort = cfg.port;
     const oldProtocol = normalizeProtocol(cfg.protocol);
     const protocolChanged = v.protocol !== oldProtocol;
+    const oldSniForConvert = cfg.sni;
+    if (protocolChanged && body.confirmProtocolChange !== true) {
+      res.status(409).json({
+        error:
+          `Changing the protocol converts THIS config from ${oldProtocol} to ${v.protocol}; ` +
+          `the ${oldProtocol} tunnel will stop and clients must re-import. ` +
+          'To keep both, cancel and use "Add second protocol" instead. ' +
+          'Resend with confirmProtocolChange=true to convert.',
+        field: 'protocol',
+        code: 'protocol-change-confirm',
+      });
+      return;
+    }
     const portChanged = v.port !== cfg.port || protocolChanged;
     const passwordChanged = v.password !== cfg.password;
     const expireDaysProvided = body.expireDays !== undefined && body.expireDays !== null;
 
     cfg.remark = v.remark;
     cfg.protocol = v.protocol;
-    if (protocolChanged) cfg.certPinSha256 = undefined;
+    if (protocolChanged) {
+      cfg.certPinSha256 = undefined;
+      // Converted to Hysteria2: the AnyTLS camouflage SNI/rotation must not
+      // survive (it blocks the panel domain certificate).
+      if (v.protocol === 'hysteria2' && v.sni === oldSniForConvert) {
+        v.sni = '';
+        v.sniList = [];
+      }
+    }
     cfg.port = v.port;
     cfg.password = v.password as string;
     cfg.sni = v.sni;
@@ -3166,7 +3345,11 @@ async function startServer() {
     if (cfg.status === 'expired' && !isExpired(cfg)) cfg.status = 'active';
     if (cfg.status === 'active' && isExpired(cfg)) cfg.status = 'expired';
 
-    addAudit(appData, 'config.update', `${cfg.remark} port ${cfg.port}`);
+    addAudit(
+      appData,
+      'config.update',
+      `${cfg.remark} port ${cfg.port}${protocolChanged ? ` protocol ${oldProtocol}->${v.protocol} (converted)` : ''}`,
+    );
     saveData(appData);
 
     if (portChanged) {
@@ -3179,7 +3362,10 @@ async function startServer() {
     if (cfg.status === 'active') {
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       if (portChanged || passwordChanged || processStatusFor(cfg) !== 'running') {
-        await startAnyTlsServer(cfg);
+        await startAnyTlsServer(
+          cfg,
+          protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
+        );
       }
     } else {
       await stopAnyTlsServer(cfg.id);
@@ -3251,7 +3437,8 @@ async function startServer() {
       res.status(404).json({ error: 'Configuration not found' });
       return;
     }
-    cfg.subToken = crypto.randomBytes(24).toString('base64url');
+    const token = crypto.randomBytes(24).toString('base64url');
+    for (const m of groupMembers(appData.configs, cfg)) m.subToken = token;
     addAudit(appData, 'config.rotate-sub', cfg.remark);
     saveData(appData);
     res.json({ success: true, subToken: cfg.subToken, subUrlPath: `/sub/${cfg.subToken}` });
@@ -3418,17 +3605,25 @@ async function startServer() {
     }
 
     const host = effectiveHost();
-    const params = {
+    // 1.1.1 group subscription: every protocol of this user side by side.
+    // Only active, unexpired members are emitted to clients; the summary
+    // still shows the whole group transparently.
+    const members = groupMembers(appData.configs, cfg);
+    const liveMembers = members.filter((m) => m.status === 'active' && !isExpired(m));
+    const emitMembers = liveMembers.length ? liveMembers : members;
+    const toParams = (m: StoredConfig) => ({
       host,
-      protocol: normalizeProtocol(cfg.protocol),
-      port: cfg.port,
-      password: cfg.password,
-      sni: cfg.sni,
-      sniList: cfg.sniList,
-      insecure: cfg.insecure,
-      remark: cfg.remark,
-      certPinSha256: cfg.certPinSha256,
-    };
+      protocol: normalizeProtocol(m.protocol),
+      port: m.port,
+      password: m.password,
+      sni: m.sni,
+      sniList: m.sniList,
+      insecure: m.insecure,
+      remark: m.remark,
+      certPinSha256: m.certPinSha256,
+    });
+    const paramsList = emitMembers.map(toParams);
+    const params = paramsList[0] || toParams(cfg);
     const format =
       typeof req.params.format === 'string'
         ? req.params.format
@@ -3436,53 +3631,39 @@ async function startServer() {
           ? req.query.format
           : 'json';
     const link = generateDirectLink(params);
+    const groupSummary = subscriptionGroupSummary(members);
 
-    // Headers Hiddify reads from a subscription response. They carry only
-    // display/usage metadata; Hiddify builds DNS/routing from its own
-    // settings, so the anti-leak guide in the panel is part of the output.
     const setSubHeaders = () => {
-      const totalBytes = cfg.trafficLimitGB > 0 ? Math.round(cfg.trafficLimitGB * 1024 ** 3) : 0;
-      const expireUnix = cfg.expireAt ? Math.floor(new Date(cfg.expireAt).getTime() / 1000) : 0;
+      const totalBytes = groupSummary.trafficLimitBytes ?? 0;
+      const expiries = members.map((m) => m.expireAt).filter(Boolean) as string[];
+      const expireUnix = expiries.length
+        ? Math.floor(new Date(expiries.sort()[0]).getTime() / 1000)
+        : 0;
       res.setHeader('profile-title', `base64:${Buffer.from(cfg.remark, 'utf-8').toString('base64')}`);
       res.setHeader(
         'subscription-userinfo',
-        `upload=0; download=${Math.max(0, Math.round(cfg.trafficUsedBytes))}; total=${totalBytes}; expire=${expireUnix}`,
+        `upload=0; download=${groupSummary.trafficUsedBytes}; total=${totalBytes}; expire=${expireUnix}`,
       );
       res.setHeader('profile-update-interval', '12');
       res.setHeader('support-url', `https://github.com/${GITHUB_FORK}`);
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    // Rotating SNI: one link per SNI so Hiddify can auto-select among them.
-    const rotationLinks =
-      params.protocol === 'hysteria2'
-        ? [link]
-        : effectiveSniList(params).map((sni) =>
-            generateAnyTlsLink({
-        ...params,
-        sni,
-              remark: effectiveSniList(params).length === 1 ? cfg.remark : `${cfg.remark} · ${sni}`,
-            }),
-          );
     if (format === 'anytls' || format === 'hysteria2' || format === 'direct') {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.send(rotationLinks.join('\n') + '\n');
+      const wanted =
+        format === 'direct' ? paramsList : paramsList.filter((x) => x.protocol === format);
+      res.send(wanted.flatMap((x) => directLinksFor(x)).join('\n') + '\n');
       return;
     }
     if (format === 'hiddify' || format === 'singbox') {
-      // 1.0.9 root fix: Hiddify drops the dns section on import, so its
-      // payload must not reference dns-bootstrap from the outbounds
-      // ("domain resolver not found: dns-bootstrap"). The singbox format
-      // stays the full config for manual paste / complete clients.
-      // Root fix (1.0.6): Hiddify builds without anytls:// URI parsing
-      // reject a base64 link list with "Unsupported scheme 'anytls'".
-      // Official Hiddify docs: a subscription may contain a sing-box JSON
-      // config, so serve the full anti-leak sing-box JSON with the
-      // subscription headers Hiddify reads. The anytls:// list stays
-      // available as format=anytls for clients that parse it.
       setSubHeaders();
-      res.json(format === 'hiddify' ? generateHiddifySingBox(params) : generateSingBoxFull(params));
+      res.json(
+        format === 'hiddify'
+          ? generateHiddifySingBoxMulti(paramsList)
+          : generateSingBoxFullMulti(paramsList),
+      );
       return;
     }
     if (format === 'singbox-outbound') {
@@ -3491,7 +3672,7 @@ async function startServer() {
     }
     if (format === 'clash') {
       res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
-      res.send(generateClash(params));
+      res.send(generateClashMulti(paramsList));
       return;
     }
     if (format !== 'json') {
@@ -3501,33 +3682,55 @@ async function startServer() {
       return;
     }
 
-    const summary = subscriptionSummary(cfg);
+    const summary = groupSummary;
     res.json({
       remark: cfg.remark,
       status: summary.status,
       trafficUsedBytes: summary.trafficUsedBytes,
-      trafficLimitGB: cfg.trafficLimitGB,
+      trafficLimitGB:
+        summary.trafficLimitBytes === null ? 0 : summary.trafficLimitBytes / 1024 ** 3,
       trafficLimitBytes: summary.trafficLimitBytes,
       trafficRemainingBytes: summary.trafficRemainingBytes,
       trafficPercent: summary.trafficPercent,
-      expireAt: cfg.expireAt,
+      expireAt: (members.map((m) => m.expireAt).filter(Boolean) as string[]).sort()[0] || null,
       daysRemaining: summary.daysRemaining,
       updatedAt: summary.updatedAt,
       host,
       protocol: params.protocol,
+      protocols: [...new Set(members.map((m) => normalizeProtocol(m.protocol)))],
       port: cfg.port,
       sni: cfg.sni,
       link,
+      links: paramsList.flatMap((x) => directLinksFor(x)),
+      members: members.map((m) => {
+        const ms = subscriptionSummary(m);
+        return {
+          remark: m.remark,
+          protocol: normalizeProtocol(m.protocol),
+          port: m.port,
+          status: ms.status,
+          trafficUsedBytes: ms.trafficUsedBytes,
+          trafficLimitBytes: ms.trafficLimitBytes,
+          expireAt: m.expireAt,
+          sni: normalizeProtocol(m.protocol) === 'hysteria2' ? m.sni || '' : effectiveSni(m.sni),
+          certMode:
+            normalizeProtocol(m.protocol) === 'hysteria2'
+              ? m.certPinSha256
+                ? 'pinSHA256'
+                : 'domain'
+              : undefined,
+        };
+      }),
       formats: {
         hiddify: `/api/sub/${cfg.subToken}/hiddify`,
         anytls: `/api/sub/${cfg.subToken}/anytls`,
         hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
-        direct: `/api/sub/${cfg.subToken}/${params.protocol}`,
+        direct: `/api/sub/${cfg.subToken}/direct`,
         singbox: `/api/sub/${cfg.subToken}/singbox`,
         clash: `/api/sub/${cfg.subToken}/clash`,
       },
       antiLeakNote:
-        'The Hiddify subscription returns a full sing-box JSON config (some Hiddify builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
+        'The Hiddify subscription returns a full sing-box JSON config with every protocol of this user side by side (some Hiddify builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
     });
   };
   app.get('/api/sub/:token/:format', handleSubscription);
@@ -3801,7 +4004,14 @@ async function startServer() {
         pid: activeProcesses.get(c.id)?.pid ?? null,
         listening: processChecks[i].isListening,
         sni: normalizeProtocol(c.protocol) === 'hysteria2' ? c.sni || '' : effectiveSni(c.sni),
-        insecure: true,
+        insecure:
+          normalizeProtocol(c.protocol) === 'hysteria2' ? Boolean(c.certPinSha256) : true,
+        certMode:
+          normalizeProtocol(c.protocol) === 'hysteria2'
+            ? c.certPinSha256
+              ? 'pinSHA256'
+              : 'domain'
+            : undefined,
         uptimeSeconds: (() => {
           const startedAt = activeProcesses.get(c.id)?.startedAt;
           return startedAt ? Math.max(0, Math.round((Date.now() - new Date(startedAt).getTime()) / 1000)) : null;
