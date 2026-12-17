@@ -41,8 +41,8 @@
     "lint": "tsc --noEmit",
     "preview": "vite preview",
     "start": "node dist/server.cjs",
-    "test": "tsx --test tests/core.test.ts tests/profiles.test.ts tests/tls-center.test.ts tests/tuic.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/profiles.test.ts tests/tls-center.test.ts tests/tuic.test.ts tests/shadowtls.test.ts"
   },
   "type": "module",
-  "version": "1.2.1"
+  "version": "1.2.2"
 }

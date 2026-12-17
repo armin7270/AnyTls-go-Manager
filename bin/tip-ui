@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.2.1"
+TIP_UI_VERSION="1.2.2"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"

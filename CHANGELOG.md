@@ -1,5 +1,20 @@
 # Changelog — تغییرات
 
+## 1.2.2 — 2026-12-18
+
+- **ShadowTLS v3 engine on the sing-box core**, under the same single
+  user profile: selectable in create/edit/bulk forms and "add protocol
+  to this user"; strict v3 relays a real site's TLS handshake
+  (handshake destination picked from the Reality SNI catalog/scan,
+  default www.microsoft.com) and carries Shadowsocks 2022 inside with
+  a separate automatic inner key on a loopback-only inbound.
+- nftables TCP accounting, traffic cap with cut-off, and expiry work
+  like every other protocol. Outputs: `shadowtls://` link, the grouped
+  one-profile Hiddify subscription (Shadowsocks outbound detouring
+  through ShadowTLS; AnyTLS stays selector default), sing-box and
+  Mihomo/Clash (shadow-tls plugin v3), and the subscription page.
+  Diagnostic report and logs stay secret-free. Panel name stays TipUI.
+
 ## 1.2.1 — 2026-12-18
 
 - **TUIC engine on the sing-box core**, under the same single user

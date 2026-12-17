@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls';
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';

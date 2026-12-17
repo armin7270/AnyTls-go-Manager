@@ -1,10 +1,10 @@
 # TipsTopNetwork TipUI
 
-پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
-Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, SSH
+Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, ShadowTLS, SSH
 and Hysteria2 under one user profile and one subscription. The AnyTLS core
 is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
@@ -343,6 +343,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.2
+
+موتور **ShadowTLS v3** روی هسته sing-box آمد: دست‌دهی TLS سایت واقعی (مقصد از کاتالوگ/اسکن SNI، پیش‌فرض www.microsoft.com) بازپخش می‌شود و داخلش Shadowsocks 2022 با کلید جدا و خودکار روی inbound فقط-لوکال است؛ زیر همان پروفایل واحد کاربر، با شمارش و سقف و انقضا و خروجی اشتراک واحد Hiddify و sing-box و Mihomo.
 
 ## نسخه 1.2.1
 

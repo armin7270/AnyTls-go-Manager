@@ -1,0 +1,72 @@
+// ShadowTLS v3 (1.2.2) on sing-box, under the same single user profile.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PANEL_VERSION, normalizeProtocol, isSingBoxProtocol, isUdpProtocol,
+  protocolLabel, validateConfigInput, generateShadowTlsLink, generateDirectLink,
+  buildSingBoxServerConfig, singBoxOutbounds, generateHiddifySingBoxMulti,
+  generateClashMulti, parseNftCountersByKey, redactLogText, type LinkParams,
+} from '../server/core.ts';
+
+const INNER = Buffer.alloc(16, 7).toString('base64');
+const params: LinkParams = {
+  host: '203.0.113.10', protocol: 'shadowtls', port: 20800,
+  password: 'outer-pass-123', shadowtlsInnerKey: INNER,
+  sni: 'www.microsoft.com', remark: 'khodam.mobile',
+};
+
+test('1.2.2 shadowtls identity and input', () => {
+  assert.equal(PANEL_VERSION, '1.2.2');
+  assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
+  assert.equal(isSingBoxProtocol('shadowtls'), true);
+  assert.equal(isUdpProtocol('shadowtls'), false);
+  assert.equal(protocolLabel('shadowtls'), 'ShadowTLS');
+  const ok = validateConfigInput({ remark: 'u', protocol: 'shadowtls', port: 20800, password: 'outer-pass-123', sni: 'www.apple.com' });
+  assert.equal(ok.ok, true);
+  if (ok.ok) assert.equal(ok.value.sni, 'www.apple.com');
+  const def = validateConfigInput({ remark: 'u', protocol: 'shadowtls', port: 20800, password: 'outer-pass-123' });
+  assert.equal(def.ok, true);
+  if (def.ok) assert.equal(def.value.sni, 'www.microsoft.com');
+});
+
+test('1.2.2 shadowtls server config: v3 strict, detour to loopback SS2022', () => {
+  const cfg: any = buildSingBoxServerConfig({
+    protocol: 'shadowtls', port: 20800, password: params.password,
+    shadowtlsInnerKey: INNER, shadowtlsInnerPort: 30800, handshakeServer: 'www.microsoft.com',
+  });
+  assert.equal(cfg.inbounds[0].type, 'shadowtls');
+  assert.equal(cfg.inbounds[0].version, 3);
+  assert.equal(cfg.inbounds[0].strict_mode, true);
+  assert.equal(cfg.inbounds[0].handshake.server, 'www.microsoft.com');
+  assert.equal(cfg.inbounds[0].detour, 'shadowtls-ss-in');
+  assert.equal(cfg.inbounds[1].listen, '127.0.0.1');
+  assert.equal(cfg.inbounds[1].method, '2022-blake3-aes-128-gcm');
+});
+
+test('1.2.2 shadowtls outputs: link, sing-box pair, Hiddify selector, Mihomo plugin', () => {
+  const link = generateShadowTlsLink(params);
+  assert.match(link, /^shadowtls:\/\//);
+  assert.match(link, /version=3/);
+  assert.equal(generateDirectLink(params), link);
+  const outs: any[] = singBoxOutbounds(params, { tagBase: 'u · ShadowTLS', includeDirect: false });
+  assert.equal(outs[0].type, 'shadowsocks');
+  assert.equal(outs[0].detour, 'u · ShadowTLS-shadowtls');
+  assert.equal(outs[1].type, 'shadowtls');
+  assert.equal(outs[1].version, 3);
+  assert.equal(outs[1].tls.server_name, 'www.microsoft.com');
+  const hiddify: any = generateHiddifySingBoxMulti([
+    { ...params, protocol: 'anytls', port: 20000, sni: 'cloudflare.com' }, params,
+  ]);
+  const selector = hiddify.outbounds.find((o: any) => o.type === 'selector');
+  assert.match(selector.default, /AnyTLS/);
+  assert.ok(selector.outbounds.some((t: string) => t.includes('ShadowTLS')));
+  const clash = generateClashMulti([params]);
+  assert.match(clash, /plugin: shadow-tls/);
+  assert.match(clash, /version: 3/);
+});
+
+test('1.2.2 shadowtls nft counters and redaction', () => {
+  const totals = parseNftCountersByKey('counter stls_in_20800 { packets 1 bytes 100 } counter stls_out_20800 { packets 1 bytes 250 }');
+  assert.equal(totals['shadowtls:20800'], 350);
+  assert.ok(!redactLogText(generateShadowTlsLink(params), [params.password, INNER]).includes('outer-pass-123'));
+});

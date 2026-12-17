@@ -462,6 +462,11 @@ function normalizeData(data: AppData): boolean {
       const cc = normalizeTuicCongestion(cfg.tuicCongestion);
       if (cfg.tuicCongestion !== cc) { cfg.tuicCongestion = cc; changed = true; }
     }
+    if (cfg.protocol === 'shadowtls') {
+      if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) { cfg.shadowtlsInnerKey = generateSs2022Key(); changed = true; }
+      if (!cfg.shadowtlsInnerPort) { cfg.shadowtlsInnerPort = 30000 + (parseInt(cfg.id.replace(/\D/g,'').slice(-4) || '0',10) % 20000); changed = true; }
+      if (!cfg.sni) { cfg.sni = 'www.microsoft.com'; cfg.sniList=[cfg.sni]; changed=true; }
+    }
     if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
       cfg.trafficUsedBytes = 0;
       changed = true;
@@ -628,6 +633,7 @@ function knownSecrets(): string[] {
     if (cfg.subToken) secrets.push(cfg.subToken);
     if (cfg.obfsPassword) secrets.push(cfg.obfsPassword);
     if (cfg.tuicUuid) secrets.push(cfg.tuicUuid);
+    if (cfg.shadowtlsInnerKey) secrets.push(cfg.shadowtlsInnerKey);
     if (cfg.realityPrivateKey) secrets.push(cfg.realityPrivateKey);
   }
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
@@ -1359,15 +1365,21 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       if (protocol === 'tuic' && !isValidUuid(config.tuicUuid)) {
         config.tuicUuid = crypto.randomUUID(); saveData(appData);
       }
+      if (protocol === 'shadowtls') {
+        if (!isValidSs2022Key(config.shadowtlsInnerKey || '')) config.shadowtlsInnerKey = generateSs2022Key();
+        if (!config.shadowtlsInnerPort) config.shadowtlsInnerPort = 30000 + (config.port % 20000);
+        if (!config.sni) config.sni = 'www.microsoft.com';
+        saveData(appData);
+      }
       const dir = path.join(DATA_DIR, 'sing-box');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const cfgPath = path.join(dir, `${config.id}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildSingBoxServerConfig({
         protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
-        uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion),
+        uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion), shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort, handshakeServer: config.sni,
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
-      addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : protocol === 'tuic' ? `/udp sni=${serverName} alpn=h3 congestion=${normalizeTuicCongestion(config.tuicCongestion)}` : ' tcp+udp'}`);
+      addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : protocol === 'tuic' ? `/udp sni=${serverName} alpn=h3 congestion=${normalizeTuicCongestion(config.tuicCongestion)}` : protocol === 'shadowtls' ? ` handshake=${config.sni} version=3` : ' tcp+udp'}`);
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
     } else {
       addProcessLog(config.id, `Starting: ${binaryPath} -l 0.0.0.0:${config.port} -p ******`);
@@ -1401,7 +1413,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
     // "Listening" info lines never show up as errors in diagnostics.
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
-        const msg = maskSecret(maskSecret(maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || ''), config.realityPrivateKey || ''), config.tuicUuid || '');
+        const msg = maskSecret(maskSecret(maskSecret(maskSecret(maskSecret(stripAnsi(rawLine).trim(), config.password), config.obfsPassword || ''), config.realityPrivateKey || ''), config.tuicUuid || ''), config.shadowtlsInnerKey || '');
         if (!msg) continue;
         if (protocol === 'anytls') {
           const seenVersion = parseCoreVersion(msg);
@@ -1596,7 +1608,7 @@ async function nftExistingCounterKeys(): Promise<Set<string>> {
   } catch {}
   return keys;
 }
-const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol === 'vless-ws' ? 'vws' : protocol === 'vless-grpc' ? 'vgrpc' : protocol);
+const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol === 'vless-ws' ? 'vws' : protocol === 'vless-grpc' ? 'vgrpc' : protocol === 'shadowtls' ? 'stls' : protocol);
 
 async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   const hopping = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port;
@@ -1948,6 +1960,8 @@ function createStoredConfig(
     ...(v.protocol === 'vless' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
     tuicUuid: v.protocol === 'tuic' ? v.tuicUuid || crypto.randomUUID() : undefined,
     tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
+    shadowtlsInnerKey: v.protocol === 'shadowtls' ? generateSs2022Key() : undefined,
+    shadowtlsInnerPort: v.protocol === 'shadowtls' ? 30000 + (v.port % 20000) : undefined,
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     lastCounterBytes: null,
@@ -3558,9 +3572,9 @@ async function startServer() {
     }
     const body = req.body || {};
     const existingProtocols = new Set(groupMembers(appData.configs, base).map((m) => normalizeProtocol(m.protocol)));
-    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'ssh', 'hysteria2', 'tuic'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
+    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic'].includes(body.protocol) ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls'].includes(body.protocol) ? body.protocol : other;
     // Reality rotation: top the profile up to at least 3 dests.
     if (protocol === 'vless' && body.rotation === true) {
       const members = groupMembers(appData.configs, base);
@@ -3851,7 +3865,7 @@ async function startServer() {
       cfg.certPinSha256 = undefined;
       // Converted to Hysteria2: the AnyTLS camouflage SNI/rotation must not
       // survive (it blocks the panel domain certificate).
-      if (v.protocol !== 'anytls' && v.protocol !== 'vless' && v.sni === oldSniForConvert) {
+      if (v.protocol !== 'anytls' && v.protocol !== 'vless' && v.protocol !== 'shadowtls' && v.sni === oldSniForConvert) {
         v.sni = '';
         v.sniList = [];
       }
@@ -3881,6 +3895,7 @@ async function startServer() {
     const tuicChanged = v.protocol === 'tuic' && (v.tuicUuid !== cfg.tuicUuid || v.tuicCongestion !== normalizeTuicCongestion(cfg.tuicCongestion));
     cfg.tuicUuid = v.protocol === 'tuic' ? v.tuicUuid || cfg.tuicUuid || crypto.randomUUID() : undefined;
     cfg.tuicCongestion = v.protocol === 'tuic' ? v.tuicCongestion : undefined;
+    if (v.protocol === 'shadowtls') { if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) cfg.shadowtlsInnerKey = generateSs2022Key(); if (!cfg.shadowtlsInnerPort) cfg.shadowtlsInnerPort = 30000 + (v.port % 20000); if (!cfg.sni && !v.sni) { v.sni='www.microsoft.com'; v.sniList=[v.sni]; } } else { cfg.shadowtlsInnerKey = undefined; cfg.shadowtlsInnerPort = undefined; }
     if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
     if (expireDaysProvided) {
       cfg.expireDays = v.expireDays;
@@ -4189,6 +4204,7 @@ async function startServer() {
       grpcServiceName: m.grpcServiceName,
       uuid: m.tuicUuid,
       congestionControl: normalizeTuicCongestion(m.tuicCongestion),
+      shadowtlsInnerKey: m.shadowtlsInnerKey,
       certDomain: tls ? tls.certDomain : undefined,
       };
     };
@@ -4220,7 +4236,7 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'direct'].includes(format)) {
+    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'direct'].includes(format)) {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
@@ -4300,6 +4316,7 @@ async function startServer() {
         anytls: `/api/sub/${cfg.subToken}/anytls`,
         hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
         tuic: `/api/sub/${cfg.subToken}/tuic`,
+        shadowtls: `/api/sub/${cfg.subToken}/shadowtls`,
         ssh: `/api/sub/${cfg.subToken}/ssh`,
         vless: `/api/sub/${cfg.subToken}/vless`,
         direct: `/api/sub/${cfg.subToken}/direct`,
