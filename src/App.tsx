@@ -88,12 +88,14 @@ import {
   generateSingBoxJson,
   trafficPercent,
   SNI_PRESETS,
+  REALITY_SNI_PRESETS,
   SNI_SCAN_CANDIDATES,
   rankSniCandidates,
   sniLatencyBand,
   type SniProbe,
   type SniRank,
   DEFAULT_SNI,
+  DEFAULT_REALITY_SNI,
   effectiveSni,
 } from './lib/formatters';
 import { makeT, type Lang, type TFunction } from './lib/i18n';
@@ -446,12 +448,14 @@ function SniField({
   sniList,
   setSniList,
   error,
+  presets,
 }: {
   sni: string;
   setSni: (value: string) => void;
   sniList?: string[];
   setSniList?: (value: string[]) => void;
   error?: string;
+  presets?: readonly string[];
 }) {
   const { t, toast } = useUi();
   type ScanState = 'queued' | 'testing' | 'done';
@@ -532,7 +536,7 @@ function SniField({
         <span className="text-xs" style={{ color: 'var(--muted)' }}>
           {t('sniPresets')}:
         </span>
-        {SNI_PRESETS.map((d) => (
+        {(presets || SNI_PRESETS).map((d) => (
           <button
             key={d}
             type="button"
@@ -1063,7 +1067,7 @@ function ProtocolField({
   return (
     <div className="flex flex-col gap-2">
       <Field label={t('fieldProtocol')}>
-        <div className="flex gap-2" role="radiogroup" aria-label={t('fieldProtocol')}>
+        <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t('fieldProtocol')}>
           <button
             type="button"
             role="radio"
@@ -1091,6 +1095,15 @@ function ProtocolField({
           >
             {t('protocolSsh')}
           </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'vless'}
+            className={`tab-btn flex-1 ${protocol === 'vless' ? 'active' : ''}`}
+            onClick={() => setProtocol('vless')}
+          >
+            {t('protocolVless')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1098,6 +1111,9 @@ function ProtocolField({
       )}
       {protocol === 'ssh' && (
         <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolSshNote')}</p>
+      )}
+      {protocol === 'vless' && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolVlessNote')}</p>
       )}
     </div>
   );
@@ -1253,7 +1269,7 @@ function ConfigFormModal({
     if (!password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
-    if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
+    if ((protocol === 'anytls' || protocol === 'vless') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length) return;
 
@@ -1264,7 +1280,7 @@ function ConfigFormModal({
       password,
       // Hysteria2 has no user-chosen SNI: the panel certificate domain
       // (or the self-signed pin) is set by the server.
-      sni: protocol === 'anytls' ? sni.trim().toLowerCase() : '',
+      sni: protocol === 'anytls' || protocol === 'vless' ? sni.trim().toLowerCase() : '',
       sniList:
         protocol === 'anytls'
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1326,6 +1342,10 @@ function ConfigFormModal({
             // it on switch (also when editing) so the domain cert is used.
             if (p === 'hysteria2' && (editing?.protocol ?? 'anytls') !== 'hysteria2') setSni('');
             if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
+            if (p === 'vless') {
+              if (!sni || sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI);
+              if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
+            }
           }}
         />
         {converting && (
@@ -1367,7 +1387,7 @@ function ConfigFormModal({
           <Field label={t('fieldPassword')} error={errors.password}>
             <span className="flex gap-2">
               <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
-              <button type="button" className="btn btn-sm" onClick={() => setPassword(generateRandomPassword())}>
+              <button type="button" className="btn btn-sm" onClick={() => setPassword(protocol === 'vless' ? crypto.randomUUID() : generateRandomPassword())}>
                 <Dices size={15} />
                 {t('generatePassword')}
               </button>
@@ -1378,7 +1398,7 @@ function ConfigFormModal({
           ) : protocol === 'ssh' ? (
             <SshField username={editing?.sshUsername} />
           ) : (
-            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
+            <SniField sni={sni} setSni={setSni} sniList={protocol === 'vless' ? undefined : sniList} setSniList={protocol === 'vless' ? undefined : setSniList} error={errors.sni} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} />
           )}
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
@@ -1459,7 +1479,7 @@ function BulkCreateModal({
     const countNum = Number(count);
     if (!Number.isInteger(countNum) || countNum < 1 || countNum > 500) return setError(t('errBulkCount'));
     if (!prefix.trim()) return setError(t('errBulkPrefix'));
-    if (protocol === 'anytls' && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
+    if ((protocol === 'anytls' || protocol === 'vless') && !HOSTNAME_RE.test(sni.trim())) return setError(t('errSni'));
     const startPortNum = startPort.trim() ? Number(startPort) : undefined;
     if (startPortNum !== undefined && (!Number.isInteger(startPortNum) || startPortNum < 1 || startPortNum > 65535))
       return setError(t('errPort'));
@@ -1472,7 +1492,7 @@ function BulkCreateModal({
         ...(startPortNum !== undefined ? { startPort: startPortNum } : {}),
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
-        sni: protocol === 'anytls' ? sni.trim().toLowerCase() : '',
+        sni: protocol === 'anytls' || protocol === 'vless' ? sni.trim().toLowerCase() : '',
         sniList:
           protocol === 'anytls'
             ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1514,7 +1534,7 @@ function BulkCreateModal({
             {t('templateUnlimited')}
           </button>
         </div>
-        <ProtocolField protocol={protocol} setProtocol={setProtocol} />
+        <ProtocolField protocol={protocol} setProtocol={(p) => { setProtocol(p); if (p === 'vless' && sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI); if (p === 'anytls' && sni === DEFAULT_REALITY_SNI) setSni(DEFAULT_SNI); }} />
         <div className="grid sm:grid-cols-2 gap-4">
           <Field label={t('bulkCount')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} />
@@ -1745,7 +1765,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -3311,6 +3331,8 @@ function ConfigCard({
               ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
               : config.protocol === 'ssh'
                 ? ` · SSH/TCP · ${config.sshUsername || ''}`
+                : config.protocol === 'vless'
+                  ? ` · VLESS Reality/TCP · ${config.sni || ''}`
                 : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
           </p>
           <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
@@ -3374,7 +3396,7 @@ function ConfigCard({
               onClick={() => actions.onAddProtocol(config, proto)}
             >
               <Plus size={16} />
-              {proto === 'ssh' ? t('addSshProtocol') : t('addSecondProtocol')}
+              {proto === 'ssh' ? t('addSshProtocol') : proto === 'vless' ? t('addVlessProtocol') : t('addSecondProtocol')}
             </button>
           ))}
         </div>
@@ -3711,7 +3733,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.5';
+    : 'v1.1.6';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4194,7 +4216,7 @@ function Dashboard({
                   selected={selected.has(config.id)}
                   onSelect={toggleSelect}
                   actions={actions}
-                  missingProtocols={(['anytls', 'hysteria2', 'ssh'] as ConfigProtocol[]).filter(
+                  missingProtocols={(['anytls', 'vless', 'ssh', 'hysteria2'] as ConfigProtocol[]).filter(
                     (proto) =>
                       !configs.some(
                         (c) =>
@@ -4272,6 +4294,8 @@ function Dashboard({
                           ? ` · Hysteria2/UDP · ${config.certPinSha256 ? t('certPin') : `${t('certDomain')}${config.sni ? `: ${config.sni}` : ''}`}`
                           : config.protocol === 'ssh'
                             ? ` · SSH/TCP · ${config.sshUsername || ''}`
+                            : config.protocol === 'vless'
+                              ? ` · VLESS Reality/TCP · ${config.sni || ''}`
                             : ` · AnyTLS · SNI ${effectiveSni(config.sni)}`}
                       </span>
                     </td>
@@ -4765,9 +4789,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -4816,7 +4840,7 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}

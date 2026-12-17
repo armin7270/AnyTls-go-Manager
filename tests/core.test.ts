@@ -14,6 +14,15 @@ import {
   buildHysteria2ServerYaml,
   buildSshdConfig,
   generateSshLink,
+  generateVlessRealityLink,
+  buildXrayRealityServerConfig,
+  generateRealityKeyPair,
+  generateRealityShortId,
+  isValidUuid,
+  XRAY_VERSION,
+  DEFAULT_REALITY_SNI,
+  generateHiddifySingBoxMulti,
+  generateClashMulti,
   normalizeProtocol,
   parseNftCountersByKey,
   generateSingBox,
@@ -704,7 +713,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.5');
+  assert.equal(PANEL_VERSION, '1.1.6');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1239,9 +1248,7 @@ test('redact masks hysteria2 links', () => {
 
 // --- 1.1.1: multi-protocol group, conversion guard, hy2 log level ---
 import {
-  generateHiddifySingBoxMulti,
   generateSingBoxFullMulti,
-  generateClashMulti,
   directLinksFor,
   groupMembers,
   configGroupKey,
@@ -1465,4 +1472,54 @@ test('1.1.5 validation: ssh needs no sni and ignores hy2 options', () => {
   assert.ok(v.ok && v.value.protocol === 'ssh' && v.value.sni === '' && v.value.sniList.length === 0 && !v.value.obfsEnabled && !v.value.portHopping);
   assert.equal(normalizeProtocol('ssh'), 'ssh');
   assert.equal(validateConfigInput({ remark: 's', protocol: 'tuic', port: 22022 }).ok, false);
+});
+
+test('1.1.6 vless reality: keys, link, server config, group outputs', () => {
+  assert.equal(XRAY_VERSION, 'v26.11.9');
+  assert.equal(DEFAULT_REALITY_SNI, 'www.microsoft.com');
+  const keys = generateRealityKeyPair();
+  assert.match(keys.privateKey, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(keys.publicKey, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(keys.privateKey, keys.publicKey);
+  assert.match(generateRealityShortId(), /^[0-9a-f]{8}$/);
+  const uuid = crypto.randomUUID();
+  assert.ok(isValidUuid(uuid)); assert.ok(!isValidUuid('not-a-uuid'));
+  const vless = { host: 'api.example.com', protocol: 'vless' as const, port: 24443, password: uuid, remark: 'u', sni: 'www.microsoft.com', realityPublicKey: keys.publicKey, realityShortId: '0123456789abcdef' };
+  const link = generateVlessRealityLink(vless);
+  assert.ok(link.startsWith(`vless://${uuid}@api.example.com:24443?`));
+  for (const part of ['encryption=none','flow=xtls-rprx-vision','security=reality','sni=www.microsoft.com','fp=chrome',`pbk=${keys.publicKey}`,'sid=0123456789abcdef','type=tcp']) assert.ok(link.includes(part), part);
+  assert.equal(generateDirectLink(vless), link);
+  const serverCfg: any = buildXrayRealityServerConfig({ port: 24443, uuid, sni: 'www.microsoft.com', privateKey: keys.privateKey, shortId: '0123456789abcdef' });
+  const inbound = serverCfg.inbounds[0];
+  assert.equal(inbound.protocol, 'vless'); assert.equal(inbound.port, 24443);
+  assert.equal(inbound.settings.clients[0].id, uuid);
+  assert.equal(inbound.settings.clients[0].flow, 'xtls-rprx-vision');
+  assert.equal(inbound.streamSettings.security, 'reality');
+  assert.equal(inbound.streamSettings.realitySettings.dest, 'www.microsoft.com:443');
+  assert.deepEqual(inbound.streamSettings.realitySettings.serverNames, ['www.microsoft.com']);
+  const out: any = generateSingBox(vless);
+  assert.equal(out.type, 'vless'); assert.equal(out.uuid, uuid); assert.equal(out.flow, 'xtls-rprx-vision');
+  assert.equal(out.tls.reality.public_key, keys.publicKey);
+  assert.equal(out.tls.utls.fingerprint, 'chrome');
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'any-secret-123', remark: 'u', sni: 'cloudflare.com' };
+  const ssh = { host: 'api.example.com', protocol: 'ssh' as const, port: 22022, password: 'ssh-secret-123', remark: 'u', sshUsername: 'tip-ab12' };
+  const hy2 = { host: 'api.example.com', protocol: 'hysteria2' as const, port: 46437, password: 'hy-secret-123', remark: 'u', sni: 'api.example.com' };
+  const group: any = generateHiddifySingBoxMulti([hy2, ssh, vless, any]);
+  const selector = group.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  for (const tag of ['u · AnyTLS','u · VLESS Reality','u · SSH','u · Hysteria2']) assert.ok(selector.outbounds.includes(tag), tag);
+  assert.ok(!JSON.stringify(group.outbounds).includes('dns-bootstrap'));
+  const clash = generateClashMulti([any, vless]);
+  assert.match(clash, /type: vless/); assert.match(clash, /reality-opts/); assert.match(clash, new RegExp(keys.publicKey.replace(/[-]/g, '\\-')));
+  const counters = parseNftCountersByKey('table inet anytls_panel { counter vless_in_24443 { packets 1 bytes 200 } counter vless_out_24443 { packets 1 bytes 100 } }');
+  assert.equal(counters['vless:24443'], 300);
+  assert.ok(!redactLogText(`link ${link}`, []).includes(uuid));
+});
+
+test('1.1.6 validation: vless uuid + reality sni defaults', () => {
+  const v = validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443 });
+  assert.ok(v.ok && v.value.protocol === 'vless' && v.value.sni === 'www.microsoft.com' && v.value.sniList.length === 0);
+  assert.equal(validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443, password: 'not-uuid' }).ok, false);
+  assert.ok(validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443, password: crypto.randomUUID(), sni: 'www.apple.com' }).ok);
+  assert.equal(normalizeProtocol('vless'), 'vless');
 });

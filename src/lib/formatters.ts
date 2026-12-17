@@ -25,6 +25,8 @@ export function trafficPercent(usedBytes: number, limitGB: number): number | nul
 /** Clean SNI presets from the original upstream panel; SNI is required. */
 export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
 export const DEFAULT_SNI: string = SNI_PRESETS[0];
+export const REALITY_SNI_PRESETS = ['www.microsoft.com', 'www.apple.com', 'www.amazon.com', 'dl.google.com'] as const;
+export const DEFAULT_REALITY_SNI: string = REALITY_SNI_PRESETS[0];
 
 /** SNI scan candidates (mirrors server/core.ts SNI_SCAN_CANDIDATES). */
 export const SNI_SCAN_CANDIDATES: string[] = [
@@ -142,6 +144,12 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   if (config.protocol === 'ssh') {
     return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
   }
+  if (config.protocol === 'vless') {
+    const q = new URLSearchParams({ encryption: 'none', flow: 'xtls-rprx-vision', security: 'reality', sni: config.sni || DEFAULT_REALITY_SNI, fp: 'chrome', type: 'tcp' });
+    if (config.realityPublicKey) q.set('pbk', config.realityPublicKey);
+    if (config.realityShortId) q.set('sid', config.realityShortId);
+    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();
     if (config.sni) query.set('sni', config.sni);
@@ -215,9 +223,26 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
     ],
     outbounds: (() => {
       if (config.protocol === 'ssh') {
-    return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent(config.password)}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
-  }
-  if (config.protocol === 'hysteria2') {
+        return [
+          { type: 'ssh', tag: 'proxy', server: cleanHost, server_port: config.port,
+            user: config.sshUsername || 'tip-tunnel', password: config.password,
+            ...(config.sshHostKey ? { host_key: [config.sshHostKey] } : {}),
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'vless') {
+        return [
+          { type: 'vless', tag: 'proxy', server: cleanHost, server_port: config.port,
+            uuid: config.password, flow: 'xtls-rprx-vision',
+            tls: { enabled: true, server_name: config.sni || DEFAULT_REALITY_SNI,
+              utls: { enabled: true, fingerprint: 'chrome' },
+              reality: { enabled: true, public_key: config.realityPublicKey || '', short_id: config.realityShortId || '' } },
+            domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
+          { type: 'direct', tag: 'direct' },
+        ];
+      }
+      if (config.protocol === 'hysteria2') {
         return [
           {
             type: 'hysteria2',
@@ -351,7 +376,9 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     'proxies:',
   ];
   const isHy2 = config.protocol === 'hysteria2';
-  const sniList = isHy2 ? [config.sni || ''] : effectiveSniList(config);
+  const isVless = config.protocol === 'vless';
+  const isSsh = config.protocol === 'ssh';
+  const sniList = isHy2 || isVless || isSsh ? [config.sni || ''] : effectiveSniList(config);
   const proxyNames = sniList.map((sni) => (sniList.length === 1 ? config.remark : `${config.remark} · ${sni}`));
   if (isHy2) {
     lines.push(
@@ -373,7 +400,27 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       '    udp: true',
     );
   }
-  (isHy2 ? [] : sniList).forEach((sni, i) => {
+  if (isVless) {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: vless',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      `    uuid: ${yamlQuote(config.password)}`, '    network: tcp', '    tls: true', '    udp: true',
+      '    flow: xtls-rprx-vision',
+      `    servername: ${yamlQuote(config.sni || DEFAULT_REALITY_SNI)}`,
+      '    client-fingerprint: chrome', '    reality-opts:',
+      `      public-key: ${yamlQuote(config.realityPublicKey || '')}`,
+      `      short-id: ${yamlQuote(config.realityShortId || '')}`,
+    );
+  }
+  if (isSsh) {
+    lines.push(
+      `  - name: ${yamlQuote(config.remark)}`, '    type: ssh',
+      `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
+      `    username: ${yamlQuote(config.sshUsername || 'tip-tunnel')}`,
+      `    password: ${yamlQuote(config.password)}`, '    udp: false',
+    );
+  }
+  (isHy2 || isVless || isSsh ? [] : sniList).forEach((sni, i) => {
     lines.push(
       `  - name: ${yamlQuote(proxyNames[i])}`,
       '    type: anytls',

@@ -108,6 +108,8 @@ case "$UNAME_M" in
         # SHA-256 of hysteria-linux-amd64 v2.14.1 (official HyNetworks/hysteria
         # release app/v2.14.1, verified 2026-12-18).
         HYSTERIA_SHA256="365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"
+        XRAY_ASSET="Xray-linux-64.zip"
+        XRAY_SHA256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
         ;;
     aarch64|arm64)
         ARCH="arm64"
@@ -116,6 +118,8 @@ case "$UNAME_M" in
         EXPECTED_SHA256="88cb762c3c8eb56b46a2d8d6feab9c0858655192143fc164874229499246a956"
         # SHA-256 of hysteria-linux-arm64 v2.14.1 (official release app/v2.14.1).
         HYSTERIA_SHA256="01dc94b66fbe0b59e8ccfcc9884bf86436f705aa85d5ad91b41e4392edc2ac18"
+        XRAY_ASSET="Xray-linux-arm64-v8a.zip"
+        XRAY_SHA256="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
         ;;
     *)
         echo -e "${RED}[Error] Unsupported CPU architecture: ${UNAME_M}${NC}"
@@ -345,6 +349,39 @@ else
         echo -e "${YELLOW}[Warning] Hysteria2 download failed; keeping the existing /usr/local/bin/hysteria.${NC}"
     else
         echo -e "${YELLOW}[Warning] Hysteria2 download failed; AnyTLS still works, Hysteria2 configs need the binary. Re-run the update to retry.${NC}"
+    fi
+fi
+
+# Xray core (1.1.6, VLESS Reality): official XTLS/Xray-core release zip,
+# pinned + checksum-verified. Failed download keeps any existing binary.
+XRAY_TAG="v26.11.9"
+XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_TAG}/${XRAY_ASSET}"
+echo "Downloading Xray core ${XRAY_TAG} for linux/${ARCH}..."
+echo "Source: ${XRAY_URL}"
+if curl -fsSL "$XRAY_URL" -o /tmp/xray-prebuilt.zip; then
+    echo "Verifying Xray SHA-256 checksum..."
+    if ! echo "${XRAY_SHA256}  /tmp/xray-prebuilt.zip" | sha256sum -c -; then
+        echo -e "${RED}[Error] SHA-256 checksum mismatch for ${XRAY_ASSET} ${XRAY_TAG}!${NC}"
+        rm -f /tmp/xray-prebuilt.zip
+        exit 1
+    fi
+    rm -rf /tmp/xray-extract && mkdir -p /tmp/xray-extract
+    unzip -o -q /tmp/xray-prebuilt.zip xray geoip.dat geosite.dat -d /tmp/xray-extract
+    if [ -f /usr/local/bin/xray ]; then
+        cp -a /usr/local/bin/xray "/usr/local/bin/xray.bak-$(date +%Y%m%d%H%M%S)"
+    fi
+    mv -f /tmp/xray-extract/xray /usr/local/bin/xray
+    chmod +x /usr/local/bin/xray
+    mkdir -p /usr/local/share/xray
+    mv -f /tmp/xray-extract/geoip.dat /tmp/xray-extract/geosite.dat /usr/local/share/xray/ 2>/dev/null || true
+    rm -rf /tmp/xray-extract /tmp/xray-prebuilt.zip
+    echo -e "${GREEN}Official Xray ${XRAY_TAG} (${ARCH}) installed to /usr/local/bin/xray${NC}"
+else
+    rm -f /tmp/xray-prebuilt.zip
+    if [ -x /usr/local/bin/xray ]; then
+        echo -e "${YELLOW}[Warning] Xray download failed; keeping the existing /usr/local/bin/xray.${NC}"
+    else
+        echo -e "${YELLOW}[Warning] Xray download failed; VLESS Reality configs need the binary. Re-run the update to retry.${NC}"
     fi
 fi
 

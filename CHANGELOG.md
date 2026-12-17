@@ -1,5 +1,19 @@
 # Changelog — تغییرات
 
+## 1.1.6 — 2026-12-18
+
+- Xray core (official XTLS/Xray-core v26.11.9, zip SHA-256 pinned in
+  install.sh for amd64/arm64) with VLESS Reality (TCP): per-user Xray
+  process/TCP port, UUID client, X25519 Reality keys + shortId generated
+  securely, clean destination SNI presets (default www.microsoft.com)
+  with the honest scan, xtls-rprx-vision flow, nftables counting and
+  traffic-cap stop like the other engines. Outputs: vless:// reality
+  link, ONE group Hiddify profile beside AnyTLS (selector default),
+  Hysteria2 and SSH, sing-box vless outbound with uTLS/Reality, Mihomo
+  vless reality-opts, subscription page, tip-ui Xray status and
+  diagnostic report without secrets. Next: WebSocket, gRPC and VMess on
+  the same Xray core, step by step.
+
 ## 1.1.5 — 2026-12-18
 
 - SSH engine (TCP): dedicated sshd per config on its own TCP port

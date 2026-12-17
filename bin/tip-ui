@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.1.5"
+TIP_UI_VERSION="1.1.6"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -568,7 +568,7 @@ restart_tunnels() {
   local main_pid kids=""
   main_pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value 2>/dev/null || echo 0)"
   if [ -n "$main_pid" ] && [ "$main_pid" != "0" ]; then
-    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true) $(pgrep -P "$main_pid" -x hysteria 2>/dev/null || true) $(pgrep -P "$main_pid" -x sshd 2>/dev/null || true)"
+    kids="$(pgrep -P "$main_pid" -x anytls-server 2>/dev/null || true) $(pgrep -P "$main_pid" -x hysteria 2>/dev/null || true) $(pgrep -P "$main_pid" -x sshd 2>/dev/null || true) $(pgrep -P "$main_pid" -x xray 2>/dev/null || true)"
   fi
   kids="$(echo "$kids" | tr -s " " | sed "s/^ //;s/ $//")"
   if [ -z "$kids" ]; then
@@ -589,17 +589,18 @@ show_status() {
   echo " - SSL: $(effective_ssl_domain) [$(effective_ssl_status)]"
   echo " - AnyTLS core: $(command -v anytls-server >/dev/null 2>&1 && echo installed || echo missing)"
   echo " - Hysteria2 core: $(hysteria version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo missing)"
+  echo " - Xray core: $(xray version 2>/dev/null | head -1 || echo missing)"
   echo " - SSH engine (sshd): $([ -x /usr/sbin/sshd ] && /usr/sbin/sshd -V 2>&1 | head -1 || echo missing)"
   echo " - SSH tunnel accounts (no shell):"; cfg_node sshusers 2>/dev/null | sed 's/^/   /' || true
   echo ""
   systemctl status "$SERVICE_NAME" --no-pager -l 2>/dev/null | head -20 || true
   echo ""
   echo -e "${BOLD}$(fa_en "پورت‌های در حال گوش‌دادن" "Listening ports"):${NC}"
-  ss -lntp 2>/dev/null | grep -E "anytls|sshd|node|:$(panel_port) " || true
+  ss -lntp 2>/dev/null | grep -E "anytls|sshd|xray|node|:$(panel_port) " || true
   ss -lnup 2>/dev/null | grep -E "hysteria" || echo "-"
   echo ""
   echo -e "${BOLD}$(fa_en "پروسس‌ها (رمز ماسک شده)" "Processes (passwords masked)"):${NC}"
-  ps aux 2>/dev/null | grep -E "anytls-server|hysteria|sshd|dist/server.cjs" | grep -v grep \
+  ps aux 2>/dev/null | grep -E "anytls-server|hysteria|sshd|xray|dist/server.cjs" | grep -v grep \
     | sed -E 's/(-p )[^ ]+/\1******/g' || echo "-"
   pause
 }

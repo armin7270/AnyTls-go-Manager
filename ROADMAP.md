@@ -131,8 +131,10 @@ Engines one by one: 1) Hysteria2, 2) TUIC, 3) SSH (no shell),
   Mihomo و اشتراک Hiddify، tip-ui). ⏳ تست روی سرور/گوشی آرمین مانده.
 - قدم ۲ SSH: 🔄 1.1.5 ساخته شد (sshd جدا برای هر کاربر، حساب بدون شل،
   شمارش nftables روی TCP، اشتراک گروهی یک پروفایل واحد)؛ تست سرور/گوشی مانده.
-- قدم بعدی خانواده Xray قدم‌به‌قدم: اول VLESS Reality، بعد WebSocket و
-  gRPC و VMess روی همان هسته. TUIC و AmneziaWG بعد از آن‌ها.
+- قدم ۳ خانواده Xray: 🔄 1.1.6 هسته Xray رسمی v26.11.9 با VLESS Reality
+  ساخته شد (UUID و کلید Reality هر کاربر، شمارش nftables، اشتراک گروهی
+  یک پروفایل واحد)؛ تست سرور/گوشی مانده. قدم بعدی WebSocket و gRPC و
+  VMess روی همان هسته، قدم‌به‌قدم. TUIC و AmneziaWG بعد از آن‌ها.
 
 ## 🌱 شاخه ۷ — آینده / Branch 7 — future
 

@@ -315,6 +315,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
+## نسخه 1.1.6
+
+هسته Xray رسمی (XTLS/Xray-core نسخه v26.11.9 با SHA-256 در نصب‌کننده) با VLESS Reality روی TCP اضافه شد: هر کاربر پروسس و پورت TCP جدا با UUID خودش، کلیدهای Reality و shortId امن خودکار، مقصد SNI تمیز با پیش‌فرض www.microsoft.com و اسکن صادقانه، flow از نوع xtls-rprx-vision، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 و SSH در همان یک پروفایل واحد Hiddify با خروجی sing-box و Mihomo و لینک vless. قدم بعدی WebSocket و gRPC و VMess روی همان هسته Xray است، قدم‌به‌قدم.
+
 ## نسخه 1.1.5
 
 موتور SSH (TCP) اضافه شد: برای هر کانفیگ یک sshd جدا روی پورت TCP خودش (جدا از SSH مدیریتی سرور)، حساب تونل بدون شل با قفل‌های امن (فقط فوروارد SOCKS، بدون TTY و فوروارد معکوس)، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 در همان یک پروفایل واحد Hiddify با خروجی sing-box و Mihomo و لینک ssh. نصب‌کننده openssh-server را نصب می‌کند و پورت TCP کانفیگ باید در فایروال سرور و ارائه‌دهنده باز باشد. صادقانه: SSH روی TCP است و گیر UDP ایران را ندارد، ولی UDP را رد نمی‌کند. قدم بعدی خانواده Xray قدم‌به‌قدم است: اول VLESS Reality، بعد WebSocket و gRPC و VMess.
