@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.3';
+export const PANEL_VERSION = '1.0.4';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -164,6 +164,10 @@ export interface AppData {
   panelPort: number;
   isStandalone?: boolean;
   publicHost: string;
+  /** Optional secret web base path, e.g. '/my-panel' ('' = panel at root). */
+  panelBasePath?: string;
+  /** Domain HTTPS state managed via Caddy (or certbot fallback). */
+  ssl?: SslState;
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -172,6 +176,156 @@ export interface AppData {
   auditLog: AuditEntry[];
   /** One-time data migrations already applied, e.g. '1.0.2-sni-insecure'. */
   migrations?: string[];
+}
+
+
+export type SslProvider = 'caddy' | 'cloudflare' | 'certbot' | 'acme-ip';
+export type SslStatus = 'none' | 'pending' | 'active' | 'error';
+
+export interface SslState {
+  domain: string;
+  provider: SslProvider;
+  status: SslStatus;
+  /** ISO date the current certificate expires, when known. */
+  expiresAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export const EMPTY_SSL: SslState = {
+  domain: '',
+  provider: 'caddy',
+  status: 'none',
+  expiresAt: null,
+  lastError: null,
+  updatedAt: '',
+};
+
+/** The one unified update one-liner (README, panel and tip-ui menu). */
+export const UPDATE_COMMAND =
+  'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh';
+
+/**
+ * Validates a domain for Let's Encrypt: a real FQDN (has a dot), not an IP,
+ * not localhost, no scheme/port/path. Returns normalized lowercase domain.
+ */
+export function validateSslDomain(value: unknown): ValidationResult<string> {
+  if (typeof value !== 'string') return fail('Domain is required', 'domain');
+  const domain: string = value.trim().toLowerCase().replace(/\.$/, '');
+  if (!domain) return fail('Domain is required', 'domain');
+  if (domain.includes('://') || domain.includes('/') || domain.includes(':') || domain.includes('*')) {
+    return fail('Enter the domain only, without https://, port or path', 'domain');
+  }
+  if (isValidIpv4(domain as unknown) || isValidIpv6(domain as unknown)) {
+    return fail('That is an IP address, not a domain. Use a domain for HTTPS, or the IP-certificate option in the tip-ui menu.', 'domain');
+  }
+  if (!domain.includes('.') || domain === 'localhost' || domain.endsWith('.local') || domain.endsWith('.internal')) {
+    return fail('Domain must be a public domain like panel.example.com', 'domain');
+  }
+  if (!isValidHostname(domain)) return fail('Domain is not a valid hostname', 'domain');
+  const tld = domain.split('.').pop() || '';
+  if (!/^[a-z]{2,}$/.test(tld)) return fail('Domain ending (TLD) looks invalid', 'domain');
+  return { ok: true, value: domain };
+}
+
+/** Normalizes a web base path: '' or '/segment' (single segment, URL-safe). */
+export function normalizeBasePath(value: unknown): ValidationResult<string> {
+  if (value === undefined || value === null) return { ok: true, value: '' };
+  if (typeof value !== 'string') return fail('Base path must be a string', 'panelBasePath');
+  const trimmed = value.trim().replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.length < 3 || trimmed.length > 48) {
+    return fail('Base path must be 3 to 48 characters', 'panelBasePath');
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(trimmed)) {
+    return fail('Base path may only contain letters, digits, - and _ (no slashes)', 'panelBasePath');
+  }
+  const reserved = ['api', 'sub', 'assets', 'login', 'admin', 'static'];
+  if (reserved.includes(trimmed.toLowerCase())) {
+    return fail(`Base path "${trimmed}" is reserved`, 'panelBasePath');
+  }
+  return { ok: true, value: `/${trimmed}` };
+}
+
+/** Managed Caddy site block: panel + /sub on https://domain, auto-renewed. */
+export function buildCaddyfile(domain: string, panelPort: number, certPaths?: { cert: string; key: string }): string {
+  const tls = certPaths ? `\n\ttls ${certPaths.cert} ${certPaths.key}` : '';
+  return [
+    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui). Do not edit by hand;',
+    '# use the panel Settings > Domain & HTTPS or the tip-ui menu instead.',
+    `${domain} {${tls}`,
+    '\tencode gzip',
+    `\treverse_proxy 127.0.0.1:${panelPort} {`,
+    '\t\theader_up X-Forwarded-Proto {scheme}',
+    '\t}',
+    '}',
+    '',
+  ].join('\n');
+}
+
+/** Nginx fallback site (used only when Caddy cannot be installed). */
+export function buildNginxSite(domain: string, panelPort: number): string {
+  return [
+    '# Managed by TipsTopNetwork AnyTLS Panel (tip-ui).',
+    'server {',
+    '\tlisten 80;',
+    `\tserver_name ${domain};`,
+    '\tlocation / {',
+    `\t\tproxy_pass http://127.0.0.1:${panelPort};`,
+    '\t\tproxy_set_header Host $host;',
+    '\t\tproxy_set_header X-Real-IP $remote_addr;',
+    '\t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '\t\tproxy_set_header X-Forwarded-Proto $scheme;',
+    '\t}',
+    '}',
+    '',
+  ].join('\n');
+}
+
+/** Parses `openssl x509 -noout -enddate` output into an ISO string. */
+export function parseCertEndDate(opensslOutput: string): string | null {
+  const m = String(opensslOutput || '').match(/notAfter=(.+)/);
+  if (!m) return null;
+  const d = new Date(m[1].trim());
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+export function sslDaysLeft(expiresAt: string | null | undefined, now: Date = new Date()): number | null {
+  if (!expiresAt) return null;
+  const t = new Date(expiresAt).getTime();
+  if (Number.isNaN(t)) return null;
+  return Math.floor((t - now.getTime()) / 86400000);
+}
+
+/** Compares dotted versions: -1 a<b, 0 equal, 1 a>b. Non-numeric parts = 0. */
+export function compareVersions(a: string, b: string): number {
+  const pa = String(a || '').replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/** Sanitizes a persisted ssl object from disk/backup (never throws). */
+export function normalizeSslState(raw: unknown): SslState {
+  if (!isPlainObject(raw)) return { ...EMPTY_SSL };
+  const domainCheck = validateSslDomain((raw as any).domain);
+  const provider = ['caddy', 'cloudflare', 'certbot', 'acme-ip'].includes((raw as any).provider)
+    ? (raw as any).provider
+    : 'caddy';
+  const status = ['none', 'pending', 'active', 'error'].includes((raw as any).status)
+    ? (raw as any).status
+    : 'none';
+  return {
+    domain: domainCheck.ok ? domainCheck.value : '',
+    provider,
+    status: domainCheck.ok ? status : 'none',
+    expiresAt: typeof (raw as any).expiresAt === 'string' ? (raw as any).expiresAt : null,
+    lastError: typeof (raw as any).lastError === 'string' ? (raw as any).lastError.slice(0, 500) : null,
+    updatedAt: typeof (raw as any).updatedAt === 'string' ? (raw as any).updatedAt : '',
+  };
 }
 
 // Single-shape result type (instead of a discriminated union) so it works
@@ -1102,6 +1256,8 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       panelPort,
       isStandalone: (data as any).isStandalone === true,
       publicHost,
+      panelBasePath: normalizeBasePath((data as any).panelBasePath).value || '',
+      ssl: normalizeSslState((data as any).ssl),
       settings,
       configs,
       auditLog,

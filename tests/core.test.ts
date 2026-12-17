@@ -30,6 +30,16 @@ import {
   rankSniCandidates,
   sniLatencyBand,
   isPrivateOrReservedIp,
+  validateSslDomain,
+  normalizeBasePath,
+  normalizeSslState,
+  buildCaddyfile,
+  buildNginxSite,
+  parseCertEndDate,
+  sslDaysLeft,
+  compareVersions,
+  UPDATE_COMMAND,
+  PANEL_VERSION,
   effectiveSniList,
   type LogEntry,
 } from '../server/core';
@@ -654,4 +664,85 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
   const single: any = generateSingBoxFull({ ...params, sniList: ['zoom.us'] });
   assert.equal(single.outbounds[0].type, 'anytls');
   assert.equal(single.outbounds[0].tag, 'proxy');
+});
+
+// --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
+
+test('panel version is 1.0.4 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.4');
+  assert.equal(
+    UPDATE_COMMAND,
+    'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
+  );
+});
+
+test('validateSslDomain accepts FQDN, rejects IP/scheme/localhost', () => {
+  assert.deepEqual(validateSslDomain('Panel.Example.COM'), { ok: true, value: 'panel.example.com' });
+  for (const bad of ['203.0.113.10', 'https://panel.example.com', 'panel.example.com:443',
+    'panel.example.com/path', 'localhost', 'panel.local', 'example', '*.example.com', '', 'a b.com']) {
+    assert.equal(validateSslDomain(bad).ok, false, bad);
+  }
+});
+
+test('normalizeBasePath: empty, valid, reserved, invalid', () => {
+  assert.equal(normalizeBasePath('').value, '');
+  assert.equal(normalizeBasePath(undefined).value, '');
+  assert.equal(normalizeBasePath('my-panel').value, '/my-panel');
+  assert.equal(normalizeBasePath('/my-panel/').value, '/my-panel');
+  for (const bad of ['ab', 'api', 'sub', 'a/b', 'a b', 'x'.repeat(49)]) {
+    assert.equal(normalizeBasePath(bad).ok, false, bad);
+  }
+});
+
+test('buildCaddyfile proxies panel port; cert paths only when given', () => {
+  const auto = buildCaddyfile('panel.example.com', 3000);
+  assert.match(auto, /^panel\.example\.com \{/m);
+  assert.match(auto, /reverse_proxy 127\.0\.0\.1:3000/);
+  assert.ok(!auto.includes('tls /'));
+  const cf = buildCaddyfile('panel.example.com', 8080, { cert: '/c/fullchain.pem', key: '/c/privkey.pem' });
+  assert.match(cf, /tls \/c\/fullchain\.pem \/c\/privkey\.pem/);
+  assert.match(cf, /reverse_proxy 127\.0\.0\.1:8080/);
+  const nginx = buildNginxSite('panel.example.com', 3000);
+  assert.match(nginx, /server_name panel\.example\.com;/);
+  assert.match(nginx, /proxy_pass http:\/\/127\.0\.0\.1:3000;/);
+});
+
+test('cert expiry parsing and days left', () => {
+  assert.equal(parseCertEndDate('notAfter=Jan 15 12:00:00 2027 GMT'), '2027-01-15T12:00:00.000Z');
+  assert.equal(parseCertEndDate('garbage'), null);
+  assert.equal(sslDaysLeft('2027-01-15T00:00:00.000Z', new Date('2027-01-05T00:00:00.000Z')), 10);
+  assert.equal(sslDaysLeft(null), null);
+});
+
+test('compareVersions orders panel versions', () => {
+  assert.equal(compareVersions('1.0.4', '1.0.3'), 1);
+  assert.equal(compareVersions('1.0.3', '1.0.4'), -1);
+  assert.equal(compareVersions('v1.0.4', '1.0.4'), 0);
+  assert.equal(compareVersions('1.1.0', '1.0.9'), 1);
+});
+
+test('normalizeSslState sanitizes persisted state', () => {
+  assert.equal(normalizeSslState(null).status, 'none');
+  const ok = normalizeSslState({ domain: 'Panel.Example.com', provider: 'cloudflare', status: 'active', expiresAt: '2027-01-01', lastError: null, updatedAt: 'x' });
+  assert.equal(ok.domain, 'panel.example.com');
+  assert.equal(ok.provider, 'cloudflare');
+  const bad = normalizeSslState({ domain: 'not a domain', provider: 'evil', status: 'active' });
+  assert.equal(bad.domain, '');
+  assert.equal(bad.status, 'none');
+  assert.equal(bad.provider, 'caddy');
+});
+
+test('validateBackup preserves panelBasePath and ssl, defaults legacy data', () => {
+  const base = {
+    admin: { username: 'admin', passwordHash: 'h', salt: 's', passwordAlgo: 'scrypt', mustChangePassword: false },
+    serverIp: '203.0.113.10', panelPort: 3000, publicHost: 'panel.example.com', configs: [], auditLog: [],
+  };
+  const withSsl = validateBackup({ ...base, panelBasePath: '/secret-panel', ssl: { domain: 'panel.example.com', provider: 'caddy', status: 'active', expiresAt: null, lastError: null, updatedAt: '' } });
+  assert.equal(withSsl.ok, true);
+  assert.equal(withSsl.value.panelBasePath, '/secret-panel');
+  assert.equal(withSsl.value.ssl?.domain, 'panel.example.com');
+  const legacy = validateBackup(base);
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.value.panelBasePath, '');
+  assert.equal(legacy.value.ssl?.status, 'none');
 });

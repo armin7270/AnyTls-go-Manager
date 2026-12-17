@@ -14,10 +14,13 @@ Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go
 ## نصب سریع (اوبونتو) — Quick Install (Ubuntu 22.04 / 24.04)
 
 ```bash
-git clone https://github.com/armin7270/AnyTls-go-Manager.git /opt/anytls-panel
-cd /opt/anytls-panel
-chmod +x install.sh bin/anytls
-sudo ./install.sh
+curl -fsSL https://raw.githubusercontent.com/armin7270/AnyTls-go-Manager/main/install.sh | bash
+```
+
+یا با کلون تازه (همان دستور آپدیت): / Or with a fresh clone (same as update):
+
+```bash
+rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh
 ```
 
 نصب‌کننده این کارها را انجام می‌دهد:
@@ -26,14 +29,14 @@ sudo ./install.sh
 - دانلود anytls-go **v0.0.13** (آخرین ریلیز رسمی) و بررسی **SHA-256** آن؛ در صورت عدم تطابق، نصب متوقف می‌شود. باینری قبلی قبل از جایگزینی بکاپ گرفته می‌شود (`/usr/local/bin/anytls-server.bak-<timestamp>`)
 - ساخت رمز ادمین (حداقل ۱۰ کاراکتر یا تولید خودکار ۱۶ کاراکتری) با هش **scrypt** و تغییر اجباری در اولین ورود
 - حفظ داده موجود هنگام نصب مجدد (داده هرگز بدون بکاپ پاک نمی‌شود)
-- راه‌اندازی سرویس systemd و CLI با دستور `anytls`
+- راه‌اندازی سرویس systemd و منوی ترمینال با دستور **`tip-ui`** (فارسی پیش‌فرض؛ `anytls` فقط alias فرعی است)
 
 The installer sets up Node.js 20, `nftables` (for real traffic accounting),
 downloads anytls-go **v0.0.13** (latest official release) and verifies its
 **SHA-256** — a mismatch aborts the install. The previous binary is backed up
 before replacement. The admin password (min. 10 chars, or auto-generated) is
 stored as a **scrypt** hash and must be changed on first login. Existing data
-is preserved on reinstall. A systemd service and the `anytls` CLI are installed.
+is preserved on reinstall. A systemd service and the **`tip-ui`** terminal menu are installed (`anytls` remains a secondary alias).
 
 > اگر از ZIP نصب می‌کنید، آن را روی سرور باز کنید و `./install.sh` را اجرا کنید.
 > ZIP را فقط از داخل پنل (با ورود ادمین) دانلود کنید.
@@ -43,15 +46,26 @@ is preserved on reinstall. A systemd service and the `anytls` CLI are installed.
 
 ## آپدیت و بازگشت — Update & Rollback
 
-- از داخل پنل: بخش آپدیت، آخرین ریلیز anytls-go و آخرین وضعیت فورک را نشان می‌دهد و با تأیید شما آپدیت را با بکاپ خودکار داده و کد در `/opt/anytls-panel-backups/<timestamp>` اعمال می‌کند (فقط نصب standalone).
-- از ترمینال: `anytls` ← گزینه **Update** (با بکاپ)، **Backup** و **Rollback** (بازگشت دستی به بکاپ قبلی؛ داده فقط با تأیید جداگانه برگردانده می‌شود).
-- از نسخه قدیمی روی همان سرور: سرور را از نو نسازید و پنل قبلی را پاک نکنید. اول بکاپ بگیرید (`anytls` ← **Backup** یا کپی `/opt/anytls-panel/data`)، بعد روی همان سرور آپدیت/نصب کنید؛ نصب‌کننده داده موجود در `/opt/anytls-panel/data/config.json` را حفظ و پیش از جایگزینی در `/opt/anytls-panel-backups` بکاپ می‌گیرد.
+- **دستور آپدیت یک‌خطی (در همه‌جا همین است):**
 
-- In the panel: the update section checks the latest anytls-go release and
-  fork state, and applies updates (standalone only) with an automatic backup
-  of data + code under `/opt/anytls-panel-backups/<timestamp>`.
-- In the terminal: `anytls` → **Update** (with backup), **Backup**, and
-  **Rollback** (manual restore; data is only restored with separate confirmation).
+```bash
+rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh
+```
+
+- ضدخطا: اگر `install.sh` داخل `/opt/anytls-panel` اجرا شود یا با `curl | bash` بیاید، خودش کلون تازه فورک را می‌گیرد و از آن نصب می‌کند؛ هرگز کد قدیمی داخل `/opt` را به‌عنوان آپدیت نصب نمی‌کند و اگر کلون ناموفق شود با دستور درست متوقف می‌شود و پنل فعلی دست نخورده می‌ماند. نصب نسخه قدیمی‌تر از نسخه نصب‌شده هم رد می‌شود. آخر نصب، نسخه نصب‌شده چاپ و با نسخه سورس راستی‌آزمایی می‌شود و اگر عوض نشده باشد هشدار روشن می‌آید.
+- از داخل پنل: تنظیمات ← به‌روزرسانی، آخرین نسخه پنل و هسته را نشان می‌دهد و با تأیید شما آپدیت را با بکاپ خودکار و کلون تازه اعمال می‌کند (فقط نصب standalone).
+- از ترمینال: `tip-ui` ← گزینه ۲ (آپدیت، با بکاپ)، ۲۵ (بکاپ) و ۵ (بازگشت به بکاپ قبلی؛ داده فقط با تأیید جداگانه برگردانده می‌شود).
+- از نسخه قدیمی روی همان سرور: سرور را از نو نسازید و پنل قبلی را پاک نکنید؛ داده موجود حفظ و پیش از جایگزینی در `/opt/anytls-panel-backups` بکاپ می‌شود.
+
+- **The one update one-liner (same everywhere):** see the bash block above.
+- Anti-error: running `install.sh` inside `/opt/anytls-panel` or via
+  `curl | bash` clones the fork fresh and installs from the clone; it never
+  reinstalls the old code as an update, aborts with the correct command if
+  the clone fails (current panel untouched), refuses downgrades, and prints
+  + verifies the installed version at the end (clear warning if unchanged).
+- In the panel: Settings → Updates shows latest panel/core versions and
+  applies updates (standalone only) with automatic backup + fresh clone.
+- In the terminal: `tip-ui` → option 2 (update), 25 (backup), 5 (rollback).
 
 ## ضدنشست و Hiddify — Anti-Leak & Hiddify
 
@@ -152,26 +166,76 @@ formats, and its token can be rotated.
 
 ## دامنه و HTTPS — Domain & HTTPS
 
-در تنظیمات پنل، **publicHost** را روی دامنه یا IP عمومی بگذارید تا لینک‌ها و
-اشتراک‌ها با همان ساخته شوند (خالی = شناسایی خودکار IP). برای HTTPS، پنل را
-پشت reverse proxy بگذارید؛ نمونه Caddy:
+از داخل پنل (تنظیمات ← دامنه و HTTPS) یا منوی `tip-ui` (گزینه ۲۰) دامنه را
+وارد کنید تا پنل و صفحه اشتراک روی `https://دامنه` باز شوند و `publicHost`
+خودکار همان دامنه شود تا لینک‌های اشتراک هم HTTPS شوند.
 
-Set **publicHost** in panel settings to your domain or public IP so links and
-subscriptions use it (empty = auto-detected IP). For HTTPS, put the panel
-behind a reverse proxy; Caddy example:
+- روش پیش‌فرض: **Caddy** (اگر نباشد خودکار نصب می‌شود) با گواهی
+  Let’s Encrypt و تمدید خودکار؛ فایل مدیریت‌شده جدا:
+  `/etc/caddy/conf.d/anytls-panel.caddy`.
+- روش Cloudflare: توکن API با دسترسی Zone:DNS:Edit؛ گواهی با
+  certbot DNS-01 گرفته می‌شود و توکن فقط روی سرور با مجوز 600 می‌ماند.
+- اگر نصب Caddy ممکن نباشد، از داخل پنل راه **certbot + nginx** خودکار
+  امتحان می‌شود.
+- پیش‌نیاز: رکورد **A** دامنه به IP همین سرور اشاره کند و پورت‌های
+  **80 و 443** در فایروال سرور و پنل ارائه‌دهنده باز باشند. وضعیت و
+  انقضای گواهی در تنظیمات پنل و `tip-ui` ← SSL دیده می‌شود.
+- گواهی IP (گزینه ۶ زیرمنوی SSL در `tip-ui`) کوتاه‌عمر است و با
+  acme.sh تمدید می‌شود؛ دامنه همیشه انتخاب پایدارتر است.
 
-```caddyfile
-panel.example.com {
-    reverse_proxy 127.0.0.1:3000
-}
-```
+In the panel (Settings → Domain & HTTPS) or the `tip-ui` menu (option 20),
+enter your domain to serve the panel and subscription page on
+`https://your-domain`; `publicHost` becomes that domain automatically so
+subscription links are HTTPS too. Default: **Caddy** (auto-installed) with
+Let's Encrypt + auto-renewal, managed site file
+`/etc/caddy/conf.d/anytls-panel.caddy`. Cloudflare DNS-01 via certbot is
+available with an API token (stored on-server only, mode 600); if Caddy
+cannot be installed, the panel falls back to certbot+nginx. Requirements:
+the domain **A** record points to this server and ports **80/443** are open
+in the server and provider firewalls. Certificate status/expiry is shown in
+Settings and in `tip-ui` → SSL. IP certificates (SSL submenu option 6) are
+short-lived via acme.sh; a domain is always the stable choice.
 
-بعد از آن پنل روی `https://panel.example.com` در دسترس است و بهتر است پورت
-مستقیم پنل را با فایروال ببندید. (پورت نمونه را با پورت واقعی پنل جایگزین کنید.)
+## منوی ترمینال tip-ui — Terminal Menu (tip-ui)
 
-The panel is then available at `https://panel.example.com`; close the direct
-panel port in your firewall afterwards. (Replace the sample port with your
-actual panel port.)
+با تایپ **`tip-ui`** در SSH سرور، منوی شماره‌دار فارسی (پیش‌فرض) / انگلیسی
+باز می‌شود؛ معادل منوی `x-ui` سنایی (MHSanaei/3x-ui) برای AnyTLS.
+زیرفرمان‌های غیرتعاملی هم هست: `tip-ui status|update|backup|ssl [domain]|port|password|basepath|firewall|bbr|speedtest|ping|version|help`.
+
+Typing **`tip-ui`** in server SSH opens the numbered Persian (default) /
+English menu — the AnyTLS equivalent of the Sanaei `x-ui` menu
+(MHSanaei/3x-ui). Non-interactive subcommands exist too (see above).
+
+| x-ui (3x-ui) | tip-ui | توضیح / Note |
+|---|---|---|
+| 0 Exit | 0 خروج | |
+| 1 Install | 1 نصب/تعمیر | کلون تازه + نصب‌کننده، حفظ داده |
+| 2 Update | 2 آپدیت پنل | همان دستور یک‌خطی |
+| 3 Update to Dev Channel | 3 آپدیت هسته AnyTLS | کانال dev نداریم؛ آپدیت پنل همیشه از آخرین main است، پس این گزینه هسته anytls-go را با چک‌سام به‌روز می‌کند |
+| 4 Update Menu | 4 آپدیت منوی tip-ui | |
+| 5 Legacy Version | 5 بازگشت به بکاپ قبلی | ریلیز نسخه‌بندی‌شده برای دانگرید نداریم؛ بازگشت از بکاپ واقعی است |
+| 6 Uninstall | 6 حذف کامل | تأیید تایپی؛ بکاپ‌ها می‌مانند |
+| 7 Reset Username & Password | 7 ریست نام کاربری و رمز | هش scrypt، بدون چاپ رمز (مگر ساخته‌شده) |
+| 8 Reset Web Base Path | 8 مسیر مخفی پنل | API ادمین هم زیر مسیر می‌رود؛ اشتراک در ریشه می‌ماند |
+| 9 Reset Settings | 9 ریست تنظیمات | کانفیگ/رمز/پورت دست نمی‌خورد |
+| 10 Change Port | 10 تغییر پورت | |
+| 11 View Current Settings | 11 تنظیمات و لینک فعلی | |
+| 12 Start / 13 Stop / 14 Restart | 12 / 13 / 14 | |
+| 15 Restart Xray | 15 ری‌استارت پروسس‌های AnyTLS | فقط فرزندهای پنل؛ پروسس غریبه کشته نمی‌شود |
+| 16 Check Status | 16 وضعیت | |
+| 17 Logs Management | 17 مدیریت لاگ | زنده/آخرین خطوط/پاک‌سازی journal |
+| 18 Enable / 19 Disable Autostart | 18 / 19 | |
+| 20 SSL Certificate Management | 20 مدیریت SSL و دامنه | زیرمنو: دامنه Caddy، حذف، تمدید، وضعیت/انقضا، دامنه‌ها، گواهی IP |
+| 21 Cloudflare SSL | 21 گواهی Cloudflare DNS | |
+| 22 IP Limit Management | 22 محدودیت IP و Fail2ban | جیل روی ورود ناموفق پنل |
+| 23 Firewall Management | 23 فایروال ufw | نصب/فهرست/باز/حذف/فعال/غیرفعال/وضعیت |
+| 24 SSH Port Forwarding | 24 فقط localhost / فوروارد SSH | bind پنل روی 127.0.0.1 |
+| 25 PostgreSQL Management | 25 بکاپ و بازیابی داده | دیتابیس نداریم؛ داده JSON است و بکاپ/بازیابی معادل واقعی آن است |
+| 26 Enable BBR | 26 BBR | فعال/غیرفعال + وضعیت واقعی کرنل |
+| 27 Update Geo Files | 27 دامنه عمومی (publicHost) | AnyTLS مسیریابی geo ندارد؛ فایل geo بی‌معناست |
+| 28 Speedtest by Ookla | 28 تست سرعت | با Cloudflare، بدون نصب اسکریپت شخص ثالث |
+| 29 Librespeed | 29 تست پینگ و DNS | |
+| — | 30 تغییر زبان منو | فارسی/English، ذخیره می‌شود |
 
 ## قالب لینک — Connection Format
 
@@ -198,7 +262,8 @@ reach the panel port).
 
 | Command | Description |
 |---------|-------------|
-| `anytls` | Interactive management menu (status/update/backup/rollback) |
+| `tip-ui` | Interactive management menu (Persian/English, options 0-30) |
+| `tip-ui status` / `tip-ui update` / `tip-ui ssl` | Non-interactive subcommands |
 | `systemctl status anytls-panel` | Check panel service status |
 | `systemctl restart anytls-panel` | Restart panel service |
 | `systemctl stop anytls-panel` | Stop panel service |

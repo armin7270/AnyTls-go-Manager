@@ -30,6 +30,7 @@ import {
   Link2,
   List,
   Loader2,
+  Lock,
   LogOut,
   Moon,
   Pause,
@@ -64,6 +65,7 @@ import type {
   ProcessStatus,
   RenewOptions,
   ServerStatus,
+  SslStatusResponse,
   SubInfo,
   UpdateCheckResponse,
 } from './types';
@@ -1396,20 +1398,26 @@ function RenewModal({
 /* QR / share / process logs                                           */
 /* ------------------------------------------------------------------ */
 
-function subUrlOf(config: AnyTlsConfig): string {
+function subOriginOf(sslDomain?: string): string {
+  return sslDomain ? `https://${sslDomain}` : window.location.origin;
+}
+
+function subUrlOf(config: AnyTlsConfig, sslDomain?: string): string {
   const path = config.subUrlPath || `/sub/${config.subToken}`;
-  return `${window.location.origin}${path.startsWith('/') ? path : `/${path}`}`;
+  return `${subOriginOf(sslDomain)}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
 function QrShareModal({
   config,
   host,
+  sslDomain,
   onClose,
   onRotated,
   askConfirm,
 }: {
   config: AnyTlsConfig;
   host: string;
+  sslDomain?: string;
   onClose: () => void;
   onRotated: () => Promise<void>;
   askConfirm: (state: ConfirmState) => void;
@@ -1536,20 +1544,20 @@ function QrShareModal({
         <div className="w-full" style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
           <span className="field-label">{t('subLink')}</span>
           <div className="flex gap-2">
-            <input className="input mono text-xs" dir="ltr" readOnly value={subUrlOf(config)} />
-            <button type="button" className="btn btn-sm" onClick={() => copyText(subUrlOf(config))}>
+            <input className="input mono text-xs" dir="ltr" readOnly value={subUrlOf(config, sslDomain)} />
+            <button type="button" className="btn btn-sm" onClick={() => copyText(subUrlOf(config, sslDomain))}>
               <Copy size={15} />
               {t('copy')}
             </button>
           </div>
           <div className="flex gap-2 mt-3">
-            <a className="btn btn-sm flex-1" href={subUrlOf(config)} target="_blank" rel="noreferrer">
+            <a className="btn btn-sm flex-1" href={subUrlOf(config, sslDomain)} target="_blank" rel="noreferrer">
               <Share2 size={15} />
               {t('openSubPage')}
             </a>
             <a
               className="btn btn-sm flex-1"
-              href={hiddifySubscriptionImportLink(window.location.origin, config.subToken, config.remark)}
+              href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}
             >
               <Share2 size={15} />
               {t('addSubscriptionToHiddify')}
@@ -1705,7 +1713,7 @@ function SettingsModal({
   onSaved: () => Promise<void>;
   askConfirm: (state: ConfirmState) => void;
 }) {
-  const { t, toast, lang } = useUi();
+  const { t, toast, lang, copyText } = useUi();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -1718,7 +1726,28 @@ function SettingsModal({
   const [audit, setAudit] = useState<AuditEntry[] | null>(null);
   const [update, setUpdate] = useState<UpdateCheckResponse | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [sslInfo, setSslInfo] = useState<SslStatusResponse | null>(null);
+  const [sslDomain, setSslDomain] = useState(status?.ssl?.domain || '');
+  const [sslMethod, setSslMethod] = useState<'caddy' | 'cloudflare'>('caddy');
+  const [sslToken, setSslToken] = useState('');
+  const [sslDnsMismatch, setSslDnsMismatch] = useState(false);
+  const [sslBusy, setSslBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const refreshSsl = async (live = false) => {
+    try {
+      const res = await api.getSslStatus(live);
+      setSslInfo(res);
+      if (res.ssl.domain) setSslDomain(res.ssl.domain);
+    } catch {
+      /* status stays as last known */
+    }
+  };
+
+  useEffect(() => {
+    void refreshSsl(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     api
@@ -1815,6 +1844,69 @@ function SettingsModal({
           toast(t('updateStarted'), 'info');
         } catch (err) {
           toast(errorMessage(err, t), 'error');
+        }
+      },
+    });
+  };
+
+  const setupSsl = () => {
+    const domain = sslDomain.trim().toLowerCase();
+    if (!domain) return;
+    askConfirm({
+      title: t('sslSetup'),
+      message: `${t('sslSetupConfirm')} (${domain})`,
+      confirmLabel: t('sslSetup'),
+      onConfirm: async () => {
+        setSslBusy(true);
+        try {
+          await api.setupSsl({
+            domain,
+            provider: sslMethod,
+            ...(sslMethod === 'cloudflare' ? { cloudflareToken: sslToken.trim() } : {}),
+            confirmDnsMismatch: sslDnsMismatch,
+          });
+          setSslToken('');
+          toast(t('sslStarted'), 'info');
+          await refreshSsl(false);
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
+        } finally {
+          setSslBusy(false);
+        }
+      },
+    });
+  };
+
+  const renewSsl = async () => {
+    setSslBusy(true);
+    try {
+      const res = await api.renewSsl();
+      toast(res.message);
+      await refreshSsl(true);
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setSslBusy(false);
+    }
+  };
+
+  const removeSsl = () => {
+    askConfirm({
+      title: t('sslRemove'),
+      message: t('sslRemoveConfirm'),
+      confirmLabel: t('sslRemove'),
+      danger: true,
+      onConfirm: async () => {
+        setSslBusy(true);
+        try {
+          const res = await api.removeSsl();
+          toast(res.message);
+          await refreshSsl(false);
+          await onSaved();
+        } catch (err) {
+          toast(errorMessage(err, t), 'error');
+        } finally {
+          setSslBusy(false);
         }
       },
     });
@@ -1917,6 +2009,12 @@ function SettingsModal({
             {t('panelVersion')} / {t('latestVersion')}: <span className="mono" dir="ltr">{update.panelLatest}</span>
           </span>
         )}
+        {update?.panelRepo?.latestVersion && (
+          <span className={update.panelRepo.updateAvailable ? 'badge badge-amber' : 'badge'}>
+            {update.panelRepo.updateAvailable ? `${t('updateAvailable')}: ` : `${t('latestVersion')}: `}
+            <span className="mono" dir="ltr">{update.panelRepo.latestVersion}</span>
+          </span>
+        )}
       </div>
       {update?.error && (
         <p className="text-sm mt-2" style={{ color: 'var(--connecting)' }}>
@@ -1940,10 +2038,125 @@ function SettingsModal({
         )}
       </div>
 
-      {sectionTitle(<ShieldCheck size={18} />, t('secHttps'))}
+      <p className="text-xs font-bold mt-4 mb-2">{t('updateCommandTitle')}</p>
+      <div className="flex gap-2 items-stretch">
+        <pre className="mono text-xs p-3 rounded-xl overflow-x-auto flex-1" dir="ltr" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
+          {UPDATE_COMMAND}
+        </pre>
+        <button type="button" className="btn btn-sm self-center" onClick={() => copyText(UPDATE_COMMAND)}>
+          <Copy size={15} />
+          {t('copy')}
+        </button>
+      </div>
+      <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>
+        <span className="mono" dir="ltr">tip-ui</span>
+      </p>
+
+      {sectionTitle(<Lock size={18} />, t('secHttps'))}
       <p className="text-sm leading-7" style={{ color: 'var(--muted)' }}>
         {t('httpsGuide')}
       </p>
+      {(() => {
+        const ssl = sslInfo?.ssl || status?.ssl;
+        const statusLabel =
+          ssl?.status === 'active'
+            ? t('sslStatusActive')
+            : ssl?.status === 'pending'
+              ? t('sslStatusPending')
+              : ssl?.status === 'error'
+                ? t('sslStatusError')
+                : t('sslStatusNone');
+        return (
+          <div className="mt-3 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className={ssl?.status === 'active' ? 'badge badge-green' : ssl?.status === 'error' ? 'badge badge-red' : 'badge'}>
+                {statusLabel}
+              </span>
+              {ssl?.domain && (
+                <span className="mono" dir="ltr">
+                  https://{ssl.domain}
+                  {status?.panelBasePath || ''}
+                </span>
+              )}
+              {ssl?.provider && ssl.status !== 'none' && (
+                <span className="badge">
+                  {t('sslProvider')}: <span className="mono" dir="ltr">{ssl.provider}</span>
+                </span>
+              )}
+              {ssl?.expiresAt && (
+                <span className="badge">
+                  {t('sslExpires')}: {formatDate(ssl.expiresAt, lang)}
+                  {sslInfo?.daysLeft !== null && sslInfo?.daysLeft !== undefined
+                    ? ` (${t('sslDaysLeft', { days: sslInfo.daysLeft })})`
+                    : ''}
+                </span>
+              )}
+            </div>
+            {ssl?.lastError && (
+              <p className="text-sm leading-7" style={{ color: 'var(--error)' }} role="alert">
+                {ssl.lastError}
+              </p>
+            )}
+            {sslInfo?.live?.error && (
+              <p className="text-sm" style={{ color: 'var(--connecting)' }}>
+                {sslInfo.live.error}
+              </p>
+            )}
+            {!status?.isStandalone && (
+              <p className="text-sm" style={{ color: 'var(--connecting)' }}>
+                {t('sslOnlyStandalone')}
+              </p>
+            )}
+            <div className="grid sm:grid-cols-2 gap-4">
+              <Field label={t('sslDomain')}>
+                <input className="input mono" dir="ltr" placeholder="panel.example.com" value={sslDomain} onChange={(e) => setSslDomain(e.target.value)} />
+              </Field>
+              <Field label={t('sslMethod')}>
+                <select className="input" value={sslMethod} onChange={(e) => setSslMethod(e.target.value as 'caddy' | 'cloudflare')}>
+                  <option value="caddy">{t('sslMethodCaddy')}</option>
+                  <option value="cloudflare">{t('sslMethodCloudflare')}</option>
+                </select>
+              </Field>
+            </div>
+            {sslMethod === 'cloudflare' && (
+              <>
+                <Field label={t('sslCfToken')}>
+                  <input className="input mono" dir="ltr" type="password" autoComplete="off" value={sslToken} onChange={(e) => setSslToken(e.target.value)} />
+                </Field>
+                <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                  {t('sslCfTokenHint')}
+                </p>
+              </>
+            )}
+            <Switch checked={sslDnsMismatch} onChange={setSslDnsMismatch} label={t('sslDnsMismatch')} />
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn btn-primary" onClick={setupSsl} disabled={sslBusy || !sslDomain.trim()}>
+                {sslBusy && <Loader2 size={16} className="spin" />}
+                <Lock size={16} />
+                {t('sslSetup')}
+              </button>
+              <button type="button" className="btn" onClick={() => void refreshSsl(true)} disabled={sslBusy}>
+                <RefreshCw size={16} />
+                {t('sslCheckLive')}
+              </button>
+              {ssl?.domain && (
+                <>
+                  <button type="button" className="btn" onClick={() => void renewSsl()} disabled={sslBusy}>
+                    {t('sslRenew')}
+                  </button>
+                  <button type="button" className="btn btn-danger" onClick={removeSsl} disabled={sslBusy}>
+                    {t('sslRemove')}
+                  </button>
+                </>
+              )}
+            </div>
+            <p className="text-xs" style={{ color: 'var(--muted)' }}>
+              {t('basePathLabel')}:{' '}
+              <span className="mono" dir="ltr">{status?.panelBasePath || t('basePathNone')}</span> — {t('basePathHint')}
+            </p>
+          </div>
+        );
+      })()}
 
       {sectionTitle(<History size={18} />, t('secAudit'))}
       {audit === null ? (
@@ -1969,6 +2182,8 @@ function SettingsModal({
 
 const INSTALL_COMMAND =
   'curl -fsSL https://raw.githubusercontent.com/armin7270/AnyTls-go-Manager/main/install.sh | bash';
+const UPDATE_COMMAND =
+  'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh';
 const ZIP_STEPS = 'unzip anytls-panel.zip && cd anytls-panel && chmod +x install.sh && ./install.sh';
 
 function InstallGuideModal({ onClose }: { onClose: () => void }) {
@@ -2001,6 +2216,8 @@ function InstallGuideModal({ onClose }: { onClose: () => void }) {
       <p className="text-sm leading-7 mb-4">{t('installIntro')}</p>
       <h3 className="font-bold mb-2">{t('installCurlTitle')}</h3>
       {commandBlock(INSTALL_COMMAND)}
+      <h3 className="font-bold mt-5 mb-2">{t('updateCommandTitle')}</h3>
+      {commandBlock(UPDATE_COMMAND)}
       <h3 className="font-bold mt-5 mb-2">{t('installZipTitle')}</h3>
       <p className="text-sm mb-2" style={{ color: 'var(--muted)' }}>
         {t('installZipSteps')}
@@ -2714,7 +2931,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.3';
+    : 'v1.0.4';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3281,6 +3498,7 @@ function Dashboard({
         <QrShareModal
           config={configs.find((c) => c.id === modal.config.id) ?? modal.config}
           host={host}
+          sslDomain={status?.ssl?.status === 'active' ? status.ssl.domain : undefined}
           onClose={() => setModal(null)}
           onRotated={onReload}
           askConfirm={setConfirm}

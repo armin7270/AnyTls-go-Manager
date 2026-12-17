@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # TipsTopNetwork AnyTLS Panel - One-Click Installer for Ubuntu 22.04+
+# Management menu after install:  tip-ui
 # Panel fork:  https://github.com/armin7270/AnyTls-go-Manager
+# Update (one line, data preserved):
+#   rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh
 # Core:        https://github.com/anytls/anytls-go (anytls-server binary)
 # ==============================================================================
 
@@ -35,6 +38,64 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
+INSTALL_DIR="/opt/anytls-panel"
+UPDATE_COMMAND="rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/${CLEAN_REPO}.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh"
+
+pkg_version() {
+    if [ -f "$1/package.json" ]; then
+        grep -m1 '"version"' "$1/package.json" | sed -E 's/.*"version"[^"]*"([^"]+)".*/\1/'
+    fi
+}
+PREV_VERSION="$(pkg_version "$INSTALL_DIR")"
+
+# Resolve the source to install FROM. Running this installer from inside
+# /opt/anytls-panel (or piping it via curl) must never "update" the panel
+# with its own old code: in those cases we clone the fork fresh and
+# install from the clone. If the clone fails we stop with the correct
+# command and leave the running panel untouched.
+SOURCE_DIR=""
+SCRIPT_IS_FILE=false
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_IS_FILE=true
+fi
+if [ "$SCRIPT_IS_FILE" = true ] && [ "$SCRIPT_DIR" != "$INSTALL_DIR" ] && [ -f "$SCRIPT_DIR/package.json" ]; then
+    SOURCE_DIR="$SCRIPT_DIR"
+elif [ "$CALLER_DIR" != "$INSTALL_DIR" ] && [ -f "$CALLER_DIR/package.json" ] && [ "$SCRIPT_IS_FILE" = true ] && [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
+    SOURCE_DIR="$CALLER_DIR"
+fi
+FRESH_CLONE_DIR=""
+if [ -z "$SOURCE_DIR" ]; then
+    echo -e "${YELLOW}Installer is running from the install directory (or via pipe); fetching a fresh clone of the fork so the update is real...${NC}"
+    if ! command -v git &> /dev/null; then
+        apt-get update -y -q && apt-get install -y -q git curl ca-certificates
+    fi
+    FRESH_CLONE_DIR="$(mktemp -d /tmp/anytls-fresh.XXXXXX)"
+    if ! git clone --depth 1 "https://github.com/${CLEAN_REPO}.git" "$FRESH_CLONE_DIR/repo"; then
+        echo -e "${RED}[Error] Could not clone https://github.com/${CLEAN_REPO}.git${NC}"
+        echo -e "${RED}Nothing was changed. Check network/git, then run the update command:${NC}"
+        echo "  ${UPDATE_COMMAND}"
+        exit 1
+    fi
+    SOURCE_DIR="$FRESH_CLONE_DIR/repo"
+fi
+SOURCE_VERSION="$(pkg_version "$SOURCE_DIR")"
+echo -e "${YELLOW}Install source:${NC} ${BOLD}${SOURCE_DIR}${NC} (version ${SOURCE_VERSION:-?})"
+if [ -n "$PREV_VERSION" ]; then
+    echo -e "${YELLOW}Currently installed:${NC} ${BOLD}${PREV_VERSION}${NC}"
+    # Never install older code as an "update".
+    OLDER=$(SOURCE_VERSION="$SOURCE_VERSION" PREV_VERSION="$PREV_VERSION" node -e '
+const a=(process.env.SOURCE_VERSION||"0").split(".").map(Number);
+const b=(process.env.PREV_VERSION||"0").split(".").map(Number);
+for(let i=0;i<3;i++){if((a[i]||0)<(b[i]||0)){console.log("yes");process.exit(0)}if((a[i]||0)>(b[i]||0))break}
+console.log("no")' 2>/dev/null || echo no)
+    if [ "$OLDER" = "yes" ] && [ "${TIP_ALLOW_DOWNGRADE:-}" != "1" ]; then
+        echo -e "${RED}[Error] Source version ${SOURCE_VERSION} is OLDER than installed ${PREV_VERSION}; refusing to downgrade.${NC}"
+        echo "  ${UPDATE_COMMAND}"
+        exit 1
+    fi
+fi
+echo ""
+
 # Detect Architecture
 UNAME_M="$(uname -m)"
 case "$UNAME_M" in
@@ -66,7 +127,6 @@ SERVER_IP=${SERVER_IP:-"127.0.0.1"}
 echo -e "${YELLOW}Detected Public Server IP:${NC} ${BOLD}${SERVER_IP}${NC}"
 echo ""
 
-INSTALL_DIR="/opt/anytls-panel"
 EXISTING_DATA=false
 LEGACY_DATA_FILE=""
 if [ -f "$INSTALL_DIR/data/config.json" ]; then
@@ -86,26 +146,65 @@ elif command -v systemctl &> /dev/null; then
     fi
 fi
 
-# Ask for Panel Port
-read -p "Enter Panel Port [default: 3000]: " PANEL_PORT || true
-PANEL_PORT=${PANEL_PORT:-3000}
+# Ask for Panel Port / admin. Existing installs keep their current
+# port/username as defaults; TIP_NONINTERACTIVE=1 skips all prompts
+# (used by the panel updater and the tip-ui menu).
+EXISTING_PORT=""
+EXISTING_USER=""
+if [ -f "$INSTALL_DIR/data/config.json" ]; then
+    EXISTING_PORT=$(grep -o '"panelPort": *[0-9]*' "$INSTALL_DIR/data/config.json" | head -n 1 | awk '{print $2}' || true)
+    EXISTING_USER=$(grep -o '"username": *"[^"]*"' "$INSTALL_DIR/data/config.json" | head -n 1 | cut -d'"' -f4 || true)
+fi
+ask() {
+    # ask VAR "prompt" "default"  (reads from the terminal even under curl|bash)
+    local var="$1" prompt="$2" def="$3" val=""
+    if [ "${TIP_NONINTERACTIVE:-}" = "1" ]; then
+        printf -v "$var" '%s' "$def"; return 0
+    fi
+    if [ -r /dev/tty ]; then
+        read -r -p "$prompt" val < /dev/tty || true
+    else
+        read -r -p "$prompt" val || true
+    fi
+    printf -v "$var" '%s' "${val:-$def}"
+}
+ask_secret() {
+    local var="$1" prompt="$2" val=""
+    if [ -r /dev/tty ]; then
+        read -r -s -p "$prompt" val < /dev/tty || true
+    else
+        read -r -s -p "$prompt" val || true
+    fi
+    echo ""
+    printf -v "$var" '%s' "$val"
+}
+
+PANEL_PORT="${TIP_PANEL_PORT:-}"
+if [ -z "$PANEL_PORT" ]; then
+    ask PANEL_PORT "Enter Panel Port [default: ${EXISTING_PORT:-3000}]: " "${EXISTING_PORT:-3000}"
+fi
 if ! [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] || [ "$PANEL_PORT" -lt 1 ] || [ "$PANEL_PORT" -gt 65535 ]; then
     echo -e "${RED}[Error] Invalid panel port: ${PANEL_PORT}${NC}"
     exit 1
 fi
 
-# Ask for Admin Username
-read -p "Enter Admin Username [default: admin]: " ADMIN_USER || true
-ADMIN_USER=${ADMIN_USER:-admin}
+ADMIN_USER="${TIP_ADMIN_USER:-}"
+if [ -z "$ADMIN_USER" ]; then
+    ask ADMIN_USER "Enter Admin Username [default: ${EXISTING_USER:-admin}]: " "${EXISTING_USER:-admin}"
+fi
 
 # Ask for Admin Password (minimum 10 characters; forced change on first login)
 if [ "$EXISTING_DATA" = true ]; then
     ADMIN_PASS=""
     echo -e "${YELLOW}Existing admin credentials will be kept (password prompt skipped).${NC}"
+elif [ -n "${TIP_ADMIN_PASSWORD:-}" ]; then
+    ADMIN_PASS="$TIP_ADMIN_PASSWORD"
+elif [ "${TIP_NONINTERACTIVE:-}" = "1" ]; then
+    ADMIN_PASS=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 16)
+    echo -e "${GREEN}Auto-generated strong password:${NC} ${BOLD}${ADMIN_PASS}${NC}"
 else
     while true; do
-        read -s -p "Enter Admin Password (min 10 chars) [press Enter to auto-generate]: " ADMIN_PASS || true
-        echo ""
+        ask_secret ADMIN_PASS "Enter Admin Password (min 10 chars) [press Enter to auto-generate]: "
         if [ -z "$ADMIN_PASS" ]; then
             ADMIN_PASS=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 16)
             echo -e "${GREEN}Auto-generated strong password:${NC} ${BOLD}${ADMIN_PASS}${NC}"
@@ -267,39 +366,16 @@ console.log(`Existing data validated: ${data.configs.length} config(s), panelPor
     fi
 fi
 
-# Find source files to copy into /opt/anytls-panel
-SOURCE_DIR=""
-if [ -f "$SCRIPT_DIR/package.json" ]; then
-    SOURCE_DIR="$SCRIPT_DIR"
-elif [ -f "$CALLER_DIR/package.json" ]; then
-    SOURCE_DIR="$CALLER_DIR"
-elif [ -f "./package.json" ]; then
-    SOURCE_DIR="$(pwd)"
-fi
-
+# Copy the resolved source (fresh clone or a real checkout, never the
+# install directory itself) over the install dir, preserving data/.
 copy_panel_files() {
     local src="$1"
-    # Copy everything except runtime data, dependencies and build output so
-    # an existing install's data/ is never overwritten by the source tree.
     (cd "$src" && tar --exclude=./data --exclude=./node_modules --exclude=./dist --exclude=./.git -cf - .) \
         | (cd "$INSTALL_DIR" && tar -xf -)
 }
-
-if [ -n "$SOURCE_DIR" ] && [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
-    echo "Copying panel files from $SOURCE_DIR to $INSTALL_DIR..."
-    copy_panel_files "$SOURCE_DIR"
-fi
-
-# Fallback: clone the panel fork from GitHub.
-if [ ! -f "$INSTALL_DIR/package.json" ]; then
-    echo -e "${YELLOW}Cloning panel from GitHub repository: https://github.com/${CLEAN_REPO}...${NC}"
-    rm -rf /tmp/anytls-repo
-    if git clone --depth 1 "https://github.com/${CLEAN_REPO}.git" /tmp/anytls-repo; then
-        copy_panel_files /tmp/anytls-repo
-        rm -rf /tmp/anytls-repo
-        echo -e "${GREEN}Cloned from GitHub into ${INSTALL_DIR}${NC}"
-    fi
-fi
+echo "Copying panel files from $SOURCE_DIR to $INSTALL_DIR..."
+copy_panel_files "$SOURCE_DIR"
+[ -n "$FRESH_CLONE_DIR" ] && rm -rf "$FRESH_CLONE_DIR" || true
 
 if [ ! -f "$INSTALL_DIR/package.json" ]; then
     echo -e "${RED}[Error] package.json could not be prepared in $INSTALL_DIR!${NC}"
@@ -348,6 +424,8 @@ const data = {
   serverIp: process.env.SERVER_IP,
   isStandalone: true,
   publicHost: "",
+  panelBasePath: "",
+  ssl: { domain: "", provider: "caddy", status: "none", expiresAt: null, lastError: null, updatedAt: "" },
   settings: { firewallAuto: false, trafficAccounting: true },
   configs: [],
   auditLog: [],
@@ -366,6 +444,10 @@ if (port > 0) data.panelPort = port;
 if (process.env.SERVER_IP) data.serverIp = process.env.SERVER_IP;
 data.isStandalone = true;
 if (typeof data.publicHost !== "string") data.publicHost = "";
+if (typeof data.panelBasePath !== "string") data.panelBasePath = "";
+if (!data.ssl || typeof data.ssl !== "object") {
+  data.ssl = { domain: "", provider: "caddy", status: "none", expiresAt: null, lastError: null, updatedAt: "" };
+}
 if (!data.settings || typeof data.settings !== "object") {
   data.settings = { firewallAuto: false, trafficAccounting: true };
 }
@@ -386,11 +468,12 @@ chmod 600 "$INSTALL_DIR/.env"
 echo "Building panel assets and production server..."
 VITE_STANDALONE=true npm run build
 
-# Install CLI Management Script 'anytls' to /usr/local/bin/anytls
-if [ -f "$INSTALL_DIR/bin/anytls" ]; then
-    cp -f "$INSTALL_DIR/bin/anytls" /usr/local/bin/anytls
-    chmod +x /usr/local/bin/anytls
-    echo -e "${GREEN}Terminal CLI installed:${NC} Run ${CYAN}anytls${NC} anytime to manage panel"
+# Install the tip-ui management menu into PATH (anytls stays as an alias)
+if [ -f "$INSTALL_DIR/bin/tip-ui" ]; then
+    cp -f "$INSTALL_DIR/bin/tip-ui" /usr/local/bin/tip-ui
+    chmod +x /usr/local/bin/tip-ui
+    ln -sf tip-ui /usr/local/bin/anytls
+    echo -e "${GREEN}Terminal menu installed:${NC} Run ${CYAN}tip-ui${NC} anytime to manage the panel"
 fi
 
 # Allow panel port in UFW firewall if active
@@ -402,6 +485,10 @@ fi
 echo -e "${CYAN}Step 5/5: Configuring systemd service...${NC}"
 NODE_BIN=$(command -v node || echo /usr/bin/node)
 SERVICE_FILE="/etc/systemd/system/anytls-panel.service"
+EXISTING_BIND=""
+if [ -f "$SERVICE_FILE" ]; then
+    EXISTING_BIND=$(grep -o 'Environment=PANEL_BIND=[^ ]*' "$SERVICE_FILE" | head -n 1 || true)
+fi
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=TipsTopNetwork AnyTLS Web Management Panel
@@ -421,6 +508,7 @@ Environment=PORT=${PANEL_PORT}
 Environment=DATA_DIR=${INSTALL_DIR}/data
 Environment=STANDALONE_PANEL=true
 Environment=VITE_STANDALONE=true
+${EXISTING_BIND}
 
 [Install]
 WantedBy=multi-user.target
@@ -462,10 +550,20 @@ else
     echo -e "${BOLD}Admin Password     :${NC} ${YELLOW}${ADMIN_PASS}${NC}"
     echo -e "${YELLOW}You will be forced to change this password on first login.${NC}"
 fi
+INSTALLED_VERSION="$(pkg_version "$INSTALL_DIR")"
+echo -e "${BOLD}Installed Panel Version:${NC} ${GREEN}${BOLD}${INSTALLED_VERSION:-unknown}${NC}${PREV_VERSION:+ (was ${PREV_VERSION})}"
+if [ -n "$PREV_VERSION" ] && [ "$INSTALLED_VERSION" = "$PREV_VERSION" ]; then
+    echo -e "${YELLOW}[Warning] Version did not change (${INSTALLED_VERSION}). If you expected a newer version, the fork may already be at this version, or the update did not apply - check the output above.${NC}"
+fi
+if [ -n "$SOURCE_VERSION" ] && [ "$INSTALLED_VERSION" != "$SOURCE_VERSION" ]; then
+    echo -e "${RED}[Warning] Installed version ${INSTALLED_VERSION} does not match source version ${SOURCE_VERSION}!${NC}"
+fi
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 echo -e "${BOLD}Terminal Management Menu:${NC}"
-echo -e " - Simply type: ${CYAN}${BOLD}anytls${NC} anywhere in your terminal!"
-echo -e "   (Restart, Stop, Logs, Update, Backup, Rollback, Uninstall)"
-echo -e "${YELLOW}Tip: put the panel behind HTTPS (e.g. Caddy reverse proxy) before"
-echo -e "exposing it to the internet. See README.md.${NC}"
+echo -e " - Simply type: ${CYAN}${BOLD}tip-ui${NC} anywhere in your terminal!"
+echo -e "   (Install, Update, SSL, Firewall, BBR, Backup, Logs, Uninstall...)"
+echo -e "${BOLD}Update one-liner:${NC}"
+echo -e " ${UPDATE_COMMAND}"
+echo -e "${YELLOW}Tip: enable domain HTTPS from Settings or tip-ui (SSL menu) before"
+echo -e "exposing the panel to the internet. See README.md.${NC}"
 echo -e "${GREEN}${BOLD}================================================================${NC}"

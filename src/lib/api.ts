@@ -15,6 +15,7 @@ import type {
   RotateSubResponse,
   ServerStatus,
   SniProbeResult,
+  SslStatusResponse,
   SettingsUpdatePayload,
   SettingsUpdateResponse,
   SubInfo,
@@ -24,6 +25,16 @@ import type {
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
+/** Secret web base path injected by the server ('' when panel is at root). */
+const BASE_PATH: string =
+  typeof window !== 'undefined' && typeof (window as any).__TIP_BASE__ === 'string'
+    ? (window as any).__TIP_BASE__
+    : '';
+function apiUrl(url: string): string {
+  // Public subscription endpoints always stay at the root.
+  if (BASE_PATH && url.startsWith('/api/') && !url.startsWith('/api/sub/')) return BASE_PATH + url;
+  return url;
+}
 const USERNAME_KEY = 'anytls_panel_username';
 
 /** Error carrying the HTTP status so the UI can react (e.g. 429 lockout). */
@@ -240,6 +251,30 @@ export const api = {
     return apiRequest('/api/update/check');
   },
 
+  async getSslStatus(live = false): Promise<SslStatusResponse> {
+    return apiRequest<SslStatusResponse>(`/api/ssl/status${live ? '?live=1' : ''}`);
+  },
+
+  async setupSsl(payload: {
+    domain: string;
+    provider: 'caddy' | 'cloudflare';
+    cloudflareToken?: string;
+    confirmDnsMismatch?: boolean;
+  }): Promise<{ message: string }> {
+    return apiRequest('/api/ssl/setup', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, confirm: true }),
+    });
+  },
+
+  async renewSsl(): Promise<{ message: string }> {
+    return apiRequest('/api/ssl/renew', { method: 'POST', body: JSON.stringify({ confirm: true }) });
+  },
+
+  async removeSsl(): Promise<{ message: string }> {
+    return apiRequest('/api/ssl/remove', { method: 'POST', body: JSON.stringify({ confirm: true }) });
+  },
+
   async applyUpdate(): Promise<void> {
     await apiRequest('/api/update/apply', {
       method: 'POST',
@@ -253,7 +288,7 @@ export const api = {
 
   async getSystemInfo(): Promise<SystemInfo> {
     try {
-      const res = await fetch('/api/system-info');
+      const res = await fetch(apiUrl('/api/system-info'));
       if (!res.ok) return { isStandalone: false, panelVersion: '' };
       return (await res.json()) as SystemInfo;
     } catch {

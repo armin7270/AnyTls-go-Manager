@@ -56,6 +56,16 @@ import {
   MAX_LOG_MESSAGE_CHARS,
   type LogEntry,
   type LogLevel,
+  validateSslDomain,
+  normalizeBasePath,
+  normalizeSslState,
+  buildCaddyfile,
+  buildNginxSite,
+  sslDaysLeft,
+  compareVersions,
+  UPDATE_COMMAND,
+  EMPTY_SSL,
+  type SslState,
 } from './server/core';
 
 function createZipArchive(options?: any) {
@@ -201,6 +211,8 @@ function freshData(): AppData {
     panelPort: Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535 ? envPort : 3000,
     isStandalone: process.env.STANDALONE_PANEL === 'true',
     publicHost: '',
+    panelBasePath: '',
+    ssl: { ...EMPTY_SSL },
     settings: { firewallAuto: false, trafficAccounting: true },
     configs: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
@@ -215,6 +227,17 @@ function normalizeData(data: AppData): boolean {
 
   if (typeof d.publicHost !== 'string') {
     d.publicHost = '';
+    changed = true;
+  }
+  const baseCheck = normalizeBasePath(d.panelBasePath);
+  const normalizedBase = baseCheck.ok ? baseCheck.value : '';
+  if (d.panelBasePath !== normalizedBase) {
+    d.panelBasePath = normalizedBase;
+    changed = true;
+  }
+  const normalizedSsl = normalizeSslState(d.ssl);
+  if (JSON.stringify(d.ssl || null) !== JSON.stringify(normalizedSsl)) {
+    d.ssl = normalizedSsl;
     changed = true;
   }
   if (!d.settings || typeof d.settings !== 'object') {
@@ -1429,6 +1452,8 @@ function getAnytlsVersion(): Promise<string> {
 
 async function startServer() {
   const app = express();
+  const api = express.Router();
+  const BASE_PATH = normalizeBasePath(appData.panelBasePath).value || '';
   app.set('trust proxy', 'loopback');
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
@@ -1444,7 +1469,7 @@ async function startServer() {
   detectServerIp().catch(() => {});
 
   // -------------------------------------------------- Auth
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  api.post('/auth/login', (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
     const failures = (loginFailures.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
@@ -1466,6 +1491,9 @@ async function startServer() {
     // Always run verification to keep timing uniform-ish.
     const passwordOk = verifyAdminPassword(password);
     if (!usernameOk || !passwordOk) {
+      console.warn(
+        `[Panel] Failed login for user "${String(username).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 64)}" from ${ip}`,
+      );
       failures.push(now);
       loginFailures.set(ip, failures);
       if (failures.length >= LOGIN_MAX_FAILURES) {
@@ -1491,7 +1519,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/auth/me', (req: Request, res: Response) => {
+  api.get('/auth/me', (req: Request, res: Response) => {
     const auth = getSession(req);
     if (!auth) {
       res.status(401).json({ isLoggedIn: false });
@@ -1505,13 +1533,13 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
+  api.post('/auth/logout', (req: Request, res: Response) => {
     const auth = getSession(req);
     if (auth) sessions.delete(auth.token);
     res.json({ success: true });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: Request, res: Response) => {
+  api.post('/auth/change-password', requireAuth, (req: Request, res: Response) => {
     const { currentPassword, newPassword } = req.body || {};
     if (typeof currentPassword !== 'string' || !currentPassword) {
       res.status(400).json({ error: 'Current password is required' });
@@ -1535,7 +1563,7 @@ async function startServer() {
   });
 
   // -------------------------------------------------- Settings
-  app.get('/api/settings', requireAuth, (_req: Request, res: Response) => {
+  api.get('/settings', requireAuth, (_req: Request, res: Response) => {
     res.json({
       username: appData.admin.username,
       panelPort: appData.panelPort,
@@ -1544,10 +1572,13 @@ async function startServer() {
       mustChangePassword: appData.admin.mustChangePassword,
       isStandalone: isStandalone(),
       panelVersion: PANEL_VERSION,
+      panelBasePath: appData.panelBasePath || '',
+      ssl: appData.ssl || { ...EMPTY_SSL },
+      updateCommand: UPDATE_COMMAND,
     });
   });
 
-  app.post('/api/settings/update', requireAuth, async (req: Request, res: Response) => {
+  api.post('/settings/update', requireAuth, async (req: Request, res: Response) => {
     const body = req.body || {};
     const { currentPassword, newPassword, newPort, publicHost, firewallAuto, trafficAccounting } = body;
 
@@ -1688,8 +1719,353 @@ async function startServer() {
     });
   });
 
+  // -------------------------------------------------- Domain & HTTPS (SSL)
+  // Caddy reverse proxy with automatic Let's Encrypt (auto-renewal), or a
+  // certbot+nginx fallback when Caddy cannot be installed, or Cloudflare
+  // DNS-01 via certbot when the user picks it. System operations only run
+  // on a standalone Linux install as root, only with explicit confirm,
+  // rate-limited, and secrets (Cloudflare token) are never logged.
+  const sslHits = new Map<string, number[]>();
+  let sslJobRunning = false;
+  const CADDY_SITE = process.env.TIP_CADDY_SITE || '/etc/caddy/conf.d/anytls-panel.caddy';
+  const CADDY_MAIN = process.env.TIP_CADDY_MAIN || '/etc/caddy/Caddyfile';
+
+  function sslGate(req: Request, res: Response): boolean {
+    if (!req.body || req.body.confirm !== true) {
+      res.status(400).json({ error: 'SSL changes require { confirm: true }' });
+      return false;
+    }
+    if (!isStandalone() || os.platform() !== 'linux') {
+      res.status(400).json({
+        error:
+          'Domain HTTPS setup is only available on a standalone Linux install. Use the tip-ui menu on the server, or install the panel standalone first.',
+      });
+      return false;
+    }
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      res.status(400).json({ error: 'Panel is not running as root, so it cannot install/configure Caddy. Run: sudo tip-ui (SSL menu) on the server.' });
+      return false;
+    }
+    const ip = clientIp(req);
+    const now = Date.now();
+    const hits = (sslHits.get(ip) || []).filter((t) => now - t < 60 * 60 * 1000);
+    if (hits.length >= 5) {
+      res.setHeader('Retry-After', '3600');
+      res.status(429).json({ error: 'SSL rate limit: at most 5 attempts per hour. Wait and retry.' });
+      return false;
+    }
+    hits.push(now);
+    sslHits.set(ip, hits);
+    return true;
+  }
+
+  function setSsl(patch: Partial<SslState>): void {
+    appData.ssl = { ...(appData.ssl || EMPTY_SSL), ...patch, updatedAt: new Date().toISOString() };
+    saveData(appData);
+  }
+
+  async function aptInstall(packages: string[]): Promise<void> {
+    await execFileAsync('apt-get', ['update', '-y', '-q'], 300000);
+    await execFileAsync('apt-get', ['install', '-y', '-q', ...packages], 600000);
+  }
+
+  function ensureCaddyImport(): void {
+    fs.mkdirSync(path.dirname(CADDY_SITE), { recursive: true });
+    let main = '';
+    try {
+      main = fs.readFileSync(CADDY_MAIN, 'utf8');
+    } catch {}
+    if (!main.includes('conf.d/*.caddy')) {
+      if (main.trim()) {
+        try {
+          fs.copyFileSync(CADDY_MAIN, `${CADDY_MAIN}.bak-tip`);
+        } catch {}
+      }
+      fs.mkdirSync(path.dirname(CADDY_MAIN), { recursive: true });
+      fs.writeFileSync(CADDY_MAIN, `${main.trimEnd()}\n\nimport ${path.dirname(CADDY_SITE)}/*.caddy\n`, 'utf8');
+    }
+  }
+
+  async function reloadCaddy(): Promise<void> {
+    await execFileAsync('systemctl', ['enable', 'caddy'], 30000).catch(() => {});
+    try {
+      await execFileAsync('systemctl', ['reload', 'caddy'], 60000);
+    } catch {
+      await execFileAsync('systemctl', ['restart', 'caddy'], 60000);
+    }
+  }
+
+  async function verifyHttps(domain: string): Promise<boolean> {
+    for (let i = 0; i < 18; i++) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const r = await fetch(`https://${domain}/api/system-info`, { signal: controller.signal });
+        clearTimeout(timer);
+        if (r.ok) return true;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+    return false;
+  }
+
+  function certExpiry(domain: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      const socket = tls.connect(
+        { host: domain, port: 443, servername: domain, timeout: 8000, rejectUnauthorized: false },
+        () => {
+          const cert: any = socket.getPeerCertificate();
+          socket.destroy();
+          const d = cert && cert.valid_to ? new Date(cert.valid_to) : null;
+          resolve(d && !Number.isNaN(d.getTime()) ? d.toISOString() : null);
+        },
+      );
+      socket.on('timeout', () => {
+        socket.destroy();
+        resolve(null);
+      });
+      socket.on('error', () => resolve(null));
+    });
+  }
+
+  async function runSslSetup(
+    domain: string,
+    provider: 'caddy' | 'cloudflare',
+    cloudflareToken: string,
+    confirmDnsMismatch: boolean,
+  ): Promise<void> {
+    const fail = (message: string) => {
+      console.error(`[Panel] SSL setup for ${domain} failed: ${message}`);
+      setSsl({ domain, provider, status: 'error', lastError: message.slice(0, 500) });
+      addAudit(appData, 'ssl.setup-failed', `${domain}: ${message.slice(0, 200)}`);
+      saveData(appData);
+    };
+    try {
+      setSsl({ domain, provider, status: 'pending', lastError: null });
+      // DNS pre-check: honest error instead of a cryptic ACME failure.
+      let addresses: string[] = [];
+      try {
+        addresses = (await dns.promises.lookup(domain, { all: true })).map((a) => a.address);
+      } catch (err: any) {
+        fail(`DNS lookup failed for ${domain} (${err?.code || 'no record'}). Create an A record pointing to this server (${cachedServerIp}), wait for DNS, then retry.`);
+        return;
+      }
+      if (addresses.length === 0) {
+        fail(`DNS for ${domain} returned no address. Create an A record pointing to ${cachedServerIp} first.`);
+        return;
+      }
+      if (
+        provider === 'caddy' &&
+        cachedServerIp !== '127.0.0.1' &&
+        !addresses.includes(cachedServerIp) &&
+        !confirmDnsMismatch
+      ) {
+        fail(
+          `DNS for ${domain} points to ${addresses.join(', ')}, not this server (${cachedServerIp}). Fix the A record, or retry with DNS-mismatch confirmation if this server has another public IP.`,
+        );
+        return;
+      }
+      if (commandExists('ufw')) {
+        await execFileAsync('ufw', ['allow', '80/tcp'], 15000).catch(() => {});
+        await execFileAsync('ufw', ['allow', '443/tcp'], 15000).catch(() => {});
+      }
+
+      let effectiveProvider: SslState['provider'] = provider;
+      if (provider === 'cloudflare') {
+        if (!commandExists('caddy')) await aptInstall(['caddy']);
+        if (!commandExists('certbot')) await aptInstall(['certbot', 'python3-certbot-dns-cloudflare']);
+        const credDir = '/etc/anytls-panel';
+        fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });
+        const credFile = path.join(credDir, 'cloudflare.ini');
+        fs.writeFileSync(credFile, `dns_cloudflare_api_token = ${cloudflareToken}\n`, { mode: 0o600 });
+        try {
+          fs.chmodSync(credFile, 0o600);
+        } catch {}
+        await execFileAsync(
+          'certbot',
+          [
+            'certonly', '--dns-cloudflare', '--dns-cloudflare-credentials', credFile,
+            '--dns-cloudflare-propagation-seconds', '30',
+            '-d', domain, '--non-interactive', '--agree-tos',
+            '--register-unsafely-without-email', '--keep-until-expiring',
+          ],
+          600000,
+        );
+        const hookDir = '/etc/letsencrypt/renewal-hooks/deploy';
+        fs.mkdirSync(hookDir, { recursive: true });
+        fs.writeFileSync(path.join(hookDir, 'anytls-caddy-reload.sh'), '#!/bin/sh\nsystemctl reload caddy || systemctl restart caddy\n', { mode: 0o755 });
+        ensureCaddyImport();
+        fs.writeFileSync(
+          CADDY_SITE,
+          buildCaddyfile(domain, appData.panelPort, {
+            cert: `/etc/letsencrypt/live/${domain}/fullchain.pem`,
+            key: `/etc/letsencrypt/live/${domain}/privkey.pem`,
+          }),
+          'utf8',
+        );
+        await reloadCaddy();
+      } else {
+        let caddyOk = commandExists('caddy');
+        if (!caddyOk) {
+          try {
+            await aptInstall(['caddy']);
+            caddyOk = commandExists('caddy');
+          } catch (err: any) {
+            console.warn(`[Panel] Caddy install failed (${err.message}); falling back to certbot+nginx.`);
+          }
+        }
+        if (caddyOk) {
+          ensureCaddyImport();
+          fs.writeFileSync(CADDY_SITE, buildCaddyfile(domain, appData.panelPort), 'utf8');
+          await reloadCaddy();
+        } else {
+          effectiveProvider = 'certbot';
+          await aptInstall(['nginx', 'certbot', 'python3-certbot-nginx']);
+          const siteAvail = '/etc/nginx/sites-available/anytls-panel';
+          fs.writeFileSync(siteAvail, buildNginxSite(domain, appData.panelPort), 'utf8');
+          const siteEnabled = '/etc/nginx/sites-enabled/anytls-panel';
+          try {
+            fs.unlinkSync(siteEnabled);
+          } catch {}
+          fs.symlinkSync(siteAvail, siteEnabled);
+          await execFileAsync('nginx', ['-t'], 30000);
+          await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(async () => {
+            await execFileAsync('systemctl', ['restart', 'nginx'], 60000);
+          });
+          await execFileAsync(
+            'certbot',
+            ['--nginx', '-d', domain, '--non-interactive', '--agree-tos', '--register-unsafely-without-email', '--redirect'],
+            600000,
+          );
+        }
+      }
+
+      const ok = await verifyHttps(domain);
+      if (!ok) {
+        fail(
+          `Certificate/proxy configured for ${domain} but https://${domain} did not answer yet. Check: DNS A record -> ${cachedServerIp}, ports 80 and 443 open in the server firewall AND the provider panel, then use "Check status" or run: sudo tip-ui (SSL menu). Caddy keeps retrying issuance automatically.`,
+        );
+        return;
+      }
+      const expiresAt = await certExpiry(domain);
+      appData.publicHost = domain;
+      setSsl({ domain, provider: effectiveProvider, status: 'active', expiresAt, lastError: null });
+      addAudit(appData, 'ssl.setup', `${domain} via ${effectiveProvider}, expires ${expiresAt || 'unknown'}`);
+      saveData(appData);
+      console.log(`[Panel] HTTPS active for ${domain} via ${effectiveProvider}.`);
+    } catch (err: any) {
+      const detail = redactLogText(String(err?.stderr || err?.message || err), [cloudflareToken]).slice(0, 400);
+      fail(`SSL setup error: ${detail}`);
+    } finally {
+      sslJobRunning = false;
+    }
+  }
+
+  api.get('/ssl/status', requireAuth, async (req: Request, res: Response) => {
+    const ssl = appData.ssl || { ...EMPTY_SSL };
+    let live: { reachable: boolean; expiresAt: string | null; error: string | null } | null = null;
+    if (req.query.live === '1' && ssl.domain) {
+      const expiresAt = await certExpiry(ssl.domain);
+      let reachable = false;
+      let error: string | null = null;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const r = await fetch(`https://${ssl.domain}/api/system-info`, { signal: controller.signal });
+        clearTimeout(timer);
+        reachable = r.ok;
+        if (!r.ok) error = `HTTPS answered HTTP ${r.status}`;
+      } catch (err: any) {
+        error = `HTTPS not reachable: ${String(err?.cause?.code || err?.message || err).slice(0, 120)}`;
+      }
+      live = { reachable, expiresAt, error };
+      if (reachable && expiresAt && ssl.expiresAt !== expiresAt) {
+        setSsl({ expiresAt, status: 'active', lastError: null });
+      }
+    }
+    res.json({
+      ssl: appData.ssl || ssl,
+      daysLeft: sslDaysLeft((appData.ssl || ssl).expiresAt),
+      publicHost: appData.publicHost,
+      serverIp: cachedServerIp,
+      panelPort: appData.panelPort,
+      isStandalone: isStandalone(),
+      jobRunning: sslJobRunning,
+      live,
+    });
+  });
+
+  api.post('/ssl/setup', requireAuth, (req: Request, res: Response) => {
+    const domainCheck = validateSslDomain(req.body?.domain);
+    if (!domainCheck.ok) {
+      res.status(400).json({ error: domainCheck.error, field: 'domain' });
+      return;
+    }
+    const provider = req.body?.provider === 'cloudflare' ? 'cloudflare' : 'caddy';
+    const cloudflareToken = typeof req.body?.cloudflareToken === 'string' ? req.body.cloudflareToken.trim() : '';
+    if (provider === 'cloudflare' && cloudflareToken.length < 20) {
+      res.status(400).json({ error: 'Cloudflare API token (Zone:DNS:Edit) is required for the Cloudflare method', field: 'cloudflareToken' });
+      return;
+    }
+    if (!sslGate(req, res)) return;
+    if (sslJobRunning) {
+      res.status(409).json({ error: 'An SSL setup is already running. Wait for it to finish.' });
+      return;
+    }
+    sslJobRunning = true;
+    addAudit(appData, 'ssl.setup-started', `${domainCheck.value} via ${provider}`);
+    saveData(appData);
+    runSslSetup(domainCheck.value, provider, cloudflareToken, req.body?.confirmDnsMismatch === true).catch(() => {});
+    res.status(202).json({
+      success: true,
+      started: true,
+      domain: domainCheck.value,
+      message: 'SSL setup started. It can take a minute; status refreshes in Settings.',
+    });
+  });
+
+  api.post('/ssl/renew', requireAuth, async (req: Request, res: Response) => {
+    if (!sslGate(req, res)) return;
+    const ssl = appData.ssl || EMPTY_SSL;
+    if (!ssl.domain) {
+      res.status(400).json({ error: 'No SSL domain is configured yet' });
+      return;
+    }
+    try {
+      if (ssl.provider === 'cloudflare' || ssl.provider === 'certbot') {
+        await execFileAsync('certbot', ['renew', '--cert-name', ssl.domain], 600000);
+      }
+      if (commandExists('caddy')) await reloadCaddy();
+      const expiresAt = await certExpiry(ssl.domain);
+      setSsl({ expiresAt: expiresAt || ssl.expiresAt, lastError: null });
+      addAudit(appData, 'ssl.renew', ssl.domain);
+      saveData(appData);
+      res.json({ success: true, ssl: appData.ssl, message: 'Renewal check done. Caddy/certbot renew automatically before expiry.' });
+    } catch (err: any) {
+      res.status(500).json({ error: `Renew failed: ${String(err?.stderr || err?.message || err).slice(0, 300)}` });
+    }
+  });
+
+  api.post('/ssl/remove', requireAuth, async (req: Request, res: Response) => {
+    if (!sslGate(req, res)) return;
+    const ssl = appData.ssl || EMPTY_SSL;
+    try {
+      try {
+        fs.unlinkSync(CADDY_SITE);
+      } catch {}
+      if (commandExists('caddy')) await reloadCaddy().catch(() => {});
+      if (appData.publicHost === ssl.domain) appData.publicHost = '';
+      setSsl({ ...EMPTY_SSL });
+      addAudit(appData, 'ssl.remove', ssl.domain || '(none)');
+      saveData(appData);
+      res.json({ success: true, message: 'Domain HTTPS removed. Panel stays available on its IP:port.' });
+    } catch (err: any) {
+      res.status(500).json({ error: `Remove failed: ${String(err?.message || err).slice(0, 300)}` });
+    }
+  });
+
   // -------------------------------------------------- Configs CRUD
-  app.get('/api/configs', requireAuth, async (_req: Request, res: Response) => {
+  api.get('/configs', requireAuth, async (_req: Request, res: Response) => {
     await expireOverdueConfigs();
     res.json({
       configs: appData.configs.map(toAdminConfig),
@@ -1697,11 +2073,12 @@ async function startServer() {
       publicHost: appData.publicHost,
       panelPort: appData.panelPort,
       settings: appData.settings,
+      ssl: appData.ssl || { ...EMPTY_SSL },
       binaryInstalled: Boolean(getAnyTlsBinaryPath()),
     });
   });
 
-  app.post('/api/configs', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs', requireAuth, async (req: Request, res: Response) => {
     const validated = validateConfigInput(req.body || {});
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
@@ -1722,7 +2099,7 @@ async function startServer() {
   });
 
   // Bulk create must be registered before /api/configs/:id routes.
-  app.post('/api/configs/bulk', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs/bulk', requireAuth, async (req: Request, res: Response) => {
     const body = req.body || {};
     const { count, remarkPrefix, startPort } = body;
     if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 100) {
@@ -1795,7 +2172,7 @@ async function startServer() {
     res.json({ success: true, created: created.map(toAdminConfig), skipped });
   });
 
-  app.post('/api/configs/bulk-action', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs/bulk-action', requireAuth, async (req: Request, res: Response) => {
     const body = req.body || {};
     const { ids, action } = body;
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some((i) => typeof i !== 'string')) {
@@ -1850,7 +2227,7 @@ async function startServer() {
     res.json({ success: true, results });
   });
 
-  app.put('/api/configs/:id', requireAuth, async (req: Request, res: Response) => {
+  api.put('/configs/:id', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -1929,7 +2306,7 @@ async function startServer() {
     res.json({ success: true, config: toAdminConfig(cfg) });
   });
 
-  app.delete('/api/configs/:id', requireAuth, async (req: Request, res: Response) => {
+  api.delete('/configs/:id', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -1942,7 +2319,7 @@ async function startServer() {
     res.json({ success: true, message: 'Configuration deleted successfully' });
   });
 
-  app.post('/api/configs/:id/toggle', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs/:id/toggle', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -1962,7 +2339,7 @@ async function startServer() {
     res.json({ success: true, status: cfg.status, config: toAdminConfig(cfg) });
   });
 
-  app.post('/api/configs/:id/renew', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs/:id/renew', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -1986,7 +2363,7 @@ async function startServer() {
     res.json({ success: true, config: toAdminConfig(cfg) });
   });
 
-  app.post('/api/configs/:id/rotate-sub', requireAuth, (req: Request, res: Response) => {
+  api.post('/configs/:id/rotate-sub', requireAuth, (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -1998,7 +2375,7 @@ async function startServer() {
     res.json({ success: true, subToken: cfg.subToken, subUrlPath: `/sub/${cfg.subToken}` });
   });
 
-  app.get('/api/configs/:id/process', requireAuth, async (req: Request, res: Response) => {
+  api.get('/configs/:id/process', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -2021,7 +2398,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/configs/:id/restart-process', requireAuth, async (req: Request, res: Response) => {
+  api.post('/configs/:id/restart-process', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -2051,7 +2428,7 @@ async function startServer() {
   // hostnames only, resolved addresses must all be public, short timeout,
   // bounded concurrency and candidates, rate-limited per client IP.
   const sniScanHits = new Map<string, number[]>();
-  app.post('/api/sni-scan', requireAuth, async (req: Request, res: Response) => {
+  api.post('/sni-scan', requireAuth, async (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
     const hits = (sniScanHits.get(ip) || []).filter((t) => now - t < 60_000);
@@ -2262,7 +2639,7 @@ async function startServer() {
   app.get('/api/sub/:token', handleSubscription);
 
   // -------------------------------------------------- Server status
-  app.get('/api/server/status', requireAuth, async (_req: Request, res: Response) => {
+  api.get('/server/status', requireAuth, async (_req: Request, res: Response) => {
     const { cpuUsage, cpuReady } = sampleCpuUsage();
     const { netRxBps, netTxBps } = sampleNetRates();
     const totalMem = os.totalmem();
@@ -2332,19 +2709,23 @@ async function startServer() {
         error: trafficState.error,
       },
       panelVersion: PANEL_VERSION,
+      panelBasePath: appData.panelBasePath || '',
+      ssl: appData.ssl || { ...EMPTY_SSL },
       warnings: { expiringSoon, trafficHigh },
     });
   });
 
   // Public, minimal system info (no IP, no config data).
-  app.get('/api/system-info', (_req: Request, res: Response) => {
+  const systemInfoHandler = (_req: Request, res: Response) => {
     res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION });
-  });
+  };
+  app.get('/api/system-info', systemInfoHandler);
+  api.get('/system-info', systemInfoHandler);
 
   // -------------------------------------------------- Live logs + diagnostics
   const logHits = new Map<string, number[]>();
 
-  app.get('/api/logs', requireAuth, (req: Request, res: Response) => {
+  api.get('/logs', requireAuth, (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
     const hits = (logHits.get(ip) || []).filter((t) => now - t < 60_000);
@@ -2456,7 +2837,7 @@ async function startServer() {
     return [...found];
   }
 
-  app.get('/api/diagnostics', requireAuth, async (req: Request, res: Response) => {
+  api.get('/diagnostics', requireAuth, async (req: Request, res: Response) => {
     const lang = req.query.lang === 'en' ? 'en' : 'fa';
     const binaryPath = getAnyTlsBinaryPath();
     const [egress, coreVersion, panelCheck, processChecks] = await Promise.all([
@@ -2519,7 +2900,7 @@ async function startServer() {
   });
 
   // -------------------------------------------------- Backup / audit
-  app.get('/api/backup/export', requireAuth, (_req: Request, res: Response) => {
+  api.get('/backup/export', requireAuth, (_req: Request, res: Response) => {
     const stamp = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="anytls-backup-${stamp}.json"`);
@@ -2532,7 +2913,7 @@ async function startServer() {
     );
   });
 
-  app.post('/api/backup/import', requireAuth, async (req: Request, res: Response) => {
+  api.post('/backup/import', requireAuth, async (req: Request, res: Response) => {
     const validated = validateBackup(req.body || {});
     if (!validated.ok) {
       res.status(400).json({ error: `Invalid backup: ${validated.error}` });
@@ -2582,7 +2963,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/audit', requireAuth, (_req: Request, res: Response) => {
+  api.get('/audit', requireAuth, (_req: Request, res: Response) => {
     res.json({ auditLog: appData.auditLog.slice(-100).reverse() });
   });
 
@@ -2604,7 +2985,7 @@ async function startServer() {
     }
   }
 
-  app.get('/api/update/check', requireAuth, async (_req: Request, res: Response) => {
+  api.get('/update/check', requireAuth, async (_req: Request, res: Response) => {
     const now = Date.now();
     if (updateCheckCache && now - updateCheckCache.at < 6 * 60 * 60 * 1000) {
       res.json({ ...updateCheckCache.payload, cached: true });
@@ -2632,7 +3013,13 @@ async function startServer() {
         () => null,
       );
       if (!release && !commit) throw new Error('GitHub API unreachable');
+      const pkg = await fetchJson(
+        `https://raw.githubusercontent.com/${GITHUB_FORK}/main/package.json`,
+      ).catch(() => null);
       panelRepo = {
+        latestVersion: pkg && typeof pkg.version === 'string' ? pkg.version : null,
+        updateAvailable:
+          pkg && typeof pkg.version === 'string' ? compareVersions(pkg.version, PANEL_VERSION) > 0 : null,
         latestRelease: release?.tag_name || null,
         latestCommit: commit?.sha ? String(commit.sha).slice(0, 7) : null,
         latestCommitDate: commit?.commit?.committer?.date || null,
@@ -2654,7 +3041,7 @@ async function startServer() {
     res.json(payload);
   });
 
-  app.post('/api/update/apply', requireAuth, (req: Request, res: Response) => {
+  api.post('/update/apply', requireAuth, (req: Request, res: Response) => {
     if (!req.body || req.body.confirm !== true) {
       res.status(400).json({ error: 'Update requires { confirm: true }' });
       return;
@@ -2663,36 +3050,25 @@ async function startServer() {
       res.status(400).json({ error: 'Panel update is only available on a standalone Linux install' });
       return;
     }
-    const installDir = process.cwd();
-    if (!fs.existsSync(path.join(installDir, '.git'))) {
-      res.status(400).json({
-        error: `No .git directory in ${installDir}; update via git is unavailable. Reinstall from https://github.com/${GITHUB_FORK} or use the CLI update.`,
-      });
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      res.status(400).json({ error: `Panel is not running as root. Update from SSH instead: ${UPDATE_COMMAND}` });
       return;
     }
-
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const backupRoot = `/opt/anytls-panel-backups/${stamp}`;
     addAudit(appData, 'panel.update', `Update started, backup at ${backupRoot}`);
     saveData(appData, { forceBackup: true });
 
-    // Detached updater: backs up data + code, pulls the fork, rebuilds and
-    // restarts the service. Rollback is manual via `anytls` CLI (see README).
+    // Detached updater: fresh clone of the fork + its installer, which
+    // preserves data, backs up, verifies the installed version and
+    // restarts the service. Never reinstalls the old code in place.
     const script = [
       'set -e',
       `mkdir -p "${backupRoot}"`,
       `cp -a "${DATA_DIR}" "${backupRoot}/data" 2>/dev/null || true`,
-      `cd "${installDir}"`,
-      `tar --exclude=node_modules --exclude=dist --exclude=data --exclude=.git -czf "${backupRoot}/code.tar.gz" .`,
-      `git fetch "https://github.com/${GITHUB_FORK}.git" main`,
-      'git reset --hard FETCH_HEAD',
-      'if [ -f package-lock.json ]; then npm ci; else npm install; fi',
-      'npm run build',
-      'if command -v systemd-run >/dev/null 2>&1; then',
-      '  systemd-run --on-active=2s systemctl restart anytls-panel',
-      'else',
-      `  kill ${process.pid} || true`,
-      'fi',
+      'rm -rf /tmp/anytls-update',
+      `git clone --depth 1 "https://github.com/${GITHUB_FORK}.git" /tmp/anytls-update`,
+      'TIP_NONINTERACTIVE=1 bash /tmp/anytls-update/install.sh',
     ].join('\n');
 
     try {
@@ -2701,7 +3077,7 @@ async function startServer() {
       const child = spawn('bash', ['-c', script], {
         detached: true,
         stdio: ['ignore', logFd, logFd],
-        cwd: installDir,
+        cwd: '/tmp',
       });
       child.unref();
       fs.closeSync(logFd);
@@ -2714,12 +3090,13 @@ async function startServer() {
       success: true,
       started: true,
       backupPath: backupRoot,
-      message: 'Update started in background. The panel will restart when the build finishes.',
+      updateCommand: UPDATE_COMMAND,
+      message: 'Update started in background (fresh clone + installer). The panel will restart when it finishes.',
     });
   });
 
   // -------------------------------------------------- Downloads (auth only)
-  app.get('/api/download-zip', requireAuth, (_req: Request, res: Response) => {
+  api.get('/download-zip', requireAuth, (_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="anytls-panel-ubuntu.zip"');
 
@@ -2767,7 +3144,7 @@ async function startServer() {
     archive.finalize();
   });
 
-  app.get('/api/install.sh', requireAuth, (_req: Request, res: Response) => {
+  api.get('/install.sh', requireAuth, (_req: Request, res: Response) => {
     const installScriptPath = path.join(process.cwd(), 'install.sh');
     if (fs.existsSync(installScriptPath)) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -2777,9 +3154,18 @@ async function startServer() {
     }
   });
 
-  app.use('/api', (_req: Request, res: Response) => {
+  api.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'Not found' });
   });
+  app.use(`${BASE_PATH}/api`, api);
+  if (BASE_PATH) {
+    // Admin API is hidden from the root when a base path is set; only the
+    // public subscription endpoints stay at /api/sub/...
+    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+      if (req.path.startsWith('/sub/') || req.path === '/system-info') return next();
+      res.status(404).json({ error: 'Not found' });
+    });
+  }
 
   // -------------------------------------------------- Frontend serving
   if (process.env.NODE_ENV !== 'production') {
@@ -2797,10 +3183,40 @@ async function startServer() {
     const distPath = path.join(process.cwd(), 'dist');
     const indexPath = path.join(distPath, 'index.html');
     if (fs.existsSync(indexPath)) {
-      app.use(express.static(distPath));
-      app.get('*', (_req: Request, res: Response) => {
-        res.sendFile(indexPath);
-      });
+      const indexHtml = fs
+        .readFileSync(indexPath, 'utf8')
+        .replace('</head>', `<script>window.__TIP_BASE__=${JSON.stringify(BASE_PATH)};</script></head>`);
+      const sendIndex = (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(indexHtml);
+      };
+      app.use(
+        express.static(distPath, {
+          index: false,
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            } else if (/\/assets\//.test(filePath) || /-[A-Za-z0-9_-]{8,}\.(js|css|woff2?)$/.test(filePath)) {
+              // Vite hashed assets are content-addressed: cache forever.
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        }),
+      );
+      // Public subscription page always at root /sub/:token.
+      app.get('/sub/:token', sendIndex);
+      if (BASE_PATH) {
+        app.get(BASE_PATH, sendIndex);
+        app.get(`${BASE_PATH}/*`, sendIndex);
+        app.get('*', (_req: Request, res: Response) => {
+          res.status(404).send('Not found');
+        });
+      } else {
+        app.get('*', sendIndex);
+      }
     } else {
       app.get('*', (_req: Request, res: Response) => {
         res.status(503).send('Panel frontend is not built yet. Run: npm run build');
@@ -2818,8 +3234,13 @@ async function startServer() {
     if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
   });
 
-  const server = app.listen(PORT, '0.0.0.0', async () => {
-    console.log(`TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://0.0.0.0:${PORT}`);
+  const BIND_HOST = ['127.0.0.1', '0.0.0.0', '::'].includes(process.env.PANEL_BIND || '')
+    ? (process.env.PANEL_BIND as string)
+    : '0.0.0.0';
+  const server = app.listen(PORT, BIND_HOST, async () => {
+    console.log(
+      `TipsTopNetwork AnyTLS Panel v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${BASE_PATH}`,
+    );
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
     try {
       await expireOverdueConfigs();

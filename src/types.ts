@@ -33,10 +33,31 @@ export interface AnyTlsConfig {
   trafficHistory: TrafficPoint[];
 }
 
+export interface SslState {
+  domain: string;
+  provider: 'caddy' | 'cloudflare' | 'certbot' | 'acme-ip';
+  status: 'none' | 'pending' | 'active' | 'error';
+  expiresAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface SslStatusResponse {
+  ssl: SslState;
+  daysLeft: number | null;
+  publicHost: string;
+  serverIp: string;
+  panelPort: number;
+  isStandalone: boolean;
+  jobRunning: boolean;
+  live: { reachable: boolean; expiresAt: string | null; error: string | null } | null;
+}
+
 export interface ConfigsResponse {
   configs: AnyTlsConfig[];
   serverIp: string;
   publicHost: string;
+  ssl?: SslState;
   binaryInstalled: boolean;
 }
 
@@ -137,6 +158,8 @@ export interface ServerStatus {
   trafficAccounting: TrafficAccounting;
   panelVersion: string;
   settings?: { firewallAuto: boolean; trafficAccounting: boolean };
+  panelBasePath?: string;
+  ssl?: SslState;
   warnings: ServerWarnings;
 }
 
@@ -181,6 +204,14 @@ export interface UpdateCheckResponse {
   coreCurrent?: string;
   panelLatest?: string;
   error?: string;
+  anytlsGo?: { latestVersion?: string; url?: string; error?: string };
+  panelRepo?: {
+    latestVersion?: string | null;
+    updateAvailable?: boolean | null;
+    latestCommit?: string | null;
+    url?: string;
+    error?: string;
+  };
 }
 
 export interface SystemInfo {
