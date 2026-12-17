@@ -145,11 +145,17 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     if (config.certPinSha256) {
       query.set('pinSHA256', config.certPinSha256);
       query.set('insecure', '1');
-    } else if (config.insecure) {
-      query.set('insecure', '1');
     }
+    query.set('alpn', 'h3');
+    if (config.obfsPassword) {
+      query.set('obfs', 'salamander');
+      query.set('obfs-password', config.obfsPassword);
+    }
+    const hopping = config.portRangeEnd && config.portRangeEnd > config.port;
+    if (hopping) query.set('mport', `${config.port}-${config.portRangeEnd}`);
     const qs = query.toString();
-    return `hysteria2://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
+    const authorityPort = hopping ? `${config.port}-${config.portRangeEnd}` : String(config.port);
+    return `hysteria2://${encodeURIComponent(config.password)}@${cleanHost}:${authorityPort}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
   }
   // Always sni + insecure=1: self-signed cert, no connect without them.
   const query = `?sni=${encodeURIComponent(effectiveSni(config.sni))}&insecure=1`;
@@ -211,7 +217,10 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
             type: 'hysteria2',
             tag: 'proxy',
             server: cleanHost,
-            server_port: config.port,
+            ...(config.portRangeEnd && config.portRangeEnd > config.port
+              ? { server_ports: [`${config.port}:${config.portRangeEnd}`], hop_interval: `${config.hopIntervalSec || 30}s` }
+              : { server_port: config.port }),
+            ...(config.obfsPassword ? { obfs: { type: 'salamander', password: config.obfsPassword } } : {}),
             password: config.password,
             tls: {
               enabled: true,
@@ -348,6 +357,13 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
       ...(config.sni ? [`    sni: ${yamlQuote(config.sni)}`] : []),
       `    skip-cert-verify: ${config.certPinSha256 || config.insecure ? 'true' : 'false'}`,
       ...(config.certPinSha256 ? [`    fingerprint: ${yamlQuote(config.certPinSha256)}`] : []),
+      ...(config.portRangeEnd && config.portRangeEnd > config.port
+        ? [`    ports: ${yamlQuote(`${config.port}-${config.portRangeEnd}`)}`, `    hop-interval: ${config.hopIntervalSec || 30}`]
+        : []),
+      ...(config.obfsPassword
+        ? ['    obfs: salamander', `    obfs-password: ${yamlQuote(config.obfsPassword)}`]
+        : []),
+      '    alpn: [h3]',
       '    udp: true',
     );
   }
