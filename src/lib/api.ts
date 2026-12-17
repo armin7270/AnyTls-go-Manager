@@ -14,6 +14,7 @@ import type {
   RenewOptions,
   RotateSubResponse,
   ServerStatus,
+  SniProbeResult,
   SettingsUpdatePayload,
   SettingsUpdateResponse,
   SubInfo,
@@ -186,6 +187,13 @@ export const api = {
     await apiRequest('/api/configs/bulk-action', {
       method: 'POST',
       body: JSON.stringify({ ids, action, ...(renew ? { renew } : {}) }),
+    });
+  },
+
+  async sniScan(candidates?: string[]): Promise<{ results: SniProbeResult[]; scannedAt: string }> {
+    return apiRequest('/api/sni-scan', {
+      method: 'POST',
+      body: JSON.stringify(candidates ? { candidates } : {}),
     });
   },
 

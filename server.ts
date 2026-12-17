@@ -17,6 +17,7 @@ import os from 'os';
 import net from 'net';
 import crypto from 'crypto';
 import dns from 'dns';
+import tls from 'tls';
 import { spawn, ChildProcess, execFile } from 'child_process';
 import * as archiverModule from 'archiver';
 
@@ -42,8 +43,15 @@ import {
   buildDiagnosticReport,
   DEFAULT_SNI,
   effectiveSni,
+  effectiveSniList,
   parseCoreVersion,
   classifyLogLevel,
+  subscriptionSummary,
+  SNI_SCAN_CANDIDATES,
+  SNI_SCAN_MAX_CANDIDATES,
+  isPrivateOrReservedIp,
+  isValidHostname,
+  type SniProbeResult,
   MAX_LOG_ENTRIES,
   MAX_LOG_MESSAGE_CHARS,
   type LogEntry,
@@ -518,6 +526,7 @@ interface ProcessInfo {
   /** Eligible for watchdog keep-alive (was running, or freshly created/enabled). */
   keepAlive: boolean;
   intentionalStop: boolean;
+  restartCount: number;
 }
 
 const activeProcesses = new Map<string, ProcessInfo>();
@@ -708,6 +717,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
   const existing = activeProcesses.get(config.id);
   const keepAlive = existing?.keepAlive ?? true;
   const previousLogs = existing?.logs ?? [];
+  const restartCount = existing ? (existing.restartCount ?? 0) + 1 : 0;
 
   // Stop our own process for this config first, then wait for the port.
   if (existing?.process) {
@@ -724,6 +734,7 @@ async function startAnyTlsServer(config: StoredConfig): Promise<boolean> {
     lastAttemptAt: Date.now(),
     keepAlive,
     intentionalStop: false,
+    restartCount,
   };
   activeProcesses.set(config.id, info);
 
@@ -1220,6 +1231,7 @@ function createStoredConfig(
     port: v.port,
     password: v.password || crypto.randomBytes(16).toString('base64url'),
     sni: v.sni,
+    sniList: v.sniList,
     trafficLimitGB: v.trafficLimitGB,
     trafficUsedBytes: 0,
     expireDays: v.expireDays,
@@ -1735,6 +1747,7 @@ async function startServer() {
       remark: remarkPrefix.trim(),
       port: firstPort,
       sni: body.sni,
+      sniList: body.sniList,
       trafficLimitGB: body.trafficLimitGB,
       expireDays: body.expireDays,
       notes: body.notes,
@@ -1849,6 +1862,7 @@ async function startServer() {
       port: body.port !== undefined ? body.port : cfg.port,
       password: body.password !== undefined && body.password !== '' ? body.password : cfg.password,
       sni: body.sni !== undefined ? body.sni : cfg.sni,
+      sniList: body.sniList !== undefined ? body.sniList : cfg.sniList,
       trafficLimitGB: body.trafficLimitGB !== undefined ? body.trafficLimitGB : cfg.trafficLimitGB,
       expireDays: body.expireDays !== undefined ? body.expireDays : cfg.expireDays,
       notes: body.notes !== undefined ? body.notes : cfg.notes,
@@ -1876,6 +1890,7 @@ async function startServer() {
     cfg.port = v.port;
     cfg.password = v.password as string;
     cfg.sni = v.sni;
+    cfg.sniList = v.sniList;
     cfg.trafficLimitGB = v.trafficLimitGB;
     cfg.notes = v.notes;
     cfg.tags = v.tags;
@@ -2028,6 +2043,90 @@ async function startServer() {
     });
   });
 
+
+  // -------------------------------------------------- SNI scan (admin only)
+  // Server half of the SNI scan: TLS handshake to candidate:443 with cert
+  // validation + latency. The browser half (reachability from the user's
+  // Iran network) runs in the panel UI; ranking combines both. SSRF-safe:
+  // hostnames only, resolved addresses must all be public, short timeout,
+  // bounded concurrency and candidates, rate-limited per client IP.
+  const sniScanHits = new Map<string, number[]>();
+  app.post('/api/sni-scan', requireAuth, async (req: Request, res: Response) => {
+    const ip = clientIp(req);
+    const now = Date.now();
+    const hits = (sniScanHits.get(ip) || []).filter((t) => now - t < 60_000);
+    if (hits.length >= 6) {
+      res.status(429).json({ error: 'SNI scan rate limit: wait a minute and retry' });
+      return;
+    }
+    hits.push(now);
+    sniScanHits.set(ip, hits);
+
+    const raw: unknown[] = Array.isArray(req.body?.candidates) ? req.body.candidates : SNI_SCAN_CANDIDATES;
+    const candidates: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const domain = item.trim().toLowerCase();
+      if (!isValidHostname(domain)) {
+        res.status(400).json({ error: `Invalid SNI candidate: ${item}`, field: 'candidates' });
+        return;
+      }
+      if (!candidates.includes(domain)) candidates.push(domain);
+    }
+    if (candidates.length === 0 || candidates.length > SNI_SCAN_MAX_CANDIDATES) {
+      res.status(400).json({ error: `candidates must be 1..${SNI_SCAN_MAX_CANDIDATES} hostnames`, field: 'candidates' });
+      return;
+    }
+
+    const probe = async (domain: string): Promise<SniProbeResult> => {
+      const started = Date.now();
+      try {
+        const addresses = await dns.promises.lookup(domain, { all: true });
+        if (addresses.length === 0) return { domain, ok: false, ms: null, error: 'DNS: no address' };
+        if (addresses.some((a) => isPrivateOrReservedIp(a.address))) {
+          return { domain, ok: false, ms: null, error: 'resolves to a private/reserved address (blocked)' };
+        }
+        const target = addresses[0].address;
+        return await new Promise<SniProbeResult>((resolve) => {
+          const socket = tls.connect(
+            { host: target, port: 443, servername: domain, timeout: 4000, rejectUnauthorized: true },
+            () => {
+              const ms = Date.now() - started;
+              const authorized = socket.authorized;
+              socket.destroy();
+              resolve(
+                authorized
+                  ? { domain, ok: true, ms, error: null }
+                  : { domain, ok: false, ms, error: 'certificate not authorized' },
+              );
+            },
+          );
+          socket.on('timeout', () => {
+            socket.destroy();
+            resolve({ domain, ok: false, ms: null, error: 'TLS timeout (4s)' });
+          });
+          socket.on('error', (err: Error) => {
+            resolve({ domain, ok: false, ms: null, error: `TLS: ${err.message}`.slice(0, 120) });
+          });
+        });
+      } catch (err: any) {
+        return { domain, ok: false, ms: null, error: `DNS: ${err?.code || err?.message || 'failed'}`.slice(0, 120) };
+      }
+    };
+
+    const results: SniProbeResult[] = [];
+    const queue = [...candidates];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const domain = queue.shift() as string;
+        results.push(await probe(domain));
+      }
+    });
+    await Promise.all(workers);
+    results.sort((a, b) => candidates.indexOf(a.domain) - candidates.indexOf(b.domain));
+    res.json({ results, scannedAt: new Date().toISOString() });
+  });
+
   // -------------------------------------------------- Public subscription
   // Path-based format (/api/sub/:token/hiddify) is the primary form since
   // 1.0.2: a ?format= query inside the hiddify://import/ deep link made
@@ -2064,6 +2163,7 @@ async function startServer() {
       port: cfg.port,
       password: cfg.password,
       sni: cfg.sni,
+      sniList: cfg.sniList,
       insecure: cfg.insecure,
       remark: cfg.remark,
     };
@@ -2091,17 +2191,25 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
+    // Rotating SNI: one link per SNI so Hiddify can auto-select among them.
+    const rotationLinks = effectiveSniList(params).map((sni) =>
+      generateAnyTlsLink({
+        ...params,
+        sni,
+        remark: effectiveSniList(params).length === 1 ? cfg.remark : `${cfg.remark} · ${sni}`,
+      }),
+    );
     if (format === 'anytls') {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.send(link + '\n');
+      res.send(rotationLinks.join('\n') + '\n');
       return;
     }
     if (format === 'hiddify') {
       // Base64 link list: the format Hiddify imports as a subscription.
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.send(Buffer.from(link + '\n', 'utf-8').toString('base64') + '\n');
+      res.send(Buffer.from(rotationLinks.join('\n') + '\n', 'utf-8').toString('base64') + '\n');
       return;
     }
     if (format === 'singbox') {
@@ -2124,14 +2232,18 @@ async function startServer() {
       return;
     }
 
-    const status = cfg.status === 'active' && isExpired(cfg) ? 'expired' : cfg.status;
+    const summary = subscriptionSummary(cfg);
     res.json({
       remark: cfg.remark,
-      status,
-      trafficUsedBytes: cfg.trafficUsedBytes,
+      status: summary.status,
+      trafficUsedBytes: summary.trafficUsedBytes,
       trafficLimitGB: cfg.trafficLimitGB,
+      trafficLimitBytes: summary.trafficLimitBytes,
+      trafficRemainingBytes: summary.trafficRemainingBytes,
+      trafficPercent: summary.trafficPercent,
       expireAt: cfg.expireAt,
-      daysRemaining: daysRemaining(cfg.expireAt),
+      daysRemaining: summary.daysRemaining,
+      updatedAt: summary.updatedAt,
       host,
       port: cfg.port,
       sni: cfg.sni,
@@ -2387,6 +2499,18 @@ async function startServer() {
         listening: processChecks[i].isListening,
         sni: effectiveSni(c.sni),
         insecure: true,
+        uptimeSeconds: (() => {
+          const startedAt = activeProcesses.get(c.id)?.startedAt;
+          return startedAt ? Math.max(0, Math.round((Date.now() - new Date(startedAt).getTime()) / 1000)) : null;
+        })(),
+        restartCount: activeProcesses.get(c.id)?.restartCount ?? 0,
+        trafficLastHourBytes: (() => {
+          const hist = (c.trafficHistory || []).filter(
+            (h) => Date.now() - new Date(h.t).getTime() <= 3600_000,
+          );
+          if (hist.length < 2) return null;
+          return Math.max(0, hist[hist.length - 1].usedBytes - hist[0].usedBytes);
+        })(),
         error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
       })),
       recentErrors,

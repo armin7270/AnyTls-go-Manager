@@ -26,8 +26,18 @@ import {
   effectiveSni,
   parseCoreVersion,
   classifyLogLevel,
+  subscriptionSummary,
+  rankSniCandidates,
+  sniLatencyBand,
+  isPrivateOrReservedIp,
+  effectiveSniList,
   type LogEntry,
 } from '../server/core';
+import {
+  hiddifyDirectImportLink,
+  hiddifySubscriptionImportLink,
+  subscriptionFetchWarning,
+} from '../src/lib/formatters';
 
 const validInput = {
   remark: 'User-01',
@@ -518,4 +528,130 @@ test('buildDiagnosticReport is honest about unavailable data and carries checkli
   assert.match(report, /timeout/);
   assert.match(report, /Hiddify/);
   assert.ok(!report.includes('password='));
+});
+
+
+test('hiddify direct deep link needs no server fetch and keeps sni+insecure', () => {
+  const direct = 'anytls://secret@203.0.113.7:8443?sni=zoom.us&insecure=1#User-01';
+  const deep = hiddifyDirectImportLink(direct);
+  assert.equal(deep, `hiddify://import/${direct}`);
+  assert.ok(!deep.includes('/api/sub/'), 'direct import must not fetch the panel');
+  const sub = hiddifySubscriptionImportLink('https://vpn.example.com', 'tok123', 'User 01');
+  assert.equal(sub, 'hiddify://import/https://vpn.example.com/api/sub/tok123/hiddify#User%2001');
+});
+
+test('subscriptionFetchWarning: http/IP warns, https domain does not', () => {
+  assert.equal(subscriptionFetchWarning('http://203.0.113.7:2053'), true);
+  assert.equal(subscriptionFetchWarning('https://203.0.113.7:2053'), true);
+  assert.equal(subscriptionFetchWarning('http://vpn.example.com'), true);
+  assert.equal(subscriptionFetchWarning('https://vpn.example.com'), false);
+  assert.equal(subscriptionFetchWarning('not a url'), true);
+});
+
+test('subscriptionSummary: active usage, remaining and percent', () => {
+  const now = new Date('2026-12-17T10:00:00Z');
+  const sum = subscriptionSummary(
+    { status: 'active', expireAt: '2027-01-16T10:00:00Z', trafficLimitGB: 10, trafficUsedBytes: 2.5 * 1024 ** 3 },
+    now,
+  );
+  assert.equal(sum.status, 'active');
+  assert.equal(sum.trafficLimitBytes, 10 * 1024 ** 3);
+  assert.equal(sum.trafficRemainingBytes, 7.5 * 1024 ** 3);
+  assert.equal(Math.round(sum.trafficPercent ?? -1), 25);
+  assert.equal(sum.daysRemaining, 30);
+  assert.equal(sum.updatedAt, now.toISOString());
+});
+
+test('subscriptionSummary: traffic-exhausted, expired, disabled, unlimited', () => {
+  const now = new Date('2026-12-17T10:00:00Z');
+  assert.equal(
+    subscriptionSummary({ status: 'active', expireAt: null, trafficLimitGB: 1, trafficUsedBytes: 2 * 1024 ** 3 }, now).status,
+    'traffic-exhausted',
+  );
+  assert.equal(
+    subscriptionSummary({ status: 'active', expireAt: '2026-12-01T00:00:00Z', trafficLimitGB: 0, trafficUsedBytes: 0 }, now).status,
+    'expired',
+  );
+  assert.equal(
+    subscriptionSummary({ status: 'disabled', expireAt: null, trafficLimitGB: 0, trafficUsedBytes: 0 }, now).status,
+    'disabled',
+  );
+  const unlim = subscriptionSummary({ status: 'active', expireAt: null, trafficLimitGB: 0, trafficUsedBytes: 123 }, now);
+  assert.equal(unlim.trafficLimitBytes, null);
+  assert.equal(unlim.trafficRemainingBytes, null);
+  assert.equal(unlim.trafficPercent, null);
+  assert.equal(unlim.daysRemaining, null);
+});
+
+test('SNI scan ranking: browser latency asc, unreachable rejected last', () => {
+  const server = [
+    { domain: 'a.com', ok: true, ms: 50, error: null },
+    { domain: 'b.com', ok: true, ms: 20, error: null },
+    { domain: 'c.com', ok: true, ms: 10, error: null },
+  ];
+  const browser = [
+    { domain: 'a.com', ok: true, ms: 900, error: null },
+    { domain: 'b.com', ok: true, ms: 120, error: null },
+    { domain: 'c.com', ok: false, ms: null, error: 'unreachable / timeout from browser' },
+  ];
+  const ranks = rankSniCandidates(server, browser);
+  assert.deepEqual(ranks.map((r) => r.domain), ['b.com', 'a.com', 'c.com']);
+  assert.equal(ranks[2].rejected, true);
+});
+
+test('SNI latency bands: green <=300, yellow <=800, red above/failed', () => {
+  assert.equal(sniLatencyBand(120, true), 'green');
+  assert.equal(sniLatencyBand(300, true), 'green');
+  assert.equal(sniLatencyBand(301, true), 'yellow');
+  assert.equal(sniLatencyBand(800, true), 'yellow');
+  assert.equal(sniLatencyBand(801, true), 'red');
+  assert.equal(sniLatencyBand(null, false), 'red');
+});
+
+test('SNI scan SSRF guard: private/reserved IPs blocked', () => {
+  for (const ip of ['127.0.0.1', '10.0.0.5', '192.168.1.1', '172.16.0.1', '169.254.1.1', '::1', 'fe80::1', 'fd00::1']) {
+    assert.equal(isPrivateOrReservedIp(ip), true, ip);
+  }
+  for (const ip of ['1.1.1.1', '8.8.8.8', '172.32.0.1']) {
+    assert.equal(isPrivateOrReservedIp(ip), false, ip);
+  }
+});
+
+test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', () => {
+  const v = validateConfigInput({
+    remark: 'Rot', port: 8443, password: 'secret-pass-1',
+    sni: 'zoom.us', sniList: ['yahoo.com', 'zoom.us', 'cloudflare.com', 'speedtest.net'],
+    trafficLimitGB: 0, expireDays: 0,
+  });
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.value.sniList, ['zoom.us', 'yahoo.com', 'cloudflare.com', 'speedtest.net']);
+  const bad = validateConfigInput({
+    remark: 'Rot', port: 8443, password: 'secret-pass-1',
+    sni: 'zoom.us', sniList: ['not a host'], trafficLimitGB: 0, expireDays: 0,
+  });
+  assert.equal(bad.ok, false);
+
+  const params = { host: '203.0.113.10', port: 8443, password: 'secret-pass-1', sni: 'zoom.us', sniList: v.value.sniList, remark: 'Rot' };
+  assert.deepEqual(effectiveSniList(params), v.value.sniList);
+  const full: any = generateSingBoxFull(params);
+  const group = full.outbounds.find((o: any) => o.type === 'urltest');
+  assert.ok(group, 'urltest group exists');
+  assert.equal(group.tag, 'proxy');
+  assert.deepEqual(group.outbounds, ['proxy-1', 'proxy-2', 'proxy-3', 'proxy-4']);
+  assert.equal(group.url, 'https://www.gstatic.com/generate_204');
+  assert.equal(group.interval, '3m');
+  assert.equal(group.tolerance, 50);
+  const members = full.outbounds.filter((o: any) => o.type === 'anytls');
+  assert.deepEqual(members.map((o: any) => o.tls.server_name), v.value.sniList);
+  assert.ok(members.every((o: any) => o.tls.insecure === true && o.min_idle_session === 1));
+  assert.equal(full.route.final, 'proxy');
+
+  const clash = generateClash(params);
+  assert.match(clash, /type: url-test/);
+  for (const sni of v.value.sniList) assert.ok(clash.includes(`sni: "${sni}"`), sni);
+
+  // Single SNI keeps the plain shape (no group).
+  const single: any = generateSingBoxFull({ ...params, sniList: ['zoom.us'] });
+  assert.equal(single.outbounds[0].type, 'anytls');
+  assert.equal(single.outbounds[0].tag, 'proxy');
 });

@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.2';
+export const PANEL_VERSION = '1.0.3';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -14,6 +14,104 @@ export const PANEL_VERSION = '1.0.2';
  */
 export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
 export const DEFAULT_SNI: string = SNI_PRESETS[0];
+
+/** SNI scan candidates: upstream presets + well-known clean domains.
+ *  A suggestion list only — the scan ranks them, Hiddify proves them. */
+export const SNI_SCAN_CANDIDATES: string[] = [
+  ...SNI_PRESETS,
+  'www.google.com',
+  'www.microsoft.com',
+  'www.apple.com',
+  'www.amazon.com',
+];
+export const SNI_SCAN_MAX_CANDIDATES = 12;
+
+/** Private/reserved IP check so the server-side scan can never be aimed
+ *  at internal addresses (SSRF guard). */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const v = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (v.includes(':')) {
+    return (
+      v === '::1' ||
+      v === '::' ||
+      v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb') ||
+      v.startsWith('fc') || v.startsWith('fd') ||
+      v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') || v.startsWith('::ffff:192.168.')
+    );
+  }
+  const parts = v.split('.').map((x) => Number(x));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
+export interface SniProbeResult {
+  domain: string;
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
+}
+
+export interface SniRankEntry {
+  domain: string;
+  server: SniProbeResult | null;
+  browser: SniProbeResult | null;
+  /** Lower is better; null when rejected (browser path unreachable). */
+  score: number | null;
+  rejected: boolean;
+  reason: string | null;
+}
+
+/**
+ * Ranks SNI candidates for the Iran path: the browser probe (from the
+ * user's own network in Iran) decides reachability and dominates the
+ * score; the server TLS probe is a secondary signal. A candidate the
+ * browser cannot reach is rejected no matter how fast the server sees it.
+ * This is a suggestion from a scan, never a guarantee — the real proof
+ * is connecting in Hiddify.
+ */
+export function rankSniCandidates(
+  serverResults: SniProbeResult[],
+  browserResults: SniProbeResult[],
+): SniRankEntry[] {
+  const byDomain = new Map<string, SniRankEntry>();
+  const ensure = (domain: string): SniRankEntry => {
+    let e = byDomain.get(domain);
+    if (!e) {
+      e = { domain, server: null, browser: null, score: null, rejected: false, reason: null };
+      byDomain.set(domain, e);
+    }
+    return e;
+  };
+  for (const r of serverResults) ensure(r.domain).server = r;
+  for (const r of browserResults) ensure(r.domain).browser = r;
+  for (const e of byDomain.values()) {
+    if (!e.browser || !e.browser.ok || e.browser.ms === null) {
+      e.rejected = true;
+      e.reason = e.browser?.error || 'unreachable from browser';
+      e.score = null;
+    } else {
+      const serverMs = e.server?.ok && e.server.ms !== null ? e.server.ms : 4000;
+      e.score = e.browser.ms * 2 + serverMs;
+      e.rejected = false;
+      e.reason = null;
+    }
+  }
+  return [...byDomain.values()].sort((a, b) => {
+    if (a.rejected !== b.rejected) return a.rejected ? 1 : -1;
+    const am = a.browser?.ms ?? Infinity;
+    const bm = b.browser?.ms ?? Infinity;
+    if (am !== bm) return am - bm;
+    return (a.score ?? Infinity) - (b.score ?? Infinity);
+  });
+}
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 
@@ -28,6 +126,8 @@ export interface StoredConfig {
   port: number;
   password: string;
   sni: string;
+  /** Rotating SNI list (1..4); sni is always the first entry. Optional for legacy data. */
+  sniList?: string[];
   trafficLimitGB: number;
   trafficUsedBytes: number;
   expireDays: number;
@@ -168,6 +268,7 @@ export interface NormalizedConfigInput {
   /** undefined means "generate one" (create) or "keep current" (update). */
   password?: string;
   sni: string;
+  sniList: string[];
   trafficLimitGB: number;
   expireDays: number;
   notes: string;
@@ -278,7 +379,24 @@ export function validateConfigInput(
     insecure = input.insecure;
   }
 
-  return { ok: true, value: { remark, port, password, sni, trafficLimitGB, expireDays, notes, tags, insecure } };
+  // Rotating SNI list (optional, 1..4). Primary sni stays first.
+  let sniList: string[] = [sni];
+  if (input.sniList !== undefined && input.sniList !== null) {
+    if (!Array.isArray(input.sniList) || input.sniList.length < 1 || input.sniList.length > 4) {
+      return fail('sniList must be an array of 1 to 4 hostnames', 'sniList');
+    }
+    const cleaned: string[] = [];
+    for (const item of input.sniList) {
+      if (typeof item !== 'string' || !isValidHostname(item.trim().toLowerCase())) {
+        return fail('sniList entries must be valid hostnames', 'sniList');
+      }
+      const d = item.trim().toLowerCase();
+      if (!cleaned.includes(d)) cleaned.push(d);
+    }
+    sniList = [...(sni ? [sni] : []), ...cleaned.filter((d) => d !== sni)].slice(0, 4);
+  }
+
+  return { ok: true, value: { remark, port, password, sni, sniList, trafficLimitGB, expireDays, notes, tags, insecure } };
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +517,47 @@ export function daysRemaining(expireAt: string | null | undefined, now: Date = n
   return days === 0 ? 0 : days;
 }
 
+export type SubscriptionStatus = 'active' | 'disabled' | 'expired' | 'traffic-exhausted';
+
+export interface SubscriptionSummary {
+  status: SubscriptionStatus;
+  trafficUsedBytes: number;
+  trafficLimitBytes: number | null; // null = unlimited
+  trafficRemainingBytes: number | null; // null = unlimited
+  trafficPercent: number | null; // null = unlimited
+  daysRemaining: number | null; // null = no expiry date
+  updatedAt: string;
+}
+
+/** Public subscription-page summary. Carries usage/time only — never the
+ *  config password, sub token or any admin data. */
+export function subscriptionSummary(
+  cfg: Pick<StoredConfig, 'status' | 'expireAt' | 'trafficLimitGB' | 'trafficUsedBytes'>,
+  now: Date = new Date(),
+): SubscriptionSummary {
+  const used = Math.max(0, Math.round(cfg.trafficUsedBytes || 0));
+  const limitBytes = cfg.trafficLimitGB > 0 ? Math.round(cfg.trafficLimitGB * 1024 ** 3) : null;
+  const timeExpired = !!cfg.expireAt && new Date(cfg.expireAt).getTime() <= now.getTime();
+  const trafficExhausted = limitBytes !== null && used >= limitBytes;
+  const status: SubscriptionStatus =
+    cfg.status === 'disabled'
+      ? 'disabled'
+      : trafficExhausted
+        ? 'traffic-exhausted'
+        : timeExpired || cfg.status === 'expired'
+          ? 'expired'
+          : 'active';
+  return {
+    status,
+    trafficUsedBytes: used,
+    trafficLimitBytes: limitBytes,
+    trafficRemainingBytes: limitBytes === null ? null : Math.max(0, limitBytes - used),
+    trafficPercent: limitBytes === null ? null : Math.min(100, (used / limitBytes) * 100),
+    daysRemaining: daysRemaining(cfg.expireAt, now),
+    updatedAt: now.toISOString(),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Client link / outbound generators
 // ---------------------------------------------------------------------------
@@ -408,6 +567,7 @@ export interface LinkParams {
   port: number;
   password: string;
   sni?: string;
+  sniList?: string[];
   insecure?: boolean;
   remark: string;
 }
@@ -420,6 +580,30 @@ function hostForUrl(host: string): string {
 export function effectiveSni(sni?: string | null): string {
   const v = typeof sni === 'string' ? sni.trim().toLowerCase() : '';
   return v && isValidHostname(v) ? v : DEFAULT_SNI;
+}
+
+export const SNI_ROTATION_MAX = 4;
+
+/** Rotating SNI list actually emitted (1..4, primary first, deduped). */
+export function effectiveSniList(params: Pick<LinkParams, 'sni' | 'sniList'>): string[] {
+  const out: string[] = [effectiveSni(params.sni)];
+  for (const item of params.sniList || []) {
+    const d = typeof item === 'string' ? item.trim().toLowerCase() : '';
+    if (d && isValidHostname(d) && !out.includes(d)) out.push(d);
+    if (out.length >= SNI_ROTATION_MAX) break;
+  }
+  return out;
+}
+
+/** Latency band for the SNI scan UI. Thresholds are shown in the UI. */
+export const SNI_BAND_GREEN_MAX_MS = 300;
+export const SNI_BAND_YELLOW_MAX_MS = 800;
+export type SniLatencyBand = 'green' | 'yellow' | 'red';
+export function sniLatencyBand(ms: number | null, ok: boolean): SniLatencyBand {
+  if (!ok || ms === null) return 'red';
+  if (ms <= SNI_BAND_GREEN_MAX_MS) return 'green';
+  if (ms <= SNI_BAND_YELLOW_MAX_MS) return 'yellow';
+  return 'red';
 }
 
 export function generateAnyTlsLink(params: LinkParams): string {
@@ -466,6 +650,46 @@ function yamlString(value: string): string {
  * builds DNS/routing from its own settings, so Hiddify users also need the
  * in-app guide; this file is exact for sing-box clients.
  */
+
+/**
+ * sing-box outbounds: one AnyTLS outbound, or — with a rotating SNI list —
+ * identical AnyTLS outbounds differing only by TLS server_name inside a
+ * urltest group (tag "proxy") so the client auto-picks the fastest healthy
+ * SNI and switches on failure/slowness. urltest params per sing-box docs:
+ * url generate_204, interval 3m, tolerance 50ms.
+ */
+export function singBoxOutbounds(params: LinkParams): Record<string, unknown>[] {
+  const list = effectiveSniList(params);
+  const make = (tag: string, sni: string): Record<string, unknown> => ({
+    type: 'anytls',
+    tag,
+    server: params.host,
+    server_port: params.port,
+    password: params.password,
+    idle_session_check_interval: '30s',
+    idle_session_timeout: '30s',
+    min_idle_session: 1,
+    tls: { enabled: true, server_name: sni, insecure: true },
+    domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
+  });
+  if (list.length === 1) {
+    return [make('proxy', list[0]), { type: 'direct', tag: 'direct' }];
+  }
+  const tags = list.map((_, i) => `proxy-${i + 1}`);
+  return [
+    {
+      type: 'urltest',
+      tag: 'proxy',
+      outbounds: tags,
+      url: 'https://www.gstatic.com/generate_204',
+      interval: '3m',
+      tolerance: 50,
+    },
+    ...list.map((sni, i) => make(tags[i], sni)),
+    { type: 'direct', tag: 'direct' },
+  ];
+}
+
 export function generateSingBoxFull(params: LinkParams): Record<string, unknown> {
   return {
     log: { level: 'info', timestamp: true },
@@ -504,25 +728,7 @@ export function generateSingBoxFull(params: LinkParams): Record<string, unknown>
       },
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
-    outbounds: [
-      {
-        type: 'anytls',
-        tag: 'proxy',
-        server: params.host,
-        server_port: params.port,
-        password: params.password,
-        idle_session_check_interval: '30s',
-        idle_session_timeout: '30s',
-        min_idle_session: 0,
-        tls: {
-          enabled: true,
-          server_name: effectiveSni(params.sni),
-          insecure: true,
-        },
-        domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
-      },
-      { type: 'direct', tag: 'direct' },
-    ],
+    outbounds: singBoxOutbounds(params),
     route: {
       rules: [
         { action: 'sniff' },
@@ -601,25 +807,41 @@ export function generateClash(params: LinkParams): string {
     '      override-destination: false',
     '',
     'proxies:',
-    `  - name: ${name}`,
-    '    type: anytls',
-    `    server: ${yamlString(params.host)}`,
-    `    port: ${params.port}`,
-    `    password: ${yamlString(params.password)}`,
   ];
-  lines.push(`    sni: ${yamlString(effectiveSni(params.sni))}`);
+  const sniList = effectiveSniList(params);
+  const proxyNames = sniList.map((sni, i) =>
+    sniList.length === 1 ? params.remark : `${params.remark} · ${sni}`,
+  );
+  sniList.forEach((sni, i) => {
+    lines.push(
+      `  - name: ${yamlString(proxyNames[i])}`,
+      '    type: anytls',
+      `    server: ${yamlString(params.host)}`,
+      `    port: ${params.port}`,
+      `    password: ${yamlString(params.password)}`,
+      `    sni: ${yamlString(sni)}`,
+      '    skip-cert-verify: true',
+      '    udp: true',
+      '    idle-session-check-interval: 30',
+      '    idle-session-timeout: 30',
+      '    min-idle-session: 1',
+    );
+  });
   lines.push(
-    `    skip-cert-verify: true`,
-    '    udp: true',
-    '    idle-session-check-interval: 30',
-    '    idle-session-timeout: 30',
-    '    min-idle-session: 0',
     '',
     'proxy-groups:',
     '  - name: PROXY',
-    '    type: select',
+    sniList.length === 1 ? '    type: select' : '    type: url-test',
+    ...(sniList.length === 1
+      ? []
+      : [
+          "    url: 'https://www.gstatic.com/generate_204'",
+          '    interval: 180',
+          '    tolerance: 50',
+          '    lazy: true',
+        ]),
     '    proxies:',
-    `      - ${name}`,
+    ...proxyNames.map((n) => `      - ${yamlString(n)}`),
     '',
     'rules:',
     '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
@@ -722,6 +944,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       port: raw.port,
       password: raw.password,
       sni: raw.sni ?? '',
+      sniList: Array.isArray(raw.sniList) ? raw.sniList : undefined,
       trafficLimitGB: raw.trafficLimitGB ?? 0,
       expireDays: raw.expireDays ?? 0,
       notes: raw.notes ?? '',
@@ -767,6 +990,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       password: v.password as string,
       // Legacy rows without SNI get the clean default so their links work.
       sni: effectiveSni(v.sni),
+      sniList: effectiveSniList({ sni: v.sni, sniList: v.sniList }),
       trafficLimitGB: v.trafficLimitGB,
       trafficUsedBytes,
       expireDays: v.expireDays,
@@ -1036,6 +1260,12 @@ export interface DiagnosticProcess {
   sni: string;
   /** insecure=1 emitted in links; must be true for the self-signed cert. */
   insecure: boolean;
+  /** Seconds since this process instance started; null when not running. */
+  uptimeSeconds?: number | null;
+  /** Starts after the first one since panel boot (fluctuation signal). */
+  restartCount?: number;
+  /** Traffic counted in the last hour from history; null when unknown. */
+  trafficLastHourBytes?: number | null;
 }
 
 export interface DiagnosticInput {
@@ -1168,6 +1398,8 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
       lines.push(
         `- ${p.remark} :${p.port} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
           `${p.listening ? L.listening : L.notListening} sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}` +
+          ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
+          ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,
       );
     }

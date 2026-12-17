@@ -14,6 +14,7 @@ export interface AnyTlsConfig {
   port: number;
   password: string;
   sni: string;
+  sniList?: string[];
   trafficLimitGB: number; // 0 = unlimited
   trafficUsedBytes: number;
   expireDays: number; // 0 = unlimited
@@ -44,6 +45,7 @@ export interface ConfigPayload {
   port: number;
   password: string;
   sni: string;
+  sniList?: string[];
   trafficLimitGB: number;
   expireDays: number;
   insecure: boolean;
@@ -75,6 +77,7 @@ export interface BulkCreatePayload {
   trafficLimitGB: number;
   expireDays: number;
   sni: string;
+  sniList?: string[];
   insecure: boolean;
   tags: string[];
   notes: string;
@@ -190,8 +193,12 @@ export interface SubInfo {
   status: ConfigStatus | string;
   trafficUsedBytes: number;
   trafficLimitGB: number;
+  trafficLimitBytes: number | null;
+  trafficRemainingBytes: number | null;
+  trafficPercent: number | null;
   expireAt: string | null;
   daysRemaining: number | null;
+  updatedAt: string;
   host: string;
   port: number;
   sni: string;
@@ -219,4 +226,11 @@ export interface LogsResponse {
 export interface DiagnosticsResponse {
   report: string;
   data: Record<string, unknown>;
+}
+
+export interface SniProbeResult {
+  domain: string;
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
 }

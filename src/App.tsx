@@ -78,9 +78,17 @@ import {
   generateAnyTlsLink,
   generateClashYaml,
   generateRandomPassword,
+  hiddifyDirectImportLink,
+  hiddifySubscriptionImportLink,
+  subscriptionFetchWarning,
   generateSingBoxJson,
   trafficPercent,
   SNI_PRESETS,
+  SNI_SCAN_CANDIDATES,
+  rankSniCandidates,
+  sniLatencyBand,
+  type SniProbe,
+  type SniRank,
   DEFAULT_SNI,
   effectiveSni,
 } from './lib/formatters';
@@ -431,13 +439,79 @@ function Switch({
 function SniField({
   sni,
   setSni,
+  sniList,
+  setSniList,
   error,
 }: {
   sni: string;
   setSni: (value: string) => void;
+  sniList?: string[];
+  setSniList?: (value: string[]) => void;
   error?: string;
 }) {
-  const { t } = useUi();
+  const { t, toast } = useUi();
+  type ScanState = 'queued' | 'testing' | 'done';
+  const [scanStates, setScanStates] = useState<Record<string, ScanState>>({});
+  const [scanRanks, setScanRanks] = useState<SniRank[] | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  const browserProbe = async (domain: string): Promise<SniProbe> => {
+    const started = performance.now();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    try {
+      // Reachability from the user's own network (Iran path). no-cors:
+      // opaque response still proves DNS+TCP+TLS reached the domain.
+      await fetch(`https://${domain}/`, {
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      return { domain, ok: true, ms: Math.round(performance.now() - started), error: null };
+    } catch {
+      return { domain, ok: false, ms: null, error: 'unreachable / timeout from browser' };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const runScan = async () => {
+    if (scanning) return;
+    const manual = sni.trim().toLowerCase();
+    const candidates = [...SNI_SCAN_CANDIDATES];
+    if (manual && /^[a-z0-9.-]+\.[a-z]{2,}$/.test(manual) && !candidates.includes(manual)) {
+      candidates.push(manual);
+    }
+    setScanning(true);
+    setScanRanks(null);
+    setScanStates(Object.fromEntries(candidates.map((d) => [d, 'queued' as ScanState])));
+    try {
+      const serverPromise = api.sniScan(candidates).then((r) => r.results);
+      const browserResults: SniProbe[] = [];
+      const queue = [...candidates];
+      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const domain = queue.shift() as string;
+          setScanStates((prev) => ({ ...prev, [domain]: 'testing' }));
+          browserResults.push(await browserProbe(domain));
+          setScanStates((prev) => ({ ...prev, [domain]: 'done' }));
+        }
+      });
+      const [serverResults] = await Promise.all([serverPromise, Promise.all(workers)]);
+      const ranks = rankSniCandidates(serverResults, browserResults);
+      setScanRanks(ranks);
+      setSelected(ranks.filter((r) => !r.rejected).slice(0, 3).map((r) => r.domain));
+    } catch (err: any) {
+      toast(err?.message || t('sniScanFailed'), 'error');
+      setScanStates({});
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const winner = scanRanks?.find((r) => !r.rejected) || null;
+
   return (
     <div>
       <Field label={t('fieldSniRequired')} error={error}>
@@ -464,10 +538,142 @@ function SniField({
             {d}
           </button>
         ))}
+        <button type="button" className="btn btn-secondary btn-sm" onClick={runScan} disabled={scanning}>
+          {scanning ? t('sniScanTesting') : t('sniScan')}
+        </button>
       </div>
       <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
         {t('sniHint')}
       </p>
+      {(scanning || scanRanks) && (
+        <div className="mt-3 rounded-2xl border p-3" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+          <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
+            {t('sniScanHint')}
+          </p>
+          <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
+            {t('sniBandLegend')}
+          </p>
+          <ul className="space-y-1.5">
+            {(scanRanks ||
+              Object.keys(scanStates).map((domain) => ({
+                domain,
+                server: null,
+                browser: null,
+                score: null,
+                rejected: false,
+                reason: null,
+              }) as SniRank)
+            ).map((r) => {
+              const state = scanStates[r.domain];
+              const isWinner = winner?.domain === r.domain;
+              return (
+                <li
+                  key={r.domain}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+                  style={{ color: isWinner ? 'var(--connected)' : 'var(--text)' }}
+                >
+                  {scanRanks && setSniList && !r.rejected && (
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(r.domain)}
+                      onChange={(e) =>
+                        setSelected((prev) =>
+                          e.target.checked
+                            ? [...prev, r.domain].slice(0, 4)
+                            : prev.filter((d) => d !== r.domain),
+                        )
+                      }
+                      aria-label={r.domain}
+                    />
+                  )}
+                  {scanRanks && (
+                    <span
+                      aria-hidden
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 999,
+                        display: 'inline-block',
+                        background:
+                          sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'green'
+                            ? 'var(--connected)'
+                            : sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'yellow'
+                              ? 'var(--connecting)'
+                              : 'var(--error)',
+                      }}
+                    />
+                  )}
+                  <span className="mono font-bold" dir="ltr">
+                    {r.domain}
+                  </span>
+                  {isWinner && <span className="badge badge-ok">{t('sniScanWinner')}</span>}
+                  {!scanRanks && (
+                    <span style={{ color: 'var(--muted)' }}>
+                      {state === 'testing' ? t('sniScanTesting') : state === 'done' ? t('sniScanPass') : t('sniScanQueued')}
+                    </span>
+                  )}
+                  {scanRanks && (
+                    <>
+                      <span className={r.rejected ? 'badge badge-error' : 'badge badge-ok'}>
+                        {r.rejected ? t('sniScanFail') : t('sniScanPass')}
+                      </span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {t('sniScanBrowser')}:{' '}
+                        <bdi className="mono">{r.browser?.ok ? `${r.browser.ms}ms` : r.browser?.error || '—'}</bdi>
+                        {' · '}
+                        {t('sniScanServer')}:{' '}
+                        <bdi className="mono">{r.server?.ok ? `${r.server.ms}ms` : r.server?.error || '—'}</bdi>
+                      </span>
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {winner && (
+            <div className="flex flex-wrap gap-2 mt-3">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setSni(winner.domain);
+                  if (setSniList && selected.length === 0) setSniList([winner.domain]);
+                  toast(t('sniScanApplied'));
+                }}
+              >
+                {t('sniSelectBest')}: <span className="mono" dir="ltr">{winner.domain}</span>
+              </button>
+              {setSniList && selected.length >= 2 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const ordered = (scanRanks || [])
+                      .map((r) => r.domain)
+                      .filter((d) => selected.includes(d))
+                      .slice(0, 4);
+                    setSni(ordered[0]);
+                    setSniList(ordered);
+                    toast(t('sniRotationApplied'));
+                  }}
+                >
+                  {t('sniRotationApply')} ({selected.length})
+                </button>
+              )}
+            </div>
+          )}
+          {setSniList && (
+            <p className="text-xs leading-relaxed mt-2" style={{ color: 'var(--muted)' }}>
+              {t('sniRotation')}:{' '}
+              <span className="mono" dir="ltr">
+                {(sniList && sniList.length > 0 ? sniList : [sni]).join(' · ')}
+              </span>
+              <br />
+              {t('sniRotationHint')}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -858,6 +1064,7 @@ function ConfigFormModal({
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
   const [password, setPassword] = useState(editing?.password ?? generateRandomPassword());
   const [sni, setSni] = useState(editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI);
+  const [sniList, setSniList] = useState<string[]>(editing?.sniList?.length ? editing.sniList : [editing?.sni ? effectiveSni(editing.sni) : DEFAULT_SNI]);
   const [trafficGB, setTrafficGB] = useState(String(editing?.trafficLimitGB ?? 50));
   const [days, setDays] = useState(String(editing?.expireDays ?? 30));
   const [insecure, setInsecure] = useState(editing?.insecure ?? true);
@@ -894,6 +1101,7 @@ function ConfigFormModal({
       port: portNum,
       password,
       sni: sni.trim().toLowerCase(),
+      sniList: [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
       trafficLimitGB: trafficNum,
       expireDays: daysNum,
       insecure,
@@ -956,7 +1164,7 @@ function ConfigFormModal({
               </button>
             </span>
           </Field>
-          <SniField sni={sni} setSni={setSni} error={errors.sni} />
+          <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} />
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1006,6 +1214,7 @@ function BulkCreateModal({
   const [trafficGB, setTrafficGB] = useState('50');
   const [days, setDays] = useState('30');
   const [sni, setSni] = useState(DEFAULT_SNI);
+  const [sniList, setSniList] = useState<string[]>([DEFAULT_SNI]);
   const [insecure, setInsecure] = useState(true);
   const [tags, setTags] = useState('');
   const [notes, setNotes] = useState('');
@@ -1033,6 +1242,7 @@ function BulkCreateModal({
         trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
         expireDays: Math.max(0, Math.floor(Number(days) || 0)),
         sni: sni.trim().toLowerCase(),
+        sniList: [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4),
         insecure,
         tags: parseTags(tags),
         notes: notes.trim(),
@@ -1077,7 +1287,7 @@ function BulkCreateModal({
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
-          <SniField sni={sni} setSni={setSni} />
+          <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1307,7 +1517,14 @@ function QrShareModal({
         <AntiLeakGuide />
 
         <div className="w-full">
-          <button type="button" className="btn btn-primary w-full" onClick={() => copyText(link)}>
+          <a className="btn btn-primary w-full" href={hiddifyDirectImportLink(link)}>
+            <Share2 size={16} />
+            {t('addToHiddify')}
+          </a>
+          <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
+            {t('directAddHint')}
+          </p>
+          <button type="button" className="btn w-full mt-2" onClick={() => copyText(link)}>
             <Link2 size={16} />
             {t('copyDirectLink')}
           </button>
@@ -1331,17 +1548,22 @@ function QrShareModal({
               {t('openSubPage')}
             </a>
             <a
-              className="btn btn-sm btn-primary flex-1"
-              href={`hiddify://import/${window.location.origin}/api/sub/${config.subToken}/hiddify#${encodeURIComponent(config.remark)}`}
+              className="btn btn-sm flex-1"
+              href={hiddifySubscriptionImportLink(window.location.origin, config.subToken, config.remark)}
             >
               <Share2 size={15} />
-              {t('addToHiddify')}
+              {t('addSubscriptionToHiddify')}
             </a>
             <button type="button" className="btn btn-sm btn-danger flex-1" onClick={rotate}>
               <RotateCcw size={15} />
               {t('rotateSub')}
             </button>
           </div>
+          {subscriptionFetchWarning(window.location.origin) && (
+            <p className="text-xs mt-2 leading-relaxed font-semibold" style={{ color: 'var(--connecting)' }} role="alert">
+              {t('subHttpsWarning')}
+            </p>
+          )}
         </div>
       </div>
     </Modal>
@@ -2492,7 +2714,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.2';
+    : 'v1.0.3';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3266,9 +3488,9 @@ function SubPage({ token }: { token: string }) {
   const [qrDataUrl, setQrDataUrl] = useState('');
 
   const load = useCallback(async () => {
-    setError('');
     try {
       setInfo(await api.getSub(token));
+      setError('');
     } catch (err) {
       setError(err instanceof ApiError && err.status === 0 ? 'network' : 'invalid');
     }
@@ -3276,6 +3498,9 @@ function SubPage({ token }: { token: string }) {
 
   useEffect(() => {
     void load();
+    // Gentle auto-refresh so usage/time stay live while the page is open.
+    const id = window.setInterval(() => void load(), 60000);
+    return () => window.clearInterval(id);
   }, [load]);
 
   useEffect(() => {
@@ -3300,18 +3525,71 @@ function SubPage({ token }: { token: string }) {
     }
   };
 
+  const statusLabel = !info
+    ? ''
+    : info.status === 'active'
+      ? t('statusActive')
+      : info.status === 'traffic-exhausted'
+        ? t('subStatusTraffic')
+        : info.status === 'disabled'
+          ? t('statusDisabled')
+          : t('statusExpired');
+  const percent = info?.trafficPercent ?? null;
+  const ringR = 52;
+  const ringC = 2 * Math.PI * ringR;
+  const ringFilled = percent === null ? 0 : (Math.min(100, percent) / 100) * ringC;
+
+  const apps: Array<{
+    name: string;
+    stepsKey: 'appHiddifySteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
+    download: string;
+    copyLabel: string;
+    onCopy: () => void;
+  }> = info
+    ? [
+        {
+          name: 'Hiddify',
+          stepsKey: 'appHiddifySteps',
+          download: 'https://github.com/hiddify/hiddify-app/releases',
+          copyLabel: t('copyDirectLink'),
+          onCopy: () => void copyText(info.link),
+        },
+        {
+          name: 'sing-box',
+          stepsKey: 'appSingBoxSteps',
+          download: 'https://github.com/SagerNet/sing-box/releases',
+          copyLabel: t('subCopySingBox'),
+          onCopy: () => void copyFormat('singbox'),
+        },
+        {
+          name: 'NekoBox',
+          stepsKey: 'appNekoBoxSteps',
+          download: 'https://github.com/MatsuriDayo/NekoBoxForAndroid/releases',
+          copyLabel: t('copyDirectLink'),
+          onCopy: () => void copyText(info.link),
+        },
+        {
+          name: 'Clash Meta',
+          stepsKey: 'appClashSteps',
+          download: 'https://github.com/MetaCubeX/ClashMetaForAndroid/releases',
+          copyLabel: t('subCopyClash'),
+          onCopy: () => void copyFormat('clash'),
+        },
+      ]
+    : [];
+
   return (
     <main className="auth-wrap" style={{ justifyContent: 'flex-start' }}>
-      <div className="w-full flex items-center justify-between" style={{ maxWidth: '27rem' }}>
+      <div className="w-full flex items-center justify-between" style={{ maxWidth: '44rem' }}>
         <BrandLockup />
         <LangThemeButtons />
       </div>
-      <div className="dot-wave w-full" style={{ maxWidth: '27rem' }} aria-hidden="true" />
+      <div className="dot-wave w-full" style={{ maxWidth: '44rem' }} aria-hidden="true" />
 
-      <div className="card auth-card flex flex-col items-center gap-4">
+      <div className="card auth-card flex flex-col items-center gap-4" style={{ maxWidth: '44rem', width: '100%' }}>
         <h1 className="text-lg font-bold self-start">{t('subTitle')}</h1>
 
-        {error && (
+        {error && !info && (
           <div className="flex flex-col items-center gap-3 py-4 text-center">
             <ShieldAlert size={32} style={{ color: 'var(--error)' }} />
             <p className="font-semibold">{error === 'network' ? t('networkError') : t('subInvalid')}</p>
@@ -3335,7 +3613,124 @@ function SubPage({ token }: { token: string }) {
           <>
             <div className="w-full flex items-center justify-between gap-2">
               <span className="font-bold text-base truncate">{info.remark}</span>
-              <StatusBadge status={info.status} />
+              <span
+                className={`badge ${info.status === 'active' ? 'badge-green' : info.status === 'disabled' ? '' : 'badge-red'}`}
+              >
+                <span className="dot" />
+                {statusLabel}
+              </span>
+            </div>
+
+            <div className="w-full grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))' }}>
+              <div
+                className="rounded-2xl p-4 flex items-center gap-4"
+                style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+              >
+                <span className="relative inline-flex shrink-0" role="img" aria-label={t('subTraffic')}>
+                  <svg width="124" height="124" viewBox="0 0 124 124" aria-hidden="true">
+                    <circle cx="62" cy="62" r={ringR} fill="none" stroke="var(--border)" strokeWidth="10" />
+                    <circle
+                      cx="62"
+                      cy="62"
+                      r={ringR}
+                      fill="none"
+                      stroke={percent !== null && percent >= 90 ? 'var(--error)' : 'var(--accent)'}
+                      strokeWidth="10"
+                      strokeLinecap="round"
+                      strokeDasharray={`${ringFilled} ${ringC}`}
+                      transform="rotate(-90 62 62)"
+                    />
+                  </svg>
+                  <span
+                    className="absolute inset-0 flex flex-col items-center justify-center font-bold"
+                    style={{ color: 'var(--text)' }}
+                  >
+                    {percent === null ? (
+                      <InfinityIcon size={26} style={{ color: 'var(--accent)' }} />
+                    ) : (
+                      <span className="mono" dir="ltr">
+                        {formatNumber(Math.round(percent), lang)}%
+                      </span>
+                    )}
+                    <span className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
+                      {t('subUsed')}
+                    </span>
+                  </span>
+                </span>
+                <dl className="text-sm flex flex-col gap-2 min-w-0">
+                  <div>
+                    <dt className="text-xs font-bold" style={{ color: 'var(--muted)' }}>
+                      {t('subUsed')}
+                    </dt>
+                    <dd className="mono font-bold" dir="ltr" style={{ textAlign: 'start' }}>
+                      {formatBytes(info.trafficUsedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs font-bold" style={{ color: 'var(--muted)' }}>
+                      {t('subRemaining')}
+                    </dt>
+                    <dd className="mono font-bold" dir="ltr" style={{ textAlign: 'start' }}>
+                      {info.trafficRemainingBytes === null ? t('unlimited') : formatBytes(info.trafficRemainingBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs font-bold" style={{ color: 'var(--muted)' }}>
+                      {t('subLimit')}
+                    </dt>
+                    <dd className="mono" dir="ltr" style={{ textAlign: 'start' }}>
+                      {info.trafficLimitBytes === null ? t('unlimited') : formatBytes(info.trafficLimitBytes)}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div
+                className="rounded-2xl p-4 flex flex-col gap-3"
+                style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+              >
+                <div>
+                  <span className="field-label">{t('subExpiry')}</span>
+                  <p className="font-bold">
+                    {info.daysRemaining === null
+                      ? t('noExpiry')
+                      : info.daysRemaining <= 0
+                        ? t('expiredAgo')
+                        : t('daysLeft', { days: formatNumber(info.daysRemaining, lang) })}
+                  </p>
+                  {info.expireAt && (
+                    <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+                      {formatDate(info.expireAt, lang)}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <span className="field-label">{t('subHost')}</span>
+                  <p className="mono text-xs break-all" dir="ltr" style={{ textAlign: 'start' }}>
+                    {info.host}:{info.port}
+                    {info.sni ? (
+                      <span className="block" style={{ color: 'var(--muted)' }}>
+                        {info.sni}
+                      </span>
+                    ) : null}
+                  </p>
+                </div>
+                <div className="flex items-center justify-between gap-2 mt-auto">
+                  <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                    {t('subUpdatedAt')}: {formatDate(info.updatedAt, lang)}
+                    <span className="block">{t('subAutoRefresh')}</span>
+                  </p>
+                  <button type="button" className="btn btn-sm shrink-0" onClick={() => void load()}>
+                    <RefreshCw size={15} />
+                    {t('subRefresh')}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="w-full">
+              <span className="field-label">{t('subTraffic')}</span>
+              <TrafficBar usedBytes={info.trafficUsedBytes} limitGB={info.trafficLimitGB} />
             </div>
 
             {qrDataUrl && (
@@ -3349,69 +3744,87 @@ function SubPage({ token }: { token: string }) {
               />
             )}
 
-            <div className="w-full">
-              <span className="field-label">{t('subTraffic')}</span>
-              <TrafficBar usedBytes={info.trafficUsedBytes} limitGB={info.trafficLimitGB} />
-            </div>
-
-            <dl className="w-full grid grid-cols-2 gap-3 text-sm">
-              <div className="rounded-xl p-3" style={{ background: 'var(--surface2)' }}>
-                <dt className="text-xs font-bold mb-1" style={{ color: 'var(--muted)' }}>
-                  {t('subExpiry')}
-                </dt>
-                <dd>
-                  {info.daysRemaining === null || info.daysRemaining === undefined ? (
-                    t('noExpiry')
-                  ) : info.daysRemaining <= 0 ? (
-                    <span style={{ color: 'var(--error)', fontWeight: 700 }}>{t('expiredAgo')}</span>
-                  ) : (
-                    t('daysLeft', { days: formatNumber(info.daysRemaining, lang) })
-                  )}
-                  {info.expireAt && (
-                    <span className="block text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-                      {formatDate(info.expireAt, lang)}
-                    </span>
-                  )}
-                </dd>
-              </div>
-              <div className="rounded-xl p-3" style={{ background: 'var(--surface2)' }}>
-                <dt className="text-xs font-bold mb-1" style={{ color: 'var(--muted)' }}>
-                  {t('subHost')}
-                </dt>
-                <dd className="mono text-xs break-all" dir="ltr" style={{ textAlign: 'start' }}>
-                  {info.host}:{info.port}
-                  {info.sni ? <span className="block" style={{ color: 'var(--muted)' }}>{info.sni}</span> : null}
-                </dd>
-              </div>
-            </dl>
-
-            <button type="button" className="btn btn-primary w-full" onClick={() => copyText(info.link)}>
+            <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>
+            <a className="btn btn-primary w-full" href={hiddifyDirectImportLink(info.link)}>
+              <Share2 size={16} />
+              {t('addToHiddify')}
+            </a>
+            <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
+              {t('directAddHint')}
+            </p>
+            <button type="button" className="btn w-full" onClick={() => copyText(info.link)}>
               <Link2 size={16} />
               {t('copyDirectLink')}
             </button>
             <a
               className="btn w-full"
-              href={`hiddify://import/${window.location.origin}/api/sub/${token}/hiddify#${encodeURIComponent(info.remark)}`}
+              href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}
             >
               <Share2 size={16} />
-              {t('addToHiddify')}
+              {t('addSubscriptionToHiddify')}
             </a>
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+            <button
+              type="button"
+              className="btn w-full"
+              onClick={() => copyText(`${window.location.origin}/sub/${token}`)}
+            >
+              <Copy size={16} />
+              {t('copySubLink')}
+            </button>
+            {subscriptionFetchWarning(window.location.origin) && (
+              <p className="text-xs leading-relaxed font-semibold self-start" style={{ color: 'var(--connecting)' }} role="alert">
+                {t('subHttpsWarning')}
+              </p>
+            )}
+            <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
               {t('subTimeoutHint')}
             </p>
-            <div className="flex gap-2 w-full">
-              <button type="button" className="btn flex-1" onClick={() => void copyFormat('singbox')}>
-                <Copy size={15} />
-                {t('subCopySingBox')}
-              </button>
-              <button type="button" className="btn flex-1" onClick={() => void copyFormat('clash')}>
-                <Copy size={15} />
-                {t('subCopyClash')}
-              </button>
+
+            <h2 className="text-base font-bold self-start">{t('subAppsTitle')}</h2>
+            <div className="w-full grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))' }}>
+              {apps.map((app) => (
+                <section
+                  key={app.name}
+                  className="rounded-2xl p-4 flex flex-col gap-2 text-start"
+                  style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+                >
+                  <h3 className="font-bold" dir="ltr" style={{ textAlign: 'start' }}>
+                    {app.name}
+                  </h3>
+                  <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)', lineHeight: 1.9 }}>
+                    {t(app.stepsKey)}
+                  </p>
+                  <div className="flex gap-2 mt-auto">
+                    <button type="button" className="btn btn-sm flex-1" onClick={app.onCopy}>
+                      <Copy size={15} />
+                      {app.copyLabel}
+                    </button>
+                    <a className="btn btn-sm flex-1" href={app.download} target="_blank" rel="noreferrer">
+                      <Download size={15} />
+                      {t('subDownload')}
+                    </a>
+                  </div>
+                </section>
+              ))}
             </div>
-            <p className="text-xs font-bold self-start" style={{ color: 'var(--accent)' }}>
-              ★ {t('recommendedFormat')}: sing-box
+            <p
+              className="w-full text-xs leading-relaxed rounded-xl p-3 text-start"
+              style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--muted)', lineHeight: 1.9 }}
+            >
+              {t('appV2rayNote')}
             </p>
+            <section
+              className="w-full rounded-xl p-3 text-start"
+              style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+            >
+              <p className="font-bold text-sm flex items-center gap-2">
+                <Activity size={16} style={{ color: 'var(--accent)' }} />
+                {t('fluctTitle')}
+              </p>
+              <p className="text-xs mt-1" style={{ color: 'var(--muted)', lineHeight: 1.9 }}>
+                {t('fluctSteps')}
+              </p>
+            </section>
             <AntiLeakGuide />
           </>
         )}
@@ -3419,6 +3832,7 @@ function SubPage({ token }: { token: string }) {
     </main>
   );
 }
+
 
 /* ------------------------------------------------------------------ */
 /* Root                                                                */

@@ -26,11 +26,115 @@ export function trafficPercent(usedBytes: number, limitGB: number): number | nul
 export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
 export const DEFAULT_SNI: string = SNI_PRESETS[0];
 
+/** SNI scan candidates (mirrors server/core.ts SNI_SCAN_CANDIDATES). */
+export const SNI_SCAN_CANDIDATES: string[] = [
+  ...SNI_PRESETS,
+  'www.google.com',
+  'www.microsoft.com',
+  'www.apple.com',
+  'www.amazon.com',
+];
+
+export interface SniProbe {
+  domain: string;
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
+}
+
+export interface SniRank {
+  domain: string;
+  server: SniProbe | null;
+  browser: SniProbe | null;
+  score: number | null;
+  rejected: boolean;
+  reason: string | null;
+}
+
+/** Browser reachability (the user's Iran path) dominates; server TLS is
+ *  secondary. Unreachable-from-browser candidates are rejected. */
+export function rankSniCandidates(serverResults: SniProbe[], browserResults: SniProbe[]): SniRank[] {
+  const byDomain = new Map<string, SniRank>();
+  const ensure = (domain: string): SniRank => {
+    let e = byDomain.get(domain);
+    if (!e) {
+      e = { domain, server: null, browser: null, score: null, rejected: false, reason: null };
+      byDomain.set(domain, e);
+    }
+    return e;
+  };
+  for (const r of serverResults) ensure(r.domain).server = r;
+  for (const r of browserResults) ensure(r.domain).browser = r;
+  for (const e of byDomain.values()) {
+    if (!e.browser || !e.browser.ok || e.browser.ms === null) {
+      e.rejected = true;
+      e.reason = e.browser?.error || 'unreachable from browser';
+    } else {
+      const serverMs = e.server?.ok && e.server.ms !== null ? e.server.ms : 4000;
+      e.score = e.browser.ms * 2 + serverMs;
+    }
+  }
+  return [...byDomain.values()].sort((a, b) => {
+    if (a.rejected !== b.rejected) return a.rejected ? 1 : -1;
+    const am = a.browser?.ms ?? Infinity;
+    const bm = b.browser?.ms ?? Infinity;
+    if (am !== bm) return am - bm;
+    return (a.score ?? Infinity) - (b.score ?? Infinity);
+  });
+}
+
+export const SNI_BAND_GREEN_MAX_MS = 300;
+export const SNI_BAND_YELLOW_MAX_MS = 800;
+export type SniLatencyBand = 'green' | 'yellow' | 'red';
+export function sniLatencyBand(ms: number | null, ok: boolean): SniLatencyBand {
+  if (!ok || ms === null) return 'red';
+  if (ms <= SNI_BAND_GREEN_MAX_MS) return 'green';
+  if (ms <= SNI_BAND_YELLOW_MAX_MS) return 'yellow';
+  return 'red';
+}
+
+export function effectiveSniList(config: { sni: string; sniList?: string[] }): string[] {
+  const out: string[] = [effectiveSni(config.sni)];
+  for (const item of config.sniList || []) {
+    const d = typeof item === 'string' ? item.trim().toLowerCase() : '';
+    if (d && /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) && !out.includes(d)) out.push(d);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 export function effectiveSni(sni?: string | null): string {
   const v = typeof sni === 'string' ? sni.trim().toLowerCase() : '';
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(v)
     ? v
     : DEFAULT_SNI;
+}
+
+/** Hiddify deep link for a single direct AnyTLS link: no server fetch,
+ *  so it works even when the phone cannot reach the panel port. The link
+ *  already ends with #remark, which Hiddify uses as the profile name. */
+export function hiddifyDirectImportLink(directLink: string): string {
+  return `hiddify://import/${directLink}`;
+}
+
+/** Hiddify deep link for the updatable subscription. Hiddify must fetch
+ *  this URL from the phone, so it only works when the panel address is
+ *  reachable from the phone network (domain + HTTPS recommended). */
+export function hiddifySubscriptionImportLink(origin: string, subToken: string, remark: string): string {
+  return `hiddify://import/${origin}/api/sub/${subToken}/hiddify#${encodeURIComponent(remark)}`;
+}
+
+/** True when a subscription fetch is likely to fail/time out: plain HTTP
+ *  or a bare IP origin (no domain + HTTPS in front of the panel). */
+export function subscriptionFetchWarning(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== 'https:') return true;
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+  } catch {
+    return true;
+  }
 }
 
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
@@ -88,25 +192,35 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       },
       { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 },
     ],
-    outbounds: [
-      {
+    outbounds: (() => {
+      const list = effectiveSniList(config);
+      const make = (tag: string, sni: string) => ({
         type: 'anytls',
-        tag: 'proxy',
+        tag,
         server: cleanHost,
         server_port: config.port,
         password: config.password,
         idle_session_check_interval: '30s',
         idle_session_timeout: '30s',
-        min_idle_session: 0,
-        tls: {
-          enabled: true,
-          server_name: cleanSni,
-          insecure: true,
-        },
+        min_idle_session: 1,
+        tls: { enabled: true, server_name: sni, insecure: true },
         domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' },
-      },
-      { type: 'direct', tag: 'direct' },
-    ],
+      });
+      if (list.length === 1) return [make('proxy', list[0]), { type: 'direct', tag: 'direct' }];
+      const tags = list.map((_, i) => `proxy-${i + 1}`);
+      return [
+        {
+          type: 'urltest',
+          tag: 'proxy',
+          outbounds: tags,
+          url: 'https://www.gstatic.com/generate_204',
+          interval: '3m',
+          tolerance: 50,
+        },
+        ...list.map((sni, i) => make(tags[i], sni)),
+        { type: 'direct', tag: 'direct' },
+      ];
+    })(),
     route: {
       rules: [
         { action: 'sniff' },
@@ -190,25 +304,34 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     '      override-destination: false',
     '',
     'proxies:',
-    `  - name: ${name}`,
-    '    type: anytls',
-    `    server: ${yamlQuote(cleanHost)}`,
-    `    port: ${config.port}`,
-    `    password: ${yamlQuote(config.password)}`,
   ];
-  lines.push(`    sni: ${yamlQuote(cleanSni)}`);
+  const sniList = effectiveSniList(config);
+  const proxyNames = sniList.map((sni) => (sniList.length === 1 ? config.remark : `${config.remark} · ${sni}`));
+  sniList.forEach((sni, i) => {
+    lines.push(
+      `  - name: ${yamlQuote(proxyNames[i])}`,
+      '    type: anytls',
+      `    server: ${yamlQuote(cleanHost)}`,
+      `    port: ${config.port}`,
+      `    password: ${yamlQuote(config.password)}`,
+      `    sni: ${yamlQuote(sni)}`,
+      '    skip-cert-verify: true',
+      '    udp: true',
+      '    idle-session-check-interval: 30',
+      '    idle-session-timeout: 30',
+      '    min-idle-session: 1',
+    );
+  });
   lines.push(
-    '    skip-cert-verify: true',
-    '    udp: true',
-    '    idle-session-check-interval: 30',
-    '    idle-session-timeout: 30',
-    '    min-idle-session: 0',
     '',
     'proxy-groups:',
     '  - name: PROXY',
-    '    type: select',
+    sniList.length === 1 ? '    type: select' : '    type: url-test',
+    ...(sniList.length === 1
+      ? []
+      : ["    url: 'https://www.gstatic.com/generate_204'", '    interval: 180', '    tolerance: 50', '    lazy: true']),
     '    proxies:',
-    `      - ${name}`,
+    ...proxyNames.map((n) => `      - ${yamlQuote(n)}`),
     '',
     'rules:',
     '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',

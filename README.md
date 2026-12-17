@@ -7,6 +7,8 @@ A web management panel for the AnyTLS protocol, based on
 [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
+نقشه راه «تنه و شاخه‌ها»: [ROADMAP.md](ROADMAP.md) — Trunk & Branches roadmap: [ROADMAP.md](ROADMAP.md)
+
 ---
 
 ## نصب سریع (اوبونتو) — Quick Install (Ubuntu 22.04 / 24.04)
