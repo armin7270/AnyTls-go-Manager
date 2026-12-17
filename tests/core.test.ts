@@ -29,6 +29,9 @@ import {
   DEFAULT_SNI,
   SNI_PRESETS,
   effectiveSni,
+  effectiveHysteriaServerName,
+  parseSsUdpListening,
+  parseUfwUdpRule,
   parseCoreVersion,
   classifyLogLevel,
   subscriptionSummary,
@@ -699,7 +702,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.3');
+  assert.equal(PANEL_VERSION, '1.1.4');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1312,4 +1315,121 @@ test('1.1.3 group profile: anytls default, hy2 domain server_name and alpn h3', 
   assert.equal(hyOut.tls.insecure, false);
   assert.match(directLinksFor(hy)[0], /sni=api\.example\.com/);
   assert.match(directLinksFor(hy)[0], /alpn=h3/);
+});
+
+
+test('1.1.3 hy2 certDomain wins over empty or leftover camouflage SNI in every output', () => {
+  const hy = {
+    host: '203.0.113.10', protocol: 'hysteria2' as const, port: 46437,
+    password: 'x', remark: 'u', sni: 'www.amazon.com', insecure: true,
+    certDomain: 'api.example.com',
+  };
+  const any = {
+    host: 'api.example.com', protocol: 'anytls' as const, port: 20000,
+    password: 'x', remark: 'u', sni: 'cloudflare.com',
+  };
+  assert.equal(effectiveHysteriaServerName(hy), 'api.example.com');
+  assert.equal(effectiveHysteriaServerName({ ...hy, sni: '' }), 'api.example.com');
+  const cfg: any = generateHiddifySingBoxMulti([hy, any]);
+  const selector = cfg.outbounds.find((o: any) => o.type === 'selector');
+  assert.deepEqual(selector.outbounds, ['u · AnyTLS', 'u · Hysteria2']);
+  assert.equal(selector.default, 'u · AnyTLS');
+  const hyOut = cfg.outbounds.find((o: any) => o.type === 'hysteria2');
+  assert.equal(hyOut.server, '203.0.113.10');
+  assert.equal(hyOut.server_port, 46437);
+  assert.equal(hyOut.tls.server_name, 'api.example.com');
+  assert.equal(hyOut.tls.insecure, false);
+  assert.ok(!JSON.stringify(cfg.outbounds).includes('dns-bootstrap'));
+  assert.match(directLinksFor(hy)[0], /sni=api\.example\.com/);
+  assert.doesNotMatch(directLinksFor(hy)[0], /insecure=1/);
+  const clash = generateClashMulti([any, hy]);
+  assert.match(clash, /sni: "api\.example\.com"/);
+  assert.match(clash, /skip-cert-verify: false/);
+  // A self-signed pin keeps its own certificate name, not the panel domain.
+  assert.equal(
+    effectiveHysteriaServerName({ ...hy, sni: 'hysteria2.local', certPinSha256: 'ab'.repeat(32) }),
+    'hysteria2.local',
+  );
+});
+
+test('1.1.3 diagnostic UDP firewall facts stay local-only with provider warning', () => {
+  assert.equal(parseSsUdpListening('UNCONN 0 0 0.0.0.0:46437 0.0.0.0:*', 46437), true);
+  assert.equal(parseSsUdpListening('UNCONN 0 0 0.0.0.0:46438 0.0.0.0:*', 46437), false);
+  assert.deepEqual(
+    parseUfwUdpRule('Status: active\n46437/udp ALLOW Anywhere', 46437),
+    { ufwStatus: 'active', ufwRule: 'allowed' },
+  );
+  assert.deepEqual(
+    parseUfwUdpRule('Status: active\n22/tcp ALLOW Anywhere', 46437),
+    { ufwStatus: 'active', ufwRule: 'not-found' },
+  );
+  const report = buildDiagnosticReport({
+    generatedAt: '2026-12-18T00:00:00.000Z', panelVersion: '1.1.3', coreVersion: 'v0.0.13',
+    coreInstalled: true, hysteriaVersion: 'v2.14.1', hysteriaInstalled: true,
+    standalone: true, osInfo: 'Linux', uptimeSeconds: 1, publicHost: 'api.example.com',
+    panelPort: 2053, panelListening: true,
+    ssl: { domain: 'api.example.com', status: 'active', provider: 'caddy', httpsPort: 2053, expiresAt: null, lastError: null },
+    egress: { ipv4: null, country: null, city: null, source: 'test', error: null },
+    serverIpv4: [], serverIpv6: [], dnsResolvers: [],
+    trafficAccounting: { enabled: true, method: 'nftables', lastSyncAt: null, error: null },
+    processes: [{
+      remark: 'u', protocol: 'hysteria2', port: 46437, status: 'running', pid: 1,
+      listening: true, sni: 'api.example.com', insecure: false, certMode: 'domain', error: '',
+      udpFirewall: { localListening: true, ufwStatus: 'active', ufwRule: 'allowed', providerCheckRequired: true },
+    }],
+    recentErrors: [],
+  }, 'fa');
+  assert.match(report, /server_name=api\.example\.com insecure=0/);
+  assert.match(report, /46437\/udp local_ss=listening ufw=active ufw_rule=allowed provider_firewall=check-required/);
+  assert.match(report, /فایروال ارائه‌دهنده\/VPS/);
+});
+
+test('1.1.4 salamander + port hopping in every output, anytls stays default', () => {
+  const hy = {
+    host: 'api.example.com', protocol: 'hysteria2' as const, port: 46437,
+    password: 'x', remark: 'u', sni: '', certDomain: 'api.example.com',
+    obfsPassword: 'obfs-secret-123', portRangeEnd: 46536, hopIntervalSec: 30,
+  };
+  const any = {
+    host: 'api.example.com', protocol: 'anytls' as const, port: 20000,
+    password: 'x', remark: 'u', sni: 'cloudflare.com',
+  };
+  const link = generateHysteria2Link(hy);
+  assert.match(link, /@api\.example\.com:46437-46536\//);
+  assert.match(link, /obfs=salamander/);
+  assert.match(link, /obfs-password=obfs-secret-123/);
+  assert.match(link, /mport=46437-46536/);
+  const yaml = buildHysteria2ServerYaml({ port: 46437, password: 'x', certFile: 'c', keyFile: 'k', obfsPassword: 'obfs-secret-123' });
+  assert.match(yaml, /obfs:\n  type: salamander\n  salamander:\n    password: "obfs-secret-123"/);
+  const cfg: any = generateHiddifySingBoxMulti([hy, any]);
+  const selector = cfg.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  const hyOut = cfg.outbounds.find((o: any) => o.type === 'hysteria2');
+  assert.deepEqual(hyOut.server_ports, ['46437:46536']);
+  assert.equal(hyOut.hop_interval, '30s');
+  assert.equal(hyOut.server_port, undefined);
+  assert.deepEqual(hyOut.obfs, { type: 'salamander', password: 'obfs-secret-123' });
+  assert.ok(!JSON.stringify(cfg.outbounds).includes('dns-bootstrap'));
+  const clash = generateClashMulti([any, hy]);
+  assert.match(clash, /ports: "46437-46536"/);
+  assert.match(clash, /hop-interval: 30/);
+  assert.match(clash, /obfs: salamander/);
+  assert.match(clash, /obfs-password: "obfs-secret-123"/);
+  // Redaction masks the obfs password everywhere.
+  assert.ok(!redactLogText(`link ${link}`, []).includes('obfs-secret-123'));
+  assert.ok(!redactLogText('obfs-password=obfs-secret-123', []).includes('obfs-secret-123'));
+});
+
+test('1.1.4 validation: obfs default on, hopping range rules, anytls ignores both', () => {
+  const hy = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437 });
+  assert.ok(hy.ok && hy.value.obfsEnabled === true && hy.value.portHopping === false);
+  const hop = validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, portHopping: true });
+  assert.ok(hop.ok && hop.value.portRangeEnd === 46536 && hop.value.hopIntervalSec === 30);
+  assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, portHopping: true, portRangeEnd: 46437 }).ok, false);
+  assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, portHopping: true, portRangeEnd: 48000 }).ok, false);
+  assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 443, portHopping: true }).ok, false);
+  assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, obfsPassword: 'short' }).ok, false);
+  assert.equal(validateConfigInput({ remark: 'h', protocol: 'hysteria2', port: 46437, hopIntervalSec: 3 }).ok, false);
+  const any = validateConfigInput({ remark: 'a', protocol: 'anytls', port: 20000, sni: 'cloudflare.com', obfsEnabled: true, portHopping: true });
+  assert.ok(any.ok && any.value.obfsEnabled === false && any.value.portHopping === false && !any.value.portRangeEnd);
 });
