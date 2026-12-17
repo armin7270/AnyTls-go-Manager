@@ -89,6 +89,7 @@ import {
   trafficPercent,
   SNI_PRESETS,
   REALITY_SNI_PRESETS,
+  REALITY_SCAN_CANDIDATES,
   SNI_SCAN_CANDIDATES,
   rankSniCandidates,
   sniLatencyBand,
@@ -450,6 +451,7 @@ function SniField({
   setSniList,
   error,
   presets,
+  reality,
 }: {
   sni: string;
   setSni: (value: string) => void;
@@ -457,6 +459,7 @@ function SniField({
   setSniList?: (value: string[]) => void;
   error?: string;
   presets?: readonly string[];
+  reality?: boolean;
 }) {
   const { t, toast } = useUi();
   type ScanState = 'queued' | 'testing' | 'done';
@@ -488,7 +491,7 @@ function SniField({
   const runScan = async () => {
     if (scanning) return;
     const manual = sni.trim().toLowerCase();
-    const candidates = [...SNI_SCAN_CANDIDATES];
+    const candidates = reality ? [...REALITY_SCAN_CANDIDATES] : [...SNI_SCAN_CANDIDATES];
     if (manual && /^[a-z0-9.-]+\.[a-z]{2,}$/.test(manual) && !candidates.includes(manual)) {
       candidates.push(manual);
     }
@@ -508,7 +511,7 @@ function SniField({
         }
       });
       const [serverResults] = await Promise.all([serverPromise, Promise.all(workers)]);
-      const ranks = rankSniCandidates(serverResults, browserResults);
+      const ranks = rankSniCandidates(serverResults, browserResults, reality);
       setScanRanks(ranks);
       setSelected(ranks.filter((r) => !r.rejected).slice(0, 3).map((r) => r.domain));
     } catch (err: any) {
@@ -557,7 +560,7 @@ function SniField({
       {(scanning || scanRanks) && (
         <div className="mt-3 rounded-2xl border p-3" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
           <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
-            {t('sniScanHint')}
+            {reality ? t('realityScanHint') : t('sniScanHint')}
           </p>
           <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
             {t('sniBandLegend')}
@@ -632,6 +635,18 @@ function SniField({
                         {' · '}
                         {t('sniScanServer')}:{' '}
                         <bdi className="mono">{r.server?.ok ? `${r.server.ms}ms` : r.server?.error || '—'}</bdi>
+                        {reality && r.server && (
+                          <>
+                            {' · '}
+                            <bdi className="mono">{r.server.tlsVersion || '?'} / {r.server.alpn || 'no ALPN'}</bdi>
+                          </>
+                        )}
+                        {r.rejected && r.reason && (
+                          <>
+                            {' · '}
+                            <span style={{ color: 'var(--error)' }}>{r.reason}</span>
+                          </>
+                        )}
                       </span>
                     </>
                   )}
@@ -652,7 +667,7 @@ function SniField({
               >
                 {t('sniSelectBest')}: <span className="mono" dir="ltr">{winner.domain}</span>
               </button>
-              {setSniList && selected.length >= 2 && (
+              {setSniList && selected.length >= (reality ? 3 : 2) && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -673,12 +688,12 @@ function SniField({
           )}
           {setSniList && (
             <p className="text-xs leading-relaxed mt-2" style={{ color: 'var(--muted)' }}>
-              {t('sniRotation')}:{' '}
+              {reality ? t('realityRotation') : t('sniRotation')}:{' '}
               <span className="mono" dir="ltr">
                 {(sniList && sniList.length > 0 ? sniList : [sni]).join(' · ')}
               </span>
               <br />
-              {t('sniRotationHint')}
+              {reality ? t('realityRotationHint') : t('sniRotationHint')}
             </p>
           )}
         </div>
@@ -1105,6 +1120,33 @@ function ProtocolField({
           >
             {t('protocolVless')}
           </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'vless-ws'}
+            className={`tab-btn flex-1 ${protocol === 'vless-ws' ? 'active' : ''}`}
+            onClick={() => setProtocol('vless-ws')}
+          >
+            {t('protocolVlessWs')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'vless-grpc'}
+            className={`tab-btn flex-1 ${protocol === 'vless-grpc' ? 'active' : ''}`}
+            onClick={() => setProtocol('vless-grpc')}
+          >
+            {t('protocolVlessGrpc')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={protocol === 'vmess'}
+            className={`tab-btn flex-1 ${protocol === 'vmess' ? 'active' : ''}`}
+            onClick={() => setProtocol('vmess')}
+          >
+            {t('protocolVmess')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1115,6 +1157,9 @@ function ProtocolField({
       )}
       {protocol === 'vless' && (
         <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolVlessNote')}</p>
+      )}
+      {(protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>{t('protocolXrayPlainNote')}</p>
       )}
     </div>
   );
@@ -1283,7 +1328,7 @@ function ConfigFormModal({
       // (or the self-signed pin) is set by the server.
       sni: protocol === 'anytls' || protocol === 'vless' ? sni.trim().toLowerCase() : '',
       sniList:
-        protocol === 'anytls'
+        protocol === 'anytls' || (protocol === 'vless' && !editing)
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
           : [],
       trafficLimitGB: trafficNum,
@@ -1345,6 +1390,9 @@ function ConfigFormModal({
             if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
             if (p === 'vless') {
               if (!sni || sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI);
+              setSniList([DEFAULT_REALITY_SNI]);
+            }
+            if (p === 'vless' || p === 'vless-ws' || p === 'vless-grpc' || p === 'vmess') {
               if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
             }
           }}
@@ -1388,7 +1436,7 @@ function ConfigFormModal({
           <Field label={t('fieldPassword')} error={errors.password}>
             <span className="flex gap-2">
               <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
-              <button type="button" className="btn btn-sm" onClick={() => setPassword(protocol === 'vless' ? crypto.randomUUID() : generateRandomPassword())}>
+              <button type="button" className="btn btn-sm" onClick={() => setPassword(['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(protocol) ? crypto.randomUUID() : generateRandomPassword())}>
                 <Dices size={15} />
                 {t('generatePassword')}
               </button>
@@ -1398,9 +1446,9 @@ function ConfigFormModal({
             <PanelCertField ssl={ssl} />
           ) : protocol === 'ssh' ? (
             <SshField username={editing?.sshUsername} />
-          ) : (
-            <SniField sni={sni} setSni={setSni} sniList={protocol === 'vless' ? undefined : sniList} setSniList={protocol === 'vless' ? undefined : setSniList} error={errors.sni} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} />
-          )}
+          ) : protocol === 'anytls' || protocol === 'vless' ? (
+            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} error={errors.sni} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} reality={protocol === 'vless'} />
+          ) : null}
           <Field label={t('fieldTraffic')} error={errors.traffic}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1550,9 +1598,9 @@ function BulkCreateModal({
             <PanelCertField ssl={ssl} />
           ) : protocol === 'ssh' ? (
             <SshField />
-          ) : (
-            <SniField sni={sni} setSni={setSni} sniList={sniList} setSniList={setSniList} />
-          )}
+          ) : protocol === 'anytls' || protocol === 'vless' ? (
+            <SniField sni={sni} setSni={setSni} sniList={protocol === 'vless' ? undefined : sniList} setSniList={protocol === 'vless' ? undefined : setSniList} presets={protocol === 'vless' ? REALITY_SNI_PRESETS : undefined} reality={protocol === 'vless'} />
+          ) : null}
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>
@@ -1766,7 +1814,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -3223,6 +3271,7 @@ interface ConfigActions {
   onDelete: (config: AnyTlsConfig) => void;
   onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol) => void;
   onRenewProfile: (profile: Profile) => void;
+  onAddRealityRotation: (profile: Profile) => void;
   onDeleteProfile: (profile: Profile) => void;
 }
 
@@ -3304,6 +3353,9 @@ function PasswordCell({ config }: { config: AnyTlsConfig }) {
 const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   anytls: 'AnyTLS',
   vless: 'VLESS Reality',
+  'vless-ws': 'VLESS WebSocket',
+  'vless-grpc': 'VLESS gRPC',
+  vmess: 'VMess',
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
 };
@@ -3313,6 +3365,9 @@ function protocolDetail(config: AnyTlsConfig): string {
     return `UDP${config.portRangeEnd ? ` ${config.port}–${config.portRangeEnd}` : ''}${config.sni ? ` · ${config.sni}` : ''}`;
   if (config.protocol === 'ssh') return `TCP · ${config.sshUsername || ''}`;
   if (config.protocol === 'vless') return `TCP · Reality · ${config.sni || ''}`;
+  if (config.protocol === 'vless-ws') return `TCP · WS · ${config.wsPath || ''}`;
+  if (config.protocol === 'vless-grpc') return `TCP · gRPC · ${config.grpcServiceName || ''}`;
+  if (config.protocol === 'vmess') return 'TCP · VMess AEAD';
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -3321,9 +3376,15 @@ function addProtocolLabelKey(proto: ConfigProtocol) {
     ? 'addSshProtocol'
     : proto === 'vless'
       ? 'addVlessProtocol'
-      : proto === 'hysteria2'
-        ? 'addHysteriaProtocol'
-        : 'addAnytlsProtocol';
+      : proto === 'vless-ws'
+        ? 'addVlessWsProtocol'
+        : proto === 'vless-grpc'
+          ? 'addVlessGrpcProtocol'
+          : proto === 'vmess'
+            ? 'addVmessProtocol'
+            : proto === 'hysteria2'
+              ? 'addHysteriaProtocol'
+              : 'addAnytlsProtocol';
 }
 
 /** One compact protocol row inside a profile card (1.1.7). */
@@ -3465,6 +3526,16 @@ function ProfileCard({
         ))}
       </div>
 
+      {profile.members.filter((m) => protocolOf(m) === 'vless').length < 3 && (
+        <button
+          type="button"
+          className="btn btn-sm w-full"
+          onClick={() => actions.onAddRealityRotation(profile)}
+        >
+          <Plus size={15} />
+          {t('addRealityRotation')}
+        </button>
+      )}
       {profile.missingProtocols.length > 0 && (
         <div>
           <p className="text-xs font-semibold mb-1.5" style={{ color: 'var(--muted)' }}>
@@ -3841,7 +3912,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.1.7';
+    : 'v1.1.8';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3972,6 +4043,15 @@ function Dashboard({
           }
         },
       }),
+    onAddRealityRotation: async (profile) => {
+      try {
+        await api.addProtocol(profile.primary.id, 'vless', { rotation: true });
+        toast(t('realityRotationDone'));
+        await onReload();
+      } catch (err) {
+        toast(errorMessage(err, t), 'error');
+      }
+    },
     onRenewProfile: (profile) => {
       setSelected(new Set(profile.members.map((m) => m.id)));
       setModal({ kind: 'bulkRenew' });
@@ -4914,9 +4994,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -4965,7 +5045,7 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}

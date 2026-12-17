@@ -15,6 +15,10 @@ import {
   buildSshdConfig,
   generateSshLink,
   generateVlessRealityLink,
+  generateVlessWsLink,
+  generateVlessGrpcLink,
+  generateVmessLink,
+  buildXrayServerConfig,
   buildXrayRealityServerConfig,
   generateRealityKeyPair,
   generateRealityShortId,
@@ -713,7 +717,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.1.7');
+  assert.equal(PANEL_VERSION, '1.1.8');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1518,8 +1522,73 @@ test('1.1.6 vless reality: keys, link, server config, group outputs', () => {
 
 test('1.1.6 validation: vless uuid + reality sni defaults', () => {
   const v = validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443 });
-  assert.ok(v.ok && v.value.protocol === 'vless' && v.value.sni === 'www.microsoft.com' && v.value.sniList.length === 0);
+  assert.ok(v.ok && v.value.protocol === 'vless' && v.value.sni === 'www.microsoft.com' && v.value.sniList.length === 1);
   assert.equal(validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443, password: 'not-uuid' }).ok, false);
   assert.ok(validateConfigInput({ remark: 'v', protocol: 'vless', port: 24443, password: crypto.randomUUID(), sni: 'www.apple.com' }).ok);
   assert.equal(normalizeProtocol('vless'), 'vless');
+});
+
+
+test('1.1.8 vless-ws/grpc/vmess: links, server config, group outputs, counters', () => {
+  const uuid = crypto.randomUUID();
+  const ws = { host: 'api.example.com', protocol: 'vless-ws' as const, port: 25001, password: uuid, remark: 'u', wsPath: '/tip-abc123' };
+  const grpc = { host: 'api.example.com', protocol: 'vless-grpc' as const, port: 25002, password: uuid, remark: 'u', grpcServiceName: 'tip-abc123' };
+  const vmess = { host: 'api.example.com', protocol: 'vmess' as const, port: 25003, password: uuid, remark: 'u' };
+  assert.ok(generateVlessWsLink(ws).includes('type=ws'));
+  assert.ok(generateVlessWsLink(ws).includes('path=%2Ftip-abc123'));
+  assert.ok(generateVlessGrpcLink(grpc).includes('serviceName=tip-abc123'));
+  const vmessPayload = JSON.parse(Buffer.from(generateVmessLink(vmess).replace('vmess://', ''), 'base64').toString('utf8'));
+  assert.equal(vmessPayload.id, uuid); assert.equal(vmessPayload.aid, '0'); assert.equal(vmessPayload.net, 'tcp');
+  for (const [proto, net] of [['vless-ws', 'ws'], ['vless-grpc', 'grpc'], ['vmess', 'tcp']] as const) {
+    const cfg: any = buildXrayServerConfig({ protocol: proto, port: 25001, uuid, wsPath: '/tip-abc123', grpcServiceName: 'tip-abc123' });
+    assert.equal(cfg.inbounds[0].streamSettings.network, net);
+    assert.equal(cfg.inbounds[0].settings.clients[0].id, uuid);
+  }
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'any-secret-123', remark: 'u', sni: 'cloudflare.com' };
+  const group: any = generateHiddifySingBoxMulti([any, ws, grpc, vmess]);
+  const selector = group.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  for (const tag of ['u · VLESS WebSocket', 'u · VLESS gRPC', 'u · VMess']) assert.ok(selector.outbounds.includes(tag), tag);
+  const wsOut = group.outbounds.find((o: any) => o.tag === 'u · VLESS WebSocket');
+  assert.equal(wsOut.transport.type, 'ws'); assert.equal(wsOut.transport.path, '/tip-abc123');
+  const grpcOut = group.outbounds.find((o: any) => o.tag === 'u · VLESS gRPC');
+  assert.equal(grpcOut.transport.type, 'grpc'); assert.equal(grpcOut.transport.service_name, 'tip-abc123');
+  const vmessOut = group.outbounds.find((o: any) => o.tag === 'u · VMess');
+  assert.equal(vmessOut.type, 'vmess'); assert.equal(vmessOut.alter_id, 0);
+  const clash = generateClashMulti([any, ws, grpc, vmess]);
+  assert.match(clash, /network: ws/); assert.match(clash, /network: grpc/); assert.match(clash, /type: vmess/);
+  const counters = parseNftCountersByKey('counter vws_in_25001 { bytes 10 } counter vgrpc_out_25002 { bytes 20 } counter vmess_in_25003 { bytes 30 }');
+  assert.equal(counters['vless-ws:25001'], 10);
+  assert.equal(counters['vless-grpc:25002'], 20);
+  assert.equal(counters['vmess:25003'], 30);
+  for (const proto of ['vless-ws', 'vless-grpc', 'vmess'] as const) {
+    assert.ok(validateConfigInput({ remark: 'x', protocol: proto, port: 25001 }).ok, proto);
+    assert.equal(validateConfigInput({ remark: 'x', protocol: proto, port: 25001, password: 'not-uuid' }).ok, false, proto);
+    assert.equal(normalizeProtocol(proto), proto);
+  }
+});
+
+test('1.1.8 reality rotation: three dests collapse into one urltest group', () => {
+  const uuid = crypto.randomUUID();
+  const keys = generateRealityKeyPair();
+  const mk = (port: number, sni: string) => ({
+    host: 'api.example.com', protocol: 'vless' as const, port, password: uuid,
+    remark: 'u', sni, realityPublicKey: keys.publicKey, realityShortId: '0123456789abcdef',
+  });
+  const any = { host: 'api.example.com', protocol: 'anytls' as const, port: 20000, password: 'any-secret-123', remark: 'u', sni: 'cloudflare.com' };
+  const members = [any, mk(24443, 'www.microsoft.com'), mk(24444, 'www.apple.com'), mk(24445, 'www.amazon.com')];
+  const group: any = generateHiddifySingBoxMulti(members);
+  const selector = group.outbounds.find((o: any) => o.type === 'selector');
+  assert.equal(selector.default, 'u · AnyTLS');
+  assert.ok(selector.outbounds.includes('u · VLESS Reality (rotating)'));
+  const urltest = group.outbounds.find((o: any) => o.type === 'urltest');
+  assert.equal(urltest.outbounds.length, 3);
+  const clash = generateClashMulti(members);
+  assert.match(clash, /VLESS Reality \(rotating\)/);
+  assert.match(clash, /type: url-test/);
+  const v = validateConfigInput({
+    remark: 'u', protocol: 'vless', port: 24443, sni: 'www.microsoft.com',
+    sniList: ['www.microsoft.com', 'www.apple.com', 'www.amazon.com'],
+  });
+  assert.ok(v.ok && v.value.sniList.length === 3);
 });

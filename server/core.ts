@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.1.7';
+export const PANEL_VERSION = '1.1.8';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -20,6 +20,16 @@ export const XRAY_SHA256: Record<string, string> = {
 };
 /** Reality destination presets: real TLS sites that support HTTP/2. */
 export const REALITY_SNI_PRESETS = ['www.microsoft.com', 'www.apple.com', 'www.amazon.com', 'dl.google.com'] as const;
+/** Reality dest scan candidates (1.1.8): real sites expected to offer
+ *  TLS 1.3 + HTTP/2; the scan verifies both from the server and ranks by
+ *  two-sided latency. A dest that fails either check is rejected honestly. */
+export const REALITY_SCAN_CANDIDATES: string[] = [
+  ...REALITY_SNI_PRESETS,
+  'www.google.com',
+  'www.cloudflare.com',
+  'www.yahoo.com',
+  'www.bing.com',
+];
 export const DEFAULT_REALITY_SNI: string = REALITY_SNI_PRESETS[0];
 export const REALITY_FLOW = 'xtls-rprx-vision';
 export function isValidUuid(v: unknown): v is string {
@@ -89,6 +99,9 @@ export interface SniProbeResult {
   ok: boolean;
   ms: number | null;
   error: string | null;
+  /** Reality dest check (1.1.8): negotiated TLS version + ALPN from server. */
+  tlsVersion?: string | null;
+  alpn?: string | null;
 }
 
 export interface SniRankEntry {
@@ -147,18 +160,30 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess';
 export function normalizeProtocol(value: unknown): ConfigProtocol {
-  return value === 'hysteria2' || value === 'ssh' || value === 'vless' ? value : 'anytls';
+  return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
+    value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess'
+    ? value
+    : 'anytls';
+}
+/** Xray-family protocols (1.1.6 Reality, 1.1.8 WS/gRPC/VMess). */
+export function isXrayProtocol(p: unknown): boolean {
+  const v = normalizeProtocol(p);
+  return v === 'vless' || v === 'vless-ws' || v === 'vless-grpc' || v === 'vmess';
+}
+/** UUID-credential protocols (client UUID stored in password). */
+export function isUuidProtocol(p: unknown): boolean {
+  return isXrayProtocol(p);
 }
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'ssh' ? 2 : 3;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'ssh' ? 5 : 6;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -229,6 +254,10 @@ export interface StoredConfig {
   realityPrivateKey?: string;
   realityPublicKey?: string;
   realityShortId?: string;
+  /** VLESS WebSocket secret path (1.1.8), e.g. /tip-ab12cd34. */
+  wsPath?: string;
+  /** VLESS gRPC service name (1.1.8). */
+  grpcServiceName?: string;
 }
 
 export interface AuditEntry {
@@ -1150,10 +1179,10 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (input.protocol !== 'anytls' && input.protocol !== 'hysteria2' && input.protocol !== 'ssh' && input.protocol !== 'vless') {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh' or 'vless'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(input.protocol as string)) {
+      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc' or 'vmess'", 'protocol');
     }
-    protocol = input.protocol;
+    protocol = input.protocol as ConfigProtocol;
   }
 
   // port
@@ -1177,8 +1206,8 @@ export function validateConfigInput(
     return fail('password is required', 'password');
   }
 
-  if (protocol === 'vless' && password !== undefined && !isValidUuid(password)) {
-    return fail('VLESS password must be a UUID (leave empty to generate one)', 'password');
+  if (isUuidProtocol(protocol) && password !== undefined && !isValidUuid(password)) {
+    return fail('VLESS/VMess password must be a UUID (leave empty to generate one)', 'password');
   }
 
   // sni — required since 1.0.2. AnyTLS serves a self-signed certificate;
@@ -1186,8 +1215,8 @@ export function validateConfigInput(
   // (Hiddify never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   let sni = '';
-  if (protocol === 'hysteria2' || protocol === 'ssh') {
-    // Hysteria2/SSH have no user-chosen SNI. Any supplied value is
+  if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') {
+    // Hysteria2/SSH/WS/gRPC/VMess have no user-chosen SNI. Any supplied value is
     // ignored; the server always uses the panel certificate domain or
     // the self-signed pin in outputs.
     sni = '';
@@ -1196,7 +1225,7 @@ export function validateConfigInput(
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless') {
@@ -1260,10 +1289,13 @@ export function validateConfigInput(
   }
 
   // Rotating SNI list (optional, 1..4). Primary sni stays first.
+  // AnyTLS: same port, client-side server_name rotation. VLESS Reality
+  // (1.1.8): each dest becomes its own sub-config/port (one dest per
+  // Reality inbound) grouped under the profile with a urltest group.
   // Hysteria2 has no SNI rotation: keep at most the single server_name.
   let sniList: string[] = sni ? [sni] : [];
-  if (protocol === 'anytls' && input.sniList !== undefined && input.sniList !== null) {
-    if (!Array.isArray(input.sniList) || input.sniList.length < 1 || input.sniList.length > 4) {
+  if ((protocol === 'anytls' || protocol === 'vless') && input.sniList !== undefined && input.sniList !== null) {
+    if (!Array.isArray(input.sniList) || input.sniList.length > 4) {
       return fail('sniList must be an array of 1 to 4 hostnames', 'sniList');
     }
     const cleaned: string[] = [];
@@ -1325,7 +1357,7 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' ? sniList : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,6 +1571,8 @@ export interface LinkParams {
   sshHostKey?: string;
   realityPublicKey?: string;
   realityShortId?: string;
+  wsPath?: string;
+  grpcServiceName?: string;
 }
 
 /**
@@ -1710,9 +1744,107 @@ export function buildXrayRealityServerConfig(opts: {
   };
 }
 
+/** Secret WS path / gRPC service name actually emitted (stored or derived). */
+export function effectiveWsPath(params: Pick<LinkParams, 'wsPath'>): string {
+  const v = typeof params.wsPath === 'string' ? params.wsPath.trim() : '';
+  return /^\/[A-Za-z0-9._~-]{1,64}$/.test(v) ? v : '/tip-ws';
+}
+export function effectiveGrpcServiceName(params: Pick<LinkParams, 'grpcServiceName'>): string {
+  const v = typeof params.grpcServiceName === 'string' ? params.grpcServiceName.trim() : '';
+  return /^[A-Za-z0-9._~-]{1,64}$/.test(v) ? v : 'tip-grpc';
+}
+
+/** VLESS over WebSocket (1.1.8). Honest: no TLS camouflage on a direct
+ *  port — the secret path is the only obscurity; Reality stays the
+ *  recommended stealth option. */
+export function generateVlessWsLink(params: LinkParams): string {
+  const query = new URLSearchParams();
+  query.set('encryption', 'none');
+  query.set('security', 'none');
+  query.set('type', 'ws');
+  query.set('path', effectiveWsPath(params));
+  query.set('host', params.host);
+  return `vless://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
+}
+
+/** VLESS over gRPC (1.1.8), same honesty note as WebSocket. */
+export function generateVlessGrpcLink(params: LinkParams): string {
+  const query = new URLSearchParams();
+  query.set('encryption', 'none');
+  query.set('security', 'none');
+  query.set('type', 'grpc');
+  query.set('serviceName', effectiveGrpcServiceName(params));
+  query.set('mode', 'gun');
+  return `vless://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
+}
+
+/** VMess AEAD link (1.1.8): vmess:// + base64 JSON (v2rayN format). */
+export function generateVmessLink(params: LinkParams): string {
+  const payload = {
+    v: '2', ps: params.remark, add: params.host, port: String(params.port),
+    id: params.password, aid: '0', scy: 'auto', net: 'tcp', type: 'none',
+    host: '', path: '', tls: '', sni: '', alpn: '', fp: '',
+  };
+  return `vmess://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}`;
+}
+
+/** Xray server JSON for one WS/gRPC/VMess user (written mode 600). */
+export function buildXrayServerConfig(opts: {
+  protocol: ConfigProtocol; port: number; uuid: string;
+  sni?: string; privateKey?: string; shortId?: string;
+  wsPath?: string; grpcServiceName?: string;
+}): Record<string, unknown> {
+  if (opts.protocol === 'vless') {
+    return buildXrayRealityServerConfig({
+      port: opts.port, uuid: opts.uuid, sni: opts.sni || DEFAULT_REALITY_SNI,
+      privateKey: opts.privateKey || '', shortId: opts.shortId || '',
+    });
+  }
+  const inbound: Record<string, unknown> =
+    opts.protocol === 'vmess'
+      ? {
+          tag: 'vmess-in', listen: '0.0.0.0', port: opts.port, protocol: 'vmess',
+          settings: { clients: [{ id: opts.uuid, alterId: 0 }] },
+          streamSettings: { network: 'tcp', security: 'none' },
+        }
+      : opts.protocol === 'vless-grpc'
+        ? {
+            tag: 'vless-grpc-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
+            settings: { clients: [{ id: opts.uuid }], decryption: 'none' },
+            streamSettings: {
+              network: 'grpc', security: 'none',
+              grpcSettings: { serviceName: effectiveGrpcServiceName(opts) },
+            },
+          }
+        : {
+            tag: 'vless-ws-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
+            settings: { clients: [{ id: opts.uuid }], decryption: 'none' },
+            streamSettings: {
+              network: 'ws', security: 'none',
+              wsSettings: { path: effectiveWsPath(opts) },
+            },
+          };
+  inbound.sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'] };
+  return {
+    log: { loglevel: 'warning' },
+    inbounds: [inbound],
+    outbounds: [
+      { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } },
+      { tag: 'block', protocol: 'blackhole' },
+    ],
+    routing: { domainStrategy: 'IPIfNonMatch', rules: [{ type: 'field', ip: ['geoip:private'], outboundTag: 'block' }] },
+  };
+}
+
 export function generateDirectLink(params: LinkParams): string {
   const p = normalizeProtocol(params.protocol);
-  return p === 'hysteria2' ? generateHysteria2Link(params) : p === 'ssh' ? generateSshLink(params) : p === 'vless' ? generateVlessRealityLink(params) : generateAnyTlsLink(params);
+  return p === 'hysteria2' ? generateHysteria2Link(params)
+    : p === 'ssh' ? generateSshLink(params)
+    : p === 'vless' ? generateVlessRealityLink(params)
+    : p === 'vless-ws' ? generateVlessWsLink(params)
+    : p === 'vless-grpc' ? generateVlessGrpcLink(params)
+    : p === 'vmess' ? generateVmessLink(params)
+    : generateAnyTlsLink(params);
 }
 
 /**
@@ -1850,6 +1982,38 @@ export function singBoxOutbounds(
       ...direct,
     ];
   }
+  if (normalizeProtocol(params.protocol) === 'vless-ws' || normalizeProtocol(params.protocol) === 'vless-grpc') {
+    const isWs = normalizeProtocol(params.protocol) === 'vless-ws';
+    return [
+      {
+        type: 'vless',
+        tag: tagBase,
+        server: params.host,
+        server_port: params.port,
+        uuid: params.password,
+        transport: isWs
+          ? { type: 'ws', path: effectiveWsPath(params), headers: { Host: params.host } }
+          : { type: 'grpc', service_name: effectiveGrpcServiceName(params) },
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (normalizeProtocol(params.protocol) === 'vmess') {
+    return [
+      {
+        type: 'vmess',
+        tag: tagBase,
+        server: params.host,
+        server_port: params.port,
+        uuid: params.password,
+        security: 'auto',
+        alter_id: 0,
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
   if (normalizeProtocol(params.protocol) === 'ssh') {
     return [
       {
@@ -1915,14 +2079,42 @@ export function generateSingBoxFullMulti(
   if (list.length === 1) {
     memberOutbounds.push(...singBoxOutbounds(list[0], { ...options, includeDirect: false }));
   } else {
+    // Reality rotation (1.1.8): several VLESS Reality sub-configs (one dest
+    // per inbound) collapse into ONE urltest group inside the selector, so
+    // the client auto-picks the fastest healthy dest. Honest mechanics —
+    // a single Reality inbound cannot rotate dests by itself.
+    const realityMembers = list.filter((x) => normalizeProtocol(x.protocol) === 'vless');
+    const realityTags: string[] = [];
+    let realityGroupTag = '';
     for (const params of list) {
       const label = protocolLabel(params.protocol);
-      let tagBase = `${params.remark} · ${label}`;
-      if (selectorTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
-      selectorTags.push(tagBase);
+      let tagBase =
+        normalizeProtocol(params.protocol) === 'vless' && realityMembers.length > 1
+          ? `${params.remark} · ${label} · ${effectiveSni(params.sni || DEFAULT_REALITY_SNI)}`
+          : `${params.remark} · ${label}`;
+      if (selectorTags.includes(tagBase) || realityTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
+      if (normalizeProtocol(params.protocol) === 'vless' && realityMembers.length > 1) {
+        if (!realityGroupTag) {
+          realityGroupTag = `${params.remark} · VLESS Reality (rotating)`;
+          selectorTags.push(realityGroupTag);
+        }
+        realityTags.push(tagBase);
+      } else {
+        selectorTags.push(tagBase);
+      }
       memberOutbounds.push(
         ...singBoxOutbounds(params, { ...options, tagBase, includeDirect: false }),
       );
+    }
+    if (realityGroupTag) {
+      memberOutbounds.push({
+        type: 'urltest',
+        tag: realityGroupTag,
+        outbounds: realityTags,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: '3m',
+        tolerance: 50,
+      });
     }
   }
   const outbounds =
@@ -2086,10 +2278,16 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
   for (const item of list) {
     const isHy2 = normalizeProtocol(item.protocol) === 'hysteria2';
     const isSsh = normalizeProtocol(item.protocol) === 'ssh';
-    const isVless = normalizeProtocol(item.protocol) === 'vless';
+    const proto = normalizeProtocol(item.protocol);
+    const isVless = proto === 'vless';
     const label = protocolLabel(item.protocol);
-    const sniList = isHy2 || isSsh || isVless ? [item.sni || ''] : effectiveSniList(item);
-    const baseName = multi ? `${item.remark} · ${label}` : item.remark;
+    const sniList = proto !== 'anytls' ? [item.sni || ''] : effectiveSniList(item);
+    const realityCount = list.filter((x) => normalizeProtocol(x.protocol) === 'vless').length;
+    const baseName = !multi
+      ? item.remark
+      : isVless && realityCount > 1
+        ? `${item.remark} · ${label} · ${effectiveSni(item.sni || DEFAULT_REALITY_SNI)}`
+        : `${item.remark} · ${label}`;
     const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
     for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
     if (isHy2) {
@@ -2129,6 +2327,35 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         `      public-key: ${yamlString(item.realityPublicKey || '')}`,
         `      short-id: ${yamlString(item.realityShortId || '')}`,
       );
+    } else if (proto === 'vless-ws' || proto === 'vless-grpc') {
+      const isWs = proto === 'vless-ws';
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: vless',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    uuid: ${yamlString(item.password)}`,
+        `    network: ${isWs ? 'ws' : 'grpc'}`,
+        '    tls: false',
+        '    udp: true',
+        ...(isWs
+          ? ['    ws-opts:', `      path: ${yamlString(effectiveWsPath(item))}`,
+             '      headers:', `        Host: ${yamlString(item.host)}`]
+          : ['    grpc-opts:', `      grpc-service-name: ${yamlString(effectiveGrpcServiceName(item))}`]),
+      );
+    } else if (proto === 'vmess') {
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: vmess',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    uuid: ${yamlString(item.password)}`,
+        '    alterId: 0',
+        '    cipher: auto',
+        '    network: tcp',
+        '    tls: false',
+        '    udp: true',
+      );
     } else if (isSsh) {
       lines.push(
         `  - name: ${yamlString(names[0])}`,
@@ -2160,9 +2387,26 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
   }
   const rotationOnly =
     !multi && normalizeProtocol(params.protocol) === 'anytls' && effectiveSniList(params).length > 1;
+  const realityNames = proxyNames.filter((n) => n.includes('· VLESS Reality ·'));
+  const realityGroup = multi && realityNames.length > 1 ? 'VLESS Reality (rotating)' : '';
+  const selectNames = realityGroup
+    ? [...proxyNames.filter((n) => !realityNames.includes(n)), realityGroup]
+    : proxyNames;
   lines.push(
     '',
     'proxy-groups:',
+    ...(realityGroup
+      ? [
+          `  - name: ${yamlString(realityGroup)}`,
+          '    type: url-test',
+          "    url: 'https://www.gstatic.com/generate_204'",
+          '    interval: 180',
+          '    tolerance: 50',
+          '    lazy: true',
+          '    proxies:',
+          ...realityNames.map((n) => `      - ${yamlString(n)}`),
+        ]
+      : []),
     '  - name: PROXY',
     rotationOnly ? '    type: url-test' : '    type: select',
     ...(rotationOnly
@@ -2174,7 +2418,7 @@ export function generateClashMulti(paramsList: LinkParams[]): string {
         ]
       : []),
     '    proxies:',
-    ...proxyNames.map((n) => `      - ${yamlString(n)}`),
+    ...selectNames.map((n) => `      - ${yamlString(n)}`),
   );
   lines.push(
     '',
@@ -2206,9 +2450,9 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
   const totals: Record<string, number> = {};
   const add = (name: unknown, bytes: unknown) => {
     if (typeof name !== 'string') return;
-    const m = /^(anytls|hy2|ssh|vless)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
+    const m = /^(anytls|hy2|ssh|vless|vws|vgrpc|vmess)_(?:in|out)_(\d{1,5})$/.exec(name.trim());
     if (!m) return;
-    const proto = m[1] === 'hy2' ? 'hysteria2' : m[1];
+    const proto = m[1] === 'hy2' ? 'hysteria2' : m[1] === 'vws' ? 'vless-ws' : m[1] === 'vgrpc' ? 'vless-grpc' : m[1];
     const key = `${proto}:${Number(m[2])}`;
     const value = typeof bytes === 'number' ? bytes : Number(bytes);
     if (!Number.isFinite(value) || value < 0) return;
@@ -2230,7 +2474,7 @@ export function parseNftCountersByKey(input: unknown): Record<string, number> {
     return totals;
   }
   if (typeof input === 'string') {
-    const re = /counter\s+((?:anytls|hy2|ssh|vless)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
+    const re = /counter\s+((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess)_(?:in|out)_\d{1,5})\s*\{[^}]*?bytes\s+(\d+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(input)) !== null) add(m[1], Number(m[2]));
   }
@@ -2364,6 +2608,8 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       realityPrivateKey: v.protocol === 'vless' && typeof raw.realityPrivateKey === 'string' && /^[A-Za-z0-9_-]{40,50}$/.test(raw.realityPrivateKey) ? raw.realityPrivateKey : undefined,
       realityPublicKey: v.protocol === 'vless' && typeof raw.realityPublicKey === 'string' && /^[A-Za-z0-9_-]{40,50}$/.test(raw.realityPublicKey) ? raw.realityPublicKey : undefined,
       realityShortId: v.protocol === 'vless' && typeof raw.realityShortId === 'string' && /^[0-9a-fA-F]{2,16}$/.test(raw.realityShortId) ? raw.realityShortId : undefined,
+      wsPath: v.protocol === 'vless-ws' && typeof raw.wsPath === 'string' && /^\/[A-Za-z0-9._~-]{1,64}$/.test(raw.wsPath) ? raw.wsPath : undefined,
+      grpcServiceName: v.protocol === 'vless-grpc' && typeof raw.grpcServiceName === 'string' && /^[A-Za-z0-9._~-]{1,64}$/.test(raw.grpcServiceName) ? raw.grpcServiceName : undefined,
       groupId:
         typeof raw.groupId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.groupId)
           ? raw.groupId
@@ -2509,7 +2755,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     if (encoded !== secret) out = out.split(encoded).join('******');
   }
 
-  out = out.replace(/(anytls|hysteria2|hy2|vless):\/\/[^@\s/]+@/gi, '$1://******@');
+  out = out.replace(/(anytls|hysteria2|hy2|vless|vmess):\/\/[^@\s/]+@/gi, '$1://******@');
   out = out.replace(/(ssh:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1******@');
   out = out.replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi, '$1******');
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ******');
@@ -2808,7 +3054,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     trafficOn: fa ? 'روشن' : 'enabled',
     trafficOff: fa ? 'خاموش' : 'disabled',
     lastSync: fa ? 'آخرین همگام‌سازی' : 'last sync',
-    processes: fa ? 'پروسس‌های تونل (AnyTLS/VLESS/Hysteria2/SSH)' : 'Tunnel processes (AnyTLS/VLESS/Hysteria2/SSH)',
+    processes: fa ? 'پروسس‌های تونل (AnyTLS/VLESS/VMess/Hysteria2/SSH)' : 'Tunnel processes (AnyTLS/VLESS/VMess/Hysteria2/SSH)',
     noConfigs: fa ? 'کانفیگی وجود ندارد' : 'no configs',
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
@@ -2903,7 +3149,13 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
               ? `ssh_user=${p.sshUsername || '-'} shell=disabled forwarding=local-only`
               : p.protocol === 'vless'
                 ? `reality_dest=${p.sni || L.none} flow=${REALITY_FLOW}`
-              : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
+                : p.protocol === 'vless-ws'
+                  ? `transport=ws security=none`
+                  : p.protocol === 'vless-grpc'
+                    ? `transport=grpc security=none`
+                    : p.protocol === 'vmess'
+                      ? `transport=tcp alterId=0`
+                      : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +
           ` traffic1h=${p.trafficLastHourBytes ?? '-'}B` +
           `${p.error ? ` error: ${p.error}` : ''}`,

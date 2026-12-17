@@ -42,7 +42,18 @@ export interface SniProbe {
   ok: boolean;
   ms: number | null;
   error: string | null;
+  tlsVersion?: string | null;
+  alpn?: string | null;
 }
+
+/** Reality dest scan candidates (mirrors server/core.ts). */
+export const REALITY_SCAN_CANDIDATES: string[] = [
+  ...REALITY_SNI_PRESETS,
+  'www.google.com',
+  'www.cloudflare.com',
+  'www.yahoo.com',
+  'www.bing.com',
+];
 
 export interface SniRank {
   domain: string;
@@ -55,7 +66,7 @@ export interface SniRank {
 
 /** Browser reachability (the user's Iran path) dominates; server TLS is
  *  secondary. Unreachable-from-browser candidates are rejected. */
-export function rankSniCandidates(serverResults: SniProbe[], browserResults: SniProbe[]): SniRank[] {
+export function rankSniCandidates(serverResults: SniProbe[], browserResults: SniProbe[], reality = false): SniRank[] {
   const byDomain = new Map<string, SniRank>();
   const ensure = (domain: string): SniRank => {
     let e = byDomain.get(domain);
@@ -71,6 +82,12 @@ export function rankSniCandidates(serverResults: SniProbe[], browserResults: Sni
     if (!e.browser || !e.browser.ok || e.browser.ms === null) {
       e.rejected = true;
       e.reason = e.browser?.error || 'unreachable from browser';
+    } else if (reality && (!e.server?.ok || e.server.tlsVersion !== 'TLSv1.3' || e.server.alpn !== 'h2')) {
+      // Reality dest must offer TLS 1.3 + HTTP/2 and be reachable from server.
+      e.rejected = true;
+      e.reason = !e.server?.ok
+        ? e.server?.error || 'unreachable from server'
+        : `needs TLS 1.3 + HTTP/2 (got ${e.server.tlsVersion || '?'} / ${e.server.alpn || 'no ALPN'})`;
     } else {
       const serverMs = e.server?.ok && e.server.ms !== null ? e.server.ms : 4000;
       e.score = e.browser.ms * 2 + serverMs;
@@ -149,6 +166,18 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     if (config.realityPublicKey) q.set('pbk', config.realityPublicKey);
     if (config.realityShortId) q.set('sid', config.realityShortId);
     return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'vless-ws') {
+    const q = new URLSearchParams({ encryption: 'none', security: 'none', type: 'ws', path: config.wsPath || '/tip-ws', host: cleanHost });
+    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'vless-grpc') {
+    const q = new URLSearchParams({ encryption: 'none', security: 'none', type: 'grpc', serviceName: config.grpcServiceName || 'tip-grpc', mode: 'gun' });
+    return `vless://${encodeURIComponent(config.password)}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'vmess') {
+    const payload = { v: '2', ps: config.remark, add: cleanHost, port: String(config.port), id: config.password, aid: '0', scy: 'auto', net: 'tcp', type: 'none', host: '', path: '', tls: '', sni: '', alpn: '', fp: '' };
+    return `vmess://${btoa(JSON.stringify(payload))}`;
   }
   if (config.protocol === 'hysteria2') {
     const query = new URLSearchParams();

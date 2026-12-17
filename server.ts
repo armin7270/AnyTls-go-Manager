@@ -38,7 +38,10 @@ import {
   generateHiddifySingBoxMulti,
   buildHysteria2ServerYaml,
   buildSshdConfig,
-  buildXrayRealityServerConfig,
+  buildXrayServerConfig,
+  isXrayProtocol,
+  isUuidProtocol,
+  REALITY_SCAN_CANDIDATES,
   generateRealityKeyPair,
   generateRealityShortId,
   isValidUuid,
@@ -1115,7 +1118,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
   }
 
   const protocol = normalizeProtocol(config.protocol);
-  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : protocol === 'vless' ? getXrayBinaryPath() : getAnyTlsBinaryPath();
+  const binaryPath = protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : getAnyTlsBinaryPath();
   if (!binaryPath) {
     info.status = 'failed';
     info.error =
@@ -1123,7 +1126,7 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
         ? 'hysteria binary not found. Run the panel update (install.sh) on the server to install Hysteria2.'
         : protocol === 'ssh'
           ? 'sshd not found. Run the panel update (install.sh) on the server to install OpenSSH server.'
-          : protocol === 'vless'
+          : isXrayProtocol(protocol)
             ? 'xray binary not found. Run the panel update (install.sh) on the server to install Xray core.'
           : 'anytls-server binary not found. Run install.sh on the server to install anytls-go.';
     addProcessLog(config.id, info.error, 'error');
@@ -1211,17 +1214,20 @@ async function startAnyTlsServer(config: StoredConfig, reason = ''): Promise<boo
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
       addProcessLog(config.id, `Starting sshd tunnel on TCP ${config.port} for ${sshUsernameFor(config)} (no shell, local forwarding only)`);
       child = spawn(binaryPath, ['-D', '-e', '-f', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
-    } else if (protocol === 'vless') {
-      ensureRealityKeys(config);
+    } else if (isXrayProtocol(protocol)) {
+      if (protocol === 'vless') ensureRealityKeys(config);
+      if (protocol === 'vless-ws' && !config.wsPath) { config.wsPath = '/tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
+      if (protocol === 'vless-grpc' && !config.grpcServiceName) { config.grpcServiceName = 'tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
       const dir = path.join(DATA_DIR, 'xray');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const cfgPath = path.join(dir, `${config.id}.json`);
-      fs.writeFileSync(cfgPath, JSON.stringify(buildXrayRealityServerConfig({
-        port: config.port, uuid: config.password, sni: config.sni,
-        privateKey: config.realityPrivateKey as string, shortId: config.realityShortId as string,
+      fs.writeFileSync(cfgPath, JSON.stringify(buildXrayServerConfig({
+        protocol, port: config.port, uuid: config.password, sni: config.sni,
+        privateKey: config.realityPrivateKey, shortId: config.realityShortId,
+        wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
-      addProcessLog(config.id, `Starting Xray VLESS Reality on TCP ${config.port} dest=${config.sni}:443`);
+      addProcessLog(config.id, `Starting Xray ${protocol} on TCP ${config.port}${protocol === 'vless' ? ` dest=${config.sni}:443` : ''}`);
       const assetDir = fs.existsSync('/usr/local/share/xray/geoip.dat') ? '/usr/local/share/xray' : path.dirname(binaryPath);
       child = spawn(binaryPath, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], detached: false, env: { ...process.env, XRAY_LOCATION_ASSET: assetDir } });
     } else {
@@ -1460,7 +1466,7 @@ async function nftExistingCounterKeys(): Promise<Set<string>> {
   } catch {}
   return keys;
 }
-const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol);
+const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol === 'vless-ws' ? 'vws' : protocol === 'vless-grpc' ? 'vgrpc' : protocol);
 
 async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   const hopping = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port;
@@ -1784,7 +1790,7 @@ function createStoredConfig(
     remark: v.remark,
     protocol: v.protocol,
     port: v.port,
-    password: v.password || (v.protocol === 'vless' ? crypto.randomUUID() : crypto.randomBytes(16).toString('base64url')),
+    password: v.password || (isUuidProtocol(v.protocol) ? crypto.randomUUID() : crypto.randomBytes(16).toString('base64url')),
     sni: v.sni,
     sniList: v.sniList,
     trafficLimitGB: v.trafficLimitGB,
@@ -1805,6 +1811,8 @@ function createStoredConfig(
     portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
     hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
     ...(v.protocol === 'vless' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
+    wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
+    grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     lastCounterBytes: null,
     trafficHistory: [],
   };
@@ -3270,6 +3278,46 @@ async function startServer() {
     });
   });
 
+  const findFreeTcpPort = (from: number): number => {
+    let port = from;
+    while (port < 65535 && portConflict(port, undefined, 'vless')) port++;
+    return port;
+  };
+  // Reality rotation (1.1.8): one dest per Reality inbound, so extra dests
+  // become sibling sub-configs (own port/keys) under the same profile;
+  // the subscription collapses them into one urltest group.
+  const createRealitySiblings = async (
+    base: StoredConfig,
+    dests: string[],
+  ): Promise<StoredConfig[]> => {
+    const created: StoredConfig[] = [];
+    const groupId = base.groupId || base.id;
+    base.groupId = groupId;
+    for (const dest of dests) {
+      const port = findFreeTcpPort(20000 + created.length * 100);
+      const validated = validateConfigInput({
+        remark: base.remark, protocol: 'vless', port,
+        sni: dest, sniList: [dest],
+        trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
+        notes: base.notes, tags: base.tags, insecure: true,
+      });
+      if (!validated.ok) continue;
+      const sibling = createStoredConfig(validated, groupId);
+      sibling.subToken = base.subToken;
+      sibling.expireAt = base.expireAt;
+      appData.configs.unshift(sibling);
+      created.push(sibling);
+    }
+    if (created.length) {
+      saveData(appData);
+      for (const sibling of created) {
+        await nftAddConfigRules(sibling.port, 'vless');
+        await startAnyTlsServer(sibling, 'reality rotation dest');
+      }
+    }
+    return created;
+  };
+
   api.post('/configs', requireAuth, async (req: Request, res: Response) => {
     const validated = validateConfigInput(req.body || {});
     if (!validated.ok) {
@@ -3302,7 +3350,13 @@ async function startServer() {
     saveData(appData);
     await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
     await startAnyTlsServer(config);
-    res.json({ success: true, config: toAdminConfig(config) });
+    let siblings: StoredConfig[] = [];
+    if (config.protocol === 'vless' && (config.sniList?.length || 0) > 1) {
+      siblings = await createRealitySiblings(config, (config.sniList as string[]).slice(1));
+      config.sniList = [config.sni];
+      saveData(appData);
+    }
+    res.json({ success: true, config: toAdminConfig(config), siblings: siblings.map(toAdminConfig) });
   });
 
   // Add the OTHER protocol to the same user group (1.1.1): the existing
@@ -3315,9 +3369,26 @@ async function startServer() {
     }
     const body = req.body || {};
     const existingProtocols = new Set(groupMembers(appData.configs, base).map((m) => normalizeProtocol(m.protocol)));
-    const other: ConfigProtocol = (['anytls', 'vless', 'ssh', 'hysteria2'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
+    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'ssh', 'hysteria2'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      body.protocol === 'anytls' || body.protocol === 'hysteria2' || body.protocol === 'ssh' || body.protocol === 'vless' ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(body.protocol) ? body.protocol : other;
+    // Reality rotation: top the profile up to at least 3 dests.
+    if (protocol === 'vless' && body.rotation === true) {
+      const members = groupMembers(appData.configs, base);
+      const existingDests = new Set(
+        members.filter((m) => normalizeProtocol(m.protocol) === 'vless').map((m) => m.sni),
+      );
+      const wanted: string[] = Array.isArray(body.sniList)
+        ? body.sniList.filter((d: unknown) => typeof d === 'string' && isValidHostname(d.trim().toLowerCase())).map((d: string) => d.trim().toLowerCase())
+        : [...REALITY_SCAN_CANDIDATES];
+      const dests = [...new Set(wanted)].filter((d) => !existingDests.has(d));
+      const need = Math.max(0, 3 - existingDests.size);
+      const anchor = members.find((m) => normalizeProtocol(m.protocol) === 'vless') || base;
+      const created = await createRealitySiblings(anchor, dests.slice(0, Math.max(need, dests.length ? need : 0)));
+      addAudit(appData, 'config.add-protocol', `${base.remark} +reality-rotation x${created.length} (group)`);
+      res.json({ success: true, created: created.map(toAdminConfig), group: groupMembers(appData.configs, base).map(toAdminConfig) });
+      return;
+    }
     let port = typeof body.port === 'number' ? body.port : 0;
     if (!port) {
       port = 20000;
@@ -3330,9 +3401,9 @@ async function startServer() {
       remark: base.remark,
       protocol,
       port,
-      password: protocol === 'vless' ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
+      password: isUuidProtocol(protocol) ? (typeof body.password === 'string' && body.password ? body.password : undefined) : typeof body.password === 'string' && body.password ? body.password : base.password,
       sni: protocol === 'anytls' ? DEFAULT_SNI : protocol === 'vless' ? DEFAULT_REALITY_SNI : '',
-      sniList: protocol === 'anytls' ? [DEFAULT_SNI] : [],
+      sniList: protocol === 'anytls' ? [DEFAULT_SNI] : protocol === 'vless' ? [DEFAULT_REALITY_SNI] : [],
       trafficLimitGB: base.trafficLimitGB,
       expireDays: base.expireDays,
       notes: base.notes,
@@ -3526,7 +3597,7 @@ async function startServer() {
       portRangeEnd: body.portRangeEnd !== undefined ? body.portRangeEnd : cfg.portRangeEnd,
       hopIntervalSec: body.hopIntervalSec !== undefined ? body.hopIntervalSec : cfg.hopIntervalSec,
     };
-    if (merged.protocol === 'vless' && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
+    if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     const validated = validateConfigInput(merged, { passwordRequired: true });
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
@@ -3577,6 +3648,8 @@ async function startServer() {
         cfg.realityPrivateKey = kp.privateKey; cfg.realityPublicKey = kp.publicKey;
         cfg.realityShortId = generateRealityShortId();
       }
+      if (v.protocol === 'vless-ws' && !cfg.wsPath) cfg.wsPath = '/tip-' + crypto.randomBytes(6).toString('hex');
+      if (v.protocol === 'vless-grpc' && !cfg.grpcServiceName) cfg.grpcServiceName = 'tip-' + crypto.randomBytes(6).toString('hex');
     }
     cfg.port = v.port;
     cfg.password = v.password as string;
@@ -3796,15 +3869,17 @@ async function startServer() {
         const target = addresses[0].address;
         return await new Promise<SniProbeResult>((resolve) => {
           const socket = tls.connect(
-            { host: target, port: 443, servername: domain, timeout: 4000, rejectUnauthorized: true },
+            { host: target, port: 443, servername: domain, timeout: 4000, rejectUnauthorized: true, ALPNProtocols: ['h2', 'http/1.1'] },
             () => {
               const ms = Date.now() - started;
               const authorized = socket.authorized;
+              const tlsVersion = socket.getProtocol();
+              const alpn = socket.alpnProtocol || null;
               socket.destroy();
               resolve(
                 authorized
-                  ? { domain, ok: true, ms, error: null }
-                  : { domain, ok: false, ms, error: 'certificate not authorized' },
+                  ? { domain, ok: true, ms, error: null, tlsVersion, alpn }
+                  : { domain, ok: false, ms, error: 'certificate not authorized', tlsVersion, alpn },
               );
             },
           );
@@ -3901,6 +3976,8 @@ async function startServer() {
       sshHostKey: m.sshHostKey,
       realityPublicKey: m.realityPublicKey,
       realityShortId: m.realityShortId,
+      wsPath: m.wsPath,
+      grpcServiceName: m.grpcServiceName,
       certDomain:
         normalizeProtocol(m.protocol) === 'hysteria2' &&
         appData.ssl?.status === 'active' &&
@@ -3936,7 +4013,7 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    if (format === 'anytls' || format === 'hysteria2' || format === 'ssh' || format === 'vless' || format === 'direct') {
+    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'direct'].includes(format)) {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =

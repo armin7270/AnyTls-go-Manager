@@ -118,7 +118,7 @@ if (op === "getNested") {
   out(cur === null || cur === undefined ? "" : typeof cur === "object" ? JSON.stringify(cur) : cur); process.exit(0);
 }
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
-if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "ssh" && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
+if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && ["ssh","vless","vless-ws","vless-grpc","vmess"].includes(c.protocol) && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
 if (op === "sshusers") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "ssh").map(c => (c.sshUsername || "-") + " :" + c.port + " " + c.status).join("\n")); process.exit(0); }
 if (op === "hy2ports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "hysteria2" && Number.isInteger(c.port)).map(c => c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
@@ -1061,7 +1061,7 @@ firewall_menu() {
     echo "  6. $(fa_en "غیرفعال‌کردن فایروال" "Disable firewall")"
     echo "  7. $(fa_en "وضعیت فایروال" "Firewall status")"
     echo "  8. $(fa_en "بازکردن پورت‌های UDP کانفیگ‌های Hysteria2" "Open UDP ports of Hysteria2 configs")"
-    echo "  9. $(fa_en "بازکردن پورت‌های TCP کانفیگ‌های SSH" "Open TCP ports of SSH configs")"
+    echo "  9. $(fa_en "بازکردن پورت‌های TCP کانفیگ‌های SSH" "Open TCP ports of SSH/Xray configs")"
     echo "  0. $(fa_en "برگشت" "Back")"
     local c="" ports="" num=""
     read -r -p "$(t select) [0-9]: " c || return 0
@@ -1099,7 +1099,7 @@ firewall_menu() {
         else pause; fi ;;
       9)
         ports="$(cfg_node sshports 2>/dev/null || true)"
-        if [ -z "$ports" ]; then echo -e "${YELLOW}$(fa_en "کانفیگ SSH پیدا نشد." "No SSH configs found.")${NC}"; pause
+        if [ -z "$ports" ]; then echo -e "${YELLOW}$(fa_en "کانفیگ SSH پیدا نشد." "No SSH/Xray configs found.")${NC}"; pause
         elif confirm "$(fa_en "پورت‌های TCP باز شوند؟" "Open TCP ports?") ${ports} [y/N]"; then
           for p in $ports; do ufw allow "${p}/tcp"; done
           echo -e "${YELLOW}$(fa_en "در فایروال پنل ارائه‌دهنده هم همین پورت‌های TCP را باز کنید." "Also open these TCP ports in the provider firewall.")${NC}"

@@ -1,5 +1,26 @@
 # Changelog — تغییرات
 
+## 1.1.8 — 2026-12-18
+
+- Xray family completed on the same pinned core: VLESS WebSocket,
+  VLESS gRPC and VMess (AEAD, alterId 0), each with its own Xray
+  process/TCP port and UUID, secret WS path / gRPC service name,
+  nftables counting, traffic-cap stop and expiry like the other
+  engines. All live under the same profile card and the one Hiddify
+  subscription; outputs include direct links, sing-box outbounds and
+  Mihomo proxies. Honest note in the UI: WS/gRPC/VMess have no TLS
+  camouflage on a direct port — Reality remains the recommended
+  stealth option for Iran.
+- Reality SNI scan + rotation: the scan is two-sided (server verifies
+  TLS 1.3 + HTTP/2 and reachability, the browser checks the Iran path)
+  with green/yellow/red latency bands and best-destination pick.
+  Rotation with at least three destinations: each dest is its own
+  Reality sub-config under the same profile (one dest per inbound —
+  a single inbound cannot rotate dests) and the subscription
+  collapses them into one urltest group (sing-box/Hiddify) / url-test
+  group (Mihomo). One-click "Add Reality rotation" on the profile
+  card tops the profile up to three dests.
+
 ## 1.1.7 — 2026-12-18
 
 - Profile grouping in the panel list: one card per user/profile
