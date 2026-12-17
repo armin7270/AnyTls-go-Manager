@@ -1,5 +1,22 @@
 # Changelog — تغییرات
 
+## 1.0.8 — 2026-12-17
+
+- Root fix for SSL stuck on "pending" while HTTPS already worked from
+  outside: self-verification now probes 127.0.0.1 with SNI and validates
+  the certificate SAN/expiry, instead of fetching the server's own domain
+  (which needs NAT hairpin many VPS networks do not provide). A recovered
+  pending state auto-verifies in the background and settles to active.
+- Panel saves no longer clobber SSL state written by tip-ui.
+- Share modal warns while the certificate is not active and puts the
+  copy-sing-box fallback first; the Hiddify deep link only uses the
+  HTTPS domain once the certificate is registered active.
+- Removing HTTPS now deletes both managed Caddy and nginx sites, so a
+  leftover site cannot resurrect a pending state.
+- ACME methods are explicit in panel and tip-ui: Caddy automatic
+  HTTP-01 + TLS-ALPN-01 (recommended), Cloudflare DNS-01, certbot+nginx
+  HTTP-01 fallback, and the short-lived IP certificate in tip-ui.
+
 ## 1.0.7 — 2026-12-17
 
 ### فارسی

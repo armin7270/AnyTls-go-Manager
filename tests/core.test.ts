@@ -689,8 +689,8 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
-test('panel version is 1.0.7 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.0.7');
+test('panel version is 1.0.8 and update command is the unified one-liner', () => {
+  assert.equal(PANEL_VERSION, '1.0.8');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1007,4 +1007,41 @@ test('panel update script clones fresh, preserves data and records result', () =
   assert.match(script, /write_state success/);
   assert.match(script, /write_state failed/);
   assert.ok(!script.includes('systemctl stop'), 'updater must not stop the panel itself');
+});
+
+// --- 1.0.8: SSL pending root fix, loopback cert check, ACME methods ---
+import { certCoversDomain, sslStateAfterLiveCheck, ACME_METHODS } from '../server/core';
+
+test('certCoversDomain matches exact, wildcard and IP SANs only', () => {
+  assert.equal(certCoversDomain('DNS:api.example.com', 'api.example.com'), true);
+  assert.equal(certCoversDomain('DNS:*.example.com', 'api.example.com'), true);
+  assert.equal(certCoversDomain('DNS:*.example.com', 'a.b.example.com'), false);
+  assert.equal(certCoversDomain('DNS:other.example.com', 'api.example.com'), false);
+  assert.equal(certCoversDomain('IP Address:45.91.168.219', '45.91.168.219'), true);
+  assert.equal(certCoversDomain('', 'api.example.com'), false);
+  assert.equal(certCoversDomain(null, 'api.example.com'), false);
+});
+
+test('sslStateAfterLiveCheck settles pending to active on valid cert', () => {
+  const pending = { domain: 'api.example.com', provider: 'caddy' as const, status: 'pending' as const, httpsPort: 2053, expiresAt: null, lastError: 'recovered', updatedAt: '' };
+  const active = sslStateAfterLiveCheck(pending, { reachable: true, certValid: true, expiresAt: '2027-03-01T00:00:00.000Z', error: null });
+  assert.equal(active.status, 'active');
+  assert.equal(active.lastError, null);
+  assert.equal(active.expiresAt, '2027-03-01T00:00:00.000Z');
+  // Same expiry as before must still activate (the old bug).
+  const same = sslStateAfterLiveCheck({ ...pending, expiresAt: '2027-03-01T00:00:00.000Z' }, { reachable: true, certValid: true, expiresAt: '2027-03-01T00:00:00.000Z', error: null });
+  assert.equal(same.status, 'active');
+  const down = sslStateAfterLiveCheck(pending, { reachable: false, certValid: false, expiresAt: null, error: 'HTTPS on port 443 did not answer on this server (ECONNREFUSED).' });
+  assert.equal(down.status, 'pending');
+  assert.match(down.lastError || '', /ECONNREFUSED/);
+  const badCert = sslStateAfterLiveCheck(pending, { reachable: true, certValid: false, expiresAt: null, error: null });
+  assert.equal(badCert.status, 'pending');
+  assert.match(badCert.lastError || '', /not valid/);
+});
+
+test('normalizeSslState keeps acme-ip IP domain, ACME methods listed', () => {
+  const ip = normalizeSslState({ domain: '45.91.168.219', provider: 'acme-ip', status: 'active', httpsPort: 2053, expiresAt: null, lastError: null, updatedAt: '' });
+  assert.equal(ip.domain, '45.91.168.219');
+  assert.equal(ip.status, 'active');
+  assert.deepEqual(ACME_METHODS.map((m) => m.id), ['caddy', 'cloudflare', 'certbot', 'acme-ip']);
 });

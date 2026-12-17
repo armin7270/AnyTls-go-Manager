@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.0.7"
+TIP_UI_VERSION="1.0.8"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -18,6 +18,7 @@ GITHUB_FORK="armin7270/AnyTls-go-Manager"
 BACKUP_ROOT="${TIP_BACKUP_ROOT:-/opt/anytls-panel-backups}"
 BIN_DIR="${TIP_BIN_DIR:-/usr/local/bin}"
 CADDY_SITE="${TIP_CADDY_SITE:-/etc/caddy/conf.d/anytls-panel.caddy}"
+NGINX_SITE="${TIP_NGINX_SITE:-/etc/nginx/sites-available/anytls-panel}"
 CADDY_MAIN="${TIP_CADDY_MAIN:-/etc/caddy/Caddyfile}"
 LANG_FILE="${TIP_LANG_FILE:-${PANEL_DIR}/data/.tip-ui-lang}"
 SYSCTL_BBR_FILE="${TIP_SYSCTL_FILE:-/etc/sysctl.d/99-tip-bbr.conf}"
@@ -676,8 +677,14 @@ write_caddy_site() {
   } > "$CADDY_SITE"
 }
 cert_expiry() {
-  echo | openssl s_client -servername "$1" -connect "$1:443" 2>/dev/null \
+  # Loopback + SNI: resolving our own domain from the server depends on
+  # NAT hairpin, which many VPS networks do not provide (1.0.8).
+  echo | openssl s_client -servername "$1" -connect "127.0.0.1:443" 2>/dev/null \
     | openssl x509 -noout -enddate 2>/dev/null | sed 's/notAfter=//'
+}
+https_ok_loopback() {
+  # $1 domain [$2 port] — verify our own HTTPS site over loopback.
+  curl -fsS -m 8 --resolve "$1:${2:-443}:127.0.0.1" "https://$1${2:+:$2}/api/system-info" >/dev/null 2>&1
 }
 ssl_set_state() {
   # $1 domain $2 provider $3 status $4 expires $5 error
@@ -692,7 +699,7 @@ ssl_verify_and_save() {
   local domain="$1" provider="$2" i ok=""
   echo "$(fa_en "در انتظار پاسخ https://${domain} (گرفتن گواهی ممکن است یک دقیقه طول بکشد)..." "Waiting for https://${domain} (issuance can take a minute)...")"
   for i in $(seq 1 18); do
-    if curl -fsS -m 8 "https://${domain}/api/system-info" >/dev/null 2>&1; then ok=1; break; fi
+    if https_ok_loopback "$domain"; then ok=1; break; fi
     sleep 5
   done
   if [ -n "$ok" ]; then
@@ -703,7 +710,7 @@ ssl_verify_and_save() {
     echo " - $(t panel_url): ${BOLD}$(panel_url)${NC}"
     echo " - $(fa_en "آدرس اشتراک" "Subscription address"): https://${domain}/sub/..."
     echo "$(fa_en "انقضای گواهی" "Certificate expiry"): ${exp:-?} ($(fa_en "تمدید خودکار" "auto-renews"))"
-    curl -fsS -m 8 -o /dev/null "$(panel_url)" 2>/dev/null \
+    https_ok_loopback "$domain" "$(https_port)" \
       || echo -e "${YELLOW}$(fa_en "آدرس پنل هنوز از این سرور جواب نداد؛ باز بودن پورت $(https_port) در فایروال ارائه‌دهنده را بررسی کنید." "Panel address did not answer from this server yet; check port $(https_port) in the provider firewall.")${NC}"
   else
     ssl_set_state "$domain" "$provider" "error" "" "https://${domain} did not answer yet; check DNS A record and ports 80/443/$(https_port)"
@@ -788,6 +795,39 @@ ssl_cloudflare_setup() {
   chmod +x /etc/letsencrypt/renewal-hooks/deploy/anytls-caddy-reload.sh
   ssl_finish_layout "$domain" "cloudflare" "/etc/letsencrypt/live/${domain}/fullchain.pem" "/etc/letsencrypt/live/${domain}/privkey.pem"
 }
+ssl_certbot_setup() {
+  require_install || return 0
+  local domain=""
+  read -r -p "$(fa_en "دامنه پنل (مثل panel.example.com)" "Panel domain (e.g. panel.example.com)"): " domain || true
+  domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s/:.*$//')"
+  valid_domain "$domain" || { echo -e "${RED}$(fa_en "دامنه معتبر نیست." "Invalid domain.")${NC}"; pause; return 0; }
+  echo "$(fa_en "روش جایگزین ACME HTTP-01 با certbot+nginx؛ وقتی Caddy گیر کرده است. پورت 80 باید باز و رکورد A به این سرور باشد." "Fallback ACME HTTP-01 via certbot+nginx, for when Caddy is stuck. Port 80 must be open and the A record must point here.")"
+  confirm || { echo "$(t cancelled)"; pause; return 0; }
+  command -v nginx >/dev/null 2>&1 || { apt-get update -y -q && apt-get install -y -q nginx; }
+  command -v certbot >/dev/null 2>&1 || apt-get install -y -q certbot python3-certbot-nginx
+  # Free 80/443 from the managed Caddy site first.
+  rm -f "$CADDY_SITE"; command -v caddy >/dev/null 2>&1 && reload_caddy || true
+  local backend; backend="$(backend_port)"; [ -n "$backend" ] || backend="$(panel_port)"
+  mkdir -p "$(dirname "$NGINX_SITE")" /etc/nginx/sites-enabled
+  cat > "$NGINX_SITE" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+    location / { proxy_pass http://127.0.0.1:${backend}; proxy_set_header Host \$host; proxy_set_header X-Forwarded-Proto \$scheme; }
+}
+EOF
+  ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/anytls-panel
+  nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
+  if ! certbot --nginx -d "$domain" --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
+    echo -e "${RED}$(fa_en "certbot گواهی نگرفت؛ DNS و پورت 80 را بررسی کنید یا روش Cloudflare DNS-01 را بزنید." "certbot failed; check DNS and port 80, or use the Cloudflare DNS-01 method.")${NC}"; pause; return 1
+  fi
+  # Panel writes the full x-ui layout on next start via reconciliation.
+  TIP_VALUE="$domain" cfg_node setPublicHost
+  ssl_set_state "$domain" "certbot" "pending" "$(cert_expiry "$domain")" ""
+  systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+  sleep 3
+  ssl_verify_and_save "$domain" "certbot"
+}
 ssl_ip_setup() {
   require_install || return 0
   local ip; ip="$(server_ip)"
@@ -826,7 +866,7 @@ ssl_status() {
   [ -n "$(cfg_nested ssl.lastError)" ] && echo -e " - ${RED}$(cfg_nested ssl.lastError)${NC}"
   if [ -n "$domain" ]; then
     echo " - $(fa_en "انقضای زنده گواهی" "Live certificate expiry"): $(cert_expiry "$domain")"
-    if curl -fsS -m 8 "https://${domain}/api/system-info" >/dev/null 2>&1; then
+    if https_ok_loopback "$domain"; then
       echo " - HTTPS: OK"
       # Repair a lost/stale state from the managed proxy site.
       if [ "$(cfg_nested ssl.status)" != "active" ] || [ "$(cfg_nested ssl.domain)" != "$domain" ]; then
@@ -857,9 +897,10 @@ ssl_renew() {
 ssl_remove() {
   local domain; domain="$(effective_ssl_domain)"
   confirm "$(fa_en "HTTPS دامنه ${domain} حذف شود؟ پنل روی IP:پورت/مسیر-مخفی می‌ماند و مسیر مخفی حفظ می‌شود." "Remove HTTPS for ${domain}? Panel stays on IP:port/secret-path and the secret path is kept.") [y/N]" || { echo "$(t cancelled)"; pause; return 0; }
-  rm -f "$CADDY_SITE"
+  rm -f "$CADDY_SITE" "$NGINX_SITE" /etc/nginx/sites-enabled/anytls-panel
   command -v caddy >/dev/null 2>&1 && reload_caddy || true
-  if [ "$(cfg_get publicHost)" = "$domain" ]; then TIP_VALUE="" cfg_node setPublicHost; fi
+  command -v nginx >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+  if [ "$(cfg_get publicHost)" = "$domain" ] || [ -n "$(cfg_get publicHost)" ]; then TIP_VALUE="" cfg_node setPublicHost; fi
   TIP_VALUE="" cfg_node setBackendPort
   ssl_set_state "" "caddy" "none" "" ""
   set_unit_listen "$(panel_port)" ""
@@ -878,12 +919,13 @@ ssl_menu() {
     echo "  4. $(fa_en "وضعیت و انقضای گواهی" "Certificate status & expiry")"
     echo "  5. $(fa_en "نمایش دامنه تنظیم‌شده و فایل Caddy" "Show configured domain & Caddy file")"
     echo "  6. $(fa_en "گرفتن SSL برای IP سرور (کوتاه‌عمر، acme.sh)" "Get SSL for server IP (short-lived, acme.sh)")"
+    echo "  7. $(fa_en "گرفتن SSL دامنه با certbot+nginx — ACME HTTP-01 (جایگزین Caddy)" "Get domain SSL with certbot+nginx — ACME HTTP-01 (Caddy fallback)")"
     echo "  0. $(fa_en "برگشت" "Back")"
-    local c=""; read -r -p "$(t select) [0-6]: " c || return 0
+    local c=""; read -r -p "$(t select) [0-7]: " c || return 0
     case "$c" in
       1) ssl_domain_setup ;; 2) ssl_remove ;; 3) ssl_renew ;; 4) ssl_status ;;
       5) echo "domain: $(effective_ssl_domain)"; echo "--- ${CADDY_SITE}"; cat "$CADDY_SITE" 2>/dev/null || echo "-"; pause ;;
-      6) ssl_ip_setup ;;
+      6) ssl_ip_setup ;; 7) ssl_certbot_setup ;;
       0) return 0 ;; *) echo -e "${RED}$(t invalid)${NC}" ;;
     esac
   done

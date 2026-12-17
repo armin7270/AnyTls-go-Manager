@@ -279,7 +279,7 @@ export const api = {
 
   async setupSsl(payload: {
     domain: string;
-    provider: 'caddy' | 'cloudflare';
+    provider: 'caddy' | 'cloudflare' | 'certbot';
     cloudflareToken?: string;
     confirmDnsMismatch?: boolean;
   }): Promise<{ message: string; panelUrl?: string; panelBasePath?: string; generatedSecretPath?: string | null }> {

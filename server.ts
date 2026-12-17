@@ -18,6 +18,7 @@ import net from 'net';
 import crypto from 'crypto';
 import dns from 'dns';
 import tls from 'tls';
+import https from 'https';
 import { spawn, ChildProcess, execFile } from 'child_process';
 import * as archiverModule from 'archiver';
 
@@ -70,6 +71,8 @@ import {
   buildCaddyfile,
   buildNginxSite,
   sslDaysLeft,
+  certCoversDomain,
+  sslStateAfterLiveCheck,
   compareVersions,
   summarizeUpdateCheck,
   parseUpdateState,
@@ -95,6 +98,7 @@ function createZipArchive(options?: any) {
 }
 
 const GITHUB_FORK = 'armin7270/AnyTls-go-Manager';
+const appDataRef: { current: AppData | null } = { current: null };
 /** Core version seen in a running process log line, e.g. anytls/0.0.13. */
 let observedCoreVersion: string | null = null;
 const SYSTEMD_UNIT = process.env.TIP_SYSTEMD_UNIT || '/etc/systemd/system/anytls-panel.service';
@@ -165,7 +169,17 @@ function rotateBackup(force = false): void {
   }
 }
 
+let mergingDiskSsl = false;
 function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
+  // 1.0.8 root fix: tip-ui writes SSL state straight to data/config.json.
+  // The panel used to overwrite it with its stale in-memory copy on the
+  // next unrelated save, losing an "active" state while the Caddy site
+  // stayed on disk — the state then came back as recovered "pending"
+  // forever. Merge the newer disk SSL identity before every write.
+  if (!mergingDiskSsl && data === appDataRef.current) {
+    mergingDiskSsl = true;
+    try { refreshExternalSslState(); } catch {} finally { mergingDiskSsl = false; }
+  }
   ensureDataDirs();
   rotateBackup(Boolean(opts.forceBackup));
   const tmpFile = path.join(DATA_DIR, `.config.json.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
@@ -448,6 +462,7 @@ function loadInitialData(): AppData {
 }
 
 let appData: AppData = loadInitialData();
+appDataRef.current = appData;
 
 // ---------------------------------------------------------------------------
 // Live log buffer (panel + anytls processes), redacted at ingest.
@@ -1532,8 +1547,33 @@ function refreshExternalSslState(): void {
     };
     if (!appData.publicHost) appData.publicHost = detected;
     try { saveData(appData); } catch {}
+    scheduleSslAutoVerify();
   }
 }
+
+let sslAutoVerifyScheduled = false;
+/** After a recovered "pending" state, verify the certificate over
+ *  loopback in the background and settle to active/error by itself —
+ *  the admin no longer has to find "Check status" first (1.0.8). */
+function scheduleSslAutoVerify(): void {
+  if (sslAutoVerifyScheduled) return;
+  sslAutoVerifyScheduled = true;
+  setTimeout(async () => {
+    sslAutoVerifyScheduled = false;
+    try {
+      const ssl = appData.ssl;
+      if (!ssl?.domain || ssl.status === 'active') return;
+      const probe = await probeHttpsLoopbackRef.current?.(ssl.domain, 443, '/api/system-info');
+      if (!probe) return;
+      const settled = sslStateAfterLiveCheck(appData.ssl, probe);
+      appData.ssl = { ...settled, updatedAt: new Date().toISOString() };
+      if (settled.status === 'active') appData.publicHost = settled.domain;
+      saveData(appData);
+      console.log(`[Panel] SSL auto-verify for ${ssl.domain}: ${settled.status}${settled.lastError ? ` (${settled.lastError})` : ''}`);
+    } catch {}
+  }, 3000).unref?.();
+}
+const probeHttpsLoopbackRef: { current: ((d: string, p: number, path: string) => Promise<any>) | null } = { current: null };
 
 async function startServer() {
   const app = express();
@@ -1674,6 +1714,17 @@ async function startServer() {
     options: { subOnly?: boolean } = {},
   ): Promise<void> {
     const certPaths = certPathsFor(domain, provider);
+    // Switching ACME method must not leave the other proxy owning
+    // 443/2053 or resurrecting a stale detected domain (1.0.8).
+    if (provider === 'certbot') {
+      try { fs.unlinkSync(CADDY_SITE); } catch {}
+      if (commandExists('caddy')) await reloadCaddy().catch(() => {});
+    } else {
+      for (const file of [NGINX_SITE, '/etc/nginx/sites-enabled/anytls-panel']) {
+        try { fs.unlinkSync(file); } catch {}
+      }
+      if (commandExists('nginx')) await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(() => {});
+    }
     if (provider === 'certbot') {
       fs.mkdirSync(path.dirname(NGINX_SITE), { recursive: true });
       fs.writeFileSync(
@@ -2124,37 +2175,85 @@ async function startServer() {
   }
 
 
+  /**
+   * Loopback HTTPS probe (1.0.8 root fix). The old self-check fetched
+   * https://<own-domain>/... from the server itself; on VPS networks
+   * without NAT hairpin that never answers even though the site is
+   * perfectly reachable from outside, so SSL stayed "pending" forever
+   * and the Hiddify share link fell back to the panel origin. Probe
+   * 127.0.0.1 with SNI + Host instead and validate the presented
+   * certificate ourselves (SAN covers the domain, not expired).
+   */
+  function probeHttpsLoopback(
+    domain: string,
+    port: number,
+    pathName: string,
+  ): Promise<{ reachable: boolean; certValid: boolean; expiresAt: string | null; error: string | null }> {
+    return new Promise((resolve) => {
+      const req = https.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: pathName,
+          method: 'GET',
+          servername: domain,
+          rejectUnauthorized: false,
+          timeout: 8000,
+          headers: { Host: port === 443 ? domain : `${domain}:${port}` },
+        },
+        (res) => {
+          const cert: any = (res.socket as tls.TLSSocket).getPeerCertificate?.() || {};
+          const expires = cert.valid_to ? new Date(cert.valid_to) : null;
+          const expiresAt = expires && !Number.isNaN(expires.getTime()) ? expires.toISOString() : null;
+          const certValid = Boolean(
+            expiresAt && expires!.getTime() > Date.now() && certCoversDomain(cert.subjectaltname, domain),
+          );
+          res.resume();
+          res.on('end', () =>
+            resolve({
+              reachable: (res.statusCode || 0) < 500,
+              certValid,
+              expiresAt,
+              error: certValid
+                ? null
+                : `Certificate on port ${port} is not valid for ${domain} yet (SAN/expiry check failed); issuance may still be running.`,
+            }),
+          );
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        resolve({ reachable: false, certValid: false, expiresAt: null, error: `HTTPS on port ${port} did not answer on this server (timeout).` });
+      });
+      req.on('error', (err: any) =>
+        resolve({
+          reachable: false,
+          certValid: false,
+          expiresAt: null,
+          error: `HTTPS on port ${port} did not answer on this server (${String(err?.code || err?.message || err).slice(0, 80)}).`,
+        }),
+      );
+      req.end();
+    });
+  }
+
   async function verifyHttpsUrl(url: string, attempts = 18): Promise<boolean> {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return false; }
+    const port = parsed.port ? Number(parsed.port) : 443;
     for (let i = 0; i < attempts; i++) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        const r = await fetch(url, { signal: controller.signal });
-        clearTimeout(timer);
-        if (r.ok) return true;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 5000));
+      const probe = await probeHttpsLoopback(parsed.hostname, port, parsed.pathname || '/');
+      if (probe.reachable && probe.certValid) return true;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 5000));
     }
     return false;
   }
 
-  function certExpiry(domain: string): Promise<string | null> {
-    return new Promise((resolve) => {
-      const socket = tls.connect(
-        { host: domain, port: 443, servername: domain, timeout: 8000, rejectUnauthorized: false },
-        () => {
-          const cert: any = socket.getPeerCertificate();
-          socket.destroy();
-          const d = cert && cert.valid_to ? new Date(cert.valid_to) : null;
-          resolve(d && !Number.isNaN(d.getTime()) ? d.toISOString() : null);
-        },
-      );
-      socket.on('timeout', () => {
-        socket.destroy();
-        resolve(null);
-      });
-      socket.on('error', () => resolve(null));
-    });
+  probeHttpsLoopbackRef.current = probeHttpsLoopback;
+
+  async function certExpiry(domain: string): Promise<string | null> {
+    const probe = await probeHttpsLoopback(domain, 443, '/api/system-info');
+    return probe.expiresAt;
   }
 
   /**
@@ -2218,7 +2317,7 @@ async function startServer() {
 
   async function runSslSetup(
     domain: string,
-    provider: 'caddy' | 'cloudflare',
+    provider: 'caddy' | 'cloudflare' | 'certbot',
     cloudflareToken: string,
     confirmDnsMismatch: boolean,
   ): Promise<void> {
@@ -2301,7 +2400,9 @@ async function startServer() {
         fs.writeFileSync(path.join(hookDir, 'anytls-caddy-reload.sh'), '#!/bin/sh\nsystemctl reload caddy || systemctl restart caddy\n', { mode: 0o755 });
         await writeProxySite(domain, 'cloudflare', interimBackend, httpsPort, { subOnly: true });
       } else {
-        let caddyOk = commandExists('caddy');
+        // Explicit certbot choice = HTTP-01 via certbot+nginx (ACME
+        // fallback when Caddy's automatic HTTP-01/TLS-ALPN-01 is stuck).
+        let caddyOk = provider === 'certbot' ? false : commandExists('caddy');
         if (!caddyOk) {
           try {
             await aptInstall(['caddy']);
@@ -2369,24 +2470,16 @@ async function startServer() {
   api.get('/ssl/status', requireAuth, async (req: Request, res: Response) => {
     refreshExternalSslState();
     const ssl = appData.ssl || { ...EMPTY_SSL };
-    let live: { reachable: boolean; expiresAt: string | null; error: string | null } | null = null;
+    let live: { reachable: boolean; certValid: boolean; expiresAt: string | null; error: string | null } | null = null;
     if (req.query.live === '1' && ssl.domain) {
-      const expiresAt = await certExpiry(ssl.domain);
-      let reachable = false;
-      let error: string | null = null;
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        const r = await fetch(`https://${ssl.domain}/api/system-info`, { signal: controller.signal });
-        clearTimeout(timer);
-        reachable = r.ok;
-        if (!r.ok) error = `HTTPS answered HTTP ${r.status}`;
-      } catch (err: any) {
-        error = `HTTPS not reachable: ${String(err?.cause?.code || err?.message || err).slice(0, 120)}`;
-      }
-      live = { reachable, expiresAt, error };
-      if (reachable && expiresAt && ssl.expiresAt !== expiresAt) {
-        setSsl({ expiresAt, status: 'active', lastError: null });
+      // Loopback probe with SNI (no NAT-hairpin dependency); a valid
+      // certificate settles pending -> active unconditionally (1.0.8).
+      live = await probeHttpsLoopback(ssl.domain, 443, '/api/system-info');
+      const settled = sslStateAfterLiveCheck(appData.ssl || ssl, live);
+      if (JSON.stringify(settled) !== JSON.stringify(appData.ssl)) {
+        appData.ssl = { ...settled, updatedAt: new Date().toISOString() };
+        if (settled.status === 'active') appData.publicHost = settled.domain;
+        saveData(appData);
       }
     }
     res.json({
@@ -2409,7 +2502,7 @@ async function startServer() {
       res.status(400).json({ error: domainCheck.error, field: 'domain' });
       return;
     }
-    const provider = req.body?.provider === 'cloudflare' ? 'cloudflare' : 'caddy';
+    const provider = req.body?.provider === 'cloudflare' ? 'cloudflare' : req.body?.provider === 'certbot' ? 'certbot' : 'caddy';
     const cloudflareToken = typeof req.body?.cloudflareToken === 'string' ? req.body.cloudflareToken.trim() : '';
     if (provider === 'cloudflare' && cloudflareToken.length < 20) {
       res.status(400).json({ error: 'Cloudflare API token (Zone:DNS:Edit) is required for the Cloudflare method', field: 'cloudflareToken' });
@@ -2483,18 +2576,15 @@ async function startServer() {
     if (!sslGate(req, res)) return;
     const ssl = appData.ssl || EMPTY_SSL;
     try {
-      try {
-        fs.unlinkSync(CADDY_SITE);
-      } catch {}
-      if (commandExists('caddy')) await reloadCaddy().catch(() => {});
-      if (ssl.provider === 'certbot') {
-        try {
-          fs.unlinkSync(NGINX_SITE);
-          fs.unlinkSync('/etc/nginx/sites-enabled/anytls-panel');
-        } catch {}
-        await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(() => {});
+      // Remove every managed proxy site, whichever provider created it:
+      // a leftover nginx/Caddy site used to resurrect a recovered
+      // "pending" SSL state right after removal (1.0.8).
+      for (const file of [CADDY_SITE, NGINX_SITE, '/etc/nginx/sites-enabled/anytls-panel']) {
+        try { fs.unlinkSync(file); } catch {}
       }
-      if (appData.publicHost === ssl.domain) appData.publicHost = '';
+      if (commandExists('caddy')) await reloadCaddy().catch(() => {});
+      if (commandExists('nginx')) await execFileAsync('systemctl', ['reload', 'nginx'], 60000).catch(() => {});
+      if (appData.publicHost === ssl.domain || appData.publicHost === detectManagedProxyDomain()) appData.publicHost = '';
       const hadBackend = Boolean(appData.panelBackendPort);
       delete appData.panelBackendPort;
       setSsl({ ...EMPTY_SSL });
@@ -3415,6 +3505,7 @@ async function startServer() {
     const previousPanelPort = appData.panelPort;
     const currentAuth = getSession(req);
     appData = imported;
+    appDataRef.current = appData;
     normalizeData(appData);
     addAudit(appData, 'backup.import', `${appData.configs.length} configs imported`);
     saveData(appData);

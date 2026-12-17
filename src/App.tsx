@@ -1411,6 +1411,7 @@ function QrShareModal({
   config,
   host,
   sslDomain,
+  sslStatus,
   onClose,
   onRotated,
   askConfirm,
@@ -1418,6 +1419,7 @@ function QrShareModal({
   config: AnyTlsConfig;
   host: string;
   sslDomain?: string;
+  sslStatus?: string;
   onClose: () => void;
   onRotated: () => Promise<void>;
   askConfirm: (state: ConfirmState) => void;
@@ -1525,6 +1527,17 @@ function QrShareModal({
         <AntiLeakGuide />
 
         <div className="w-full">
+          {sslStatus && sslStatus !== 'active' && sslStatus !== 'none' && (
+            <>
+              <p className="text-sm leading-7 font-semibold mb-2" style={{ color: 'var(--connecting)' }} role="alert">
+                {t('sslPendingShareWarning')}
+              </p>
+              <button type="button" className="btn btn-primary w-full mb-2" onClick={() => copyText(contents.singbox)}>
+                <Copy size={16} />
+                {t('copySingBox')}
+              </button>
+            </>
+          )}
           <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}>
             <Share2 size={16} />
             {t('addToHiddify')}
@@ -1728,7 +1741,7 @@ function SettingsModal({
   const [updateBusy, setUpdateBusy] = useState(false);
   const [sslInfo, setSslInfo] = useState<SslStatusResponse | null>(null);
   const [sslDomain, setSslDomain] = useState(status?.ssl?.domain || '');
-  const [sslMethod, setSslMethod] = useState<'caddy' | 'cloudflare'>('caddy');
+  const [sslMethod, setSslMethod] = useState<'caddy' | 'cloudflare' | 'certbot'>('caddy');
   const [sslToken, setSslToken] = useState('');
   const [sslDnsMismatch, setSslDnsMismatch] = useState(false);
   const [sslBusy, setSslBusy] = useState(false);
@@ -1801,7 +1814,9 @@ function SettingsModal({
   };
 
   useEffect(() => {
-    void refreshSsl(false);
+    // Live loopback check on open: settles a recovered "pending" state
+    // to active by itself when the certificate is already valid (1.0.8).
+    void refreshSsl(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -2310,12 +2325,16 @@ function SettingsModal({
                 <input className="input mono" dir="ltr" placeholder="panel.example.com" value={sslDomain} onChange={(e) => setSslDomain(e.target.value)} />
               </Field>
               <Field label={t('sslMethod')}>
-                <select className="input" value={sslMethod} onChange={(e) => setSslMethod(e.target.value as 'caddy' | 'cloudflare')}>
+                <select className="input" value={sslMethod} onChange={(e) => setSslMethod(e.target.value as 'caddy' | 'cloudflare' | 'certbot')}>
                   <option value="caddy">{t('sslMethodCaddy')}</option>
                   <option value="cloudflare">{t('sslMethodCloudflare')}</option>
+                  <option value="certbot">{t('sslMethodCertbot')}</option>
                 </select>
               </Field>
             </div>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+              {t('sslMethodHint')}
+            </p>
             {sslMethod === 'cloudflare' && (
               <>
                 <Field label={t('sslCfToken')}>
@@ -3253,7 +3272,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.0.7';
+    : 'v1.0.8';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -3850,6 +3869,7 @@ function Dashboard({
           config={configs.find((c) => c.id === modal.config.id) ?? modal.config}
           host={host}
           sslDomain={status?.ssl?.status === 'active' ? status.ssl.domain : undefined}
+          sslStatus={status?.ssl?.status}
           onClose={() => setModal(null)}
           onRotated={onReload}
           askConfirm={setConfirm}

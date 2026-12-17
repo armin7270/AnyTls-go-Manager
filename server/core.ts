@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.0.7';
+export const PANEL_VERSION = '1.0.8';
 
 /**
  * Clean SNI presets from the original upstream panel (CreateEditModal):
@@ -537,6 +537,73 @@ export function parseCertEndDate(opensslOutput: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/**
+ * True when a peer certificate's subjectAltName (Node tls format, e.g.
+ * "DNS:api.example.com, DNS:*.example.com" or "IP Address:1.2.3.4")
+ * covers the domain/IP. Used by the loopback HTTPS self-check, which
+ * connects to 127.0.0.1 with SNI and therefore cannot rely on the
+ * default hostname verification against the dialed address.
+ */
+export function certCoversDomain(subjectAltName: string | null | undefined, domain: string): boolean {
+  const target = String(domain || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!target || !subjectAltName) return false;
+  for (const part of String(subjectAltName).split(',')) {
+    const entry = part.trim();
+    const m = entry.match(/^(?:DNS|IP Address):(.+)$/i);
+    if (!m) continue;
+    const name = m[1].trim().toLowerCase().replace(/\.$/, '');
+    if (name === target) return true;
+    if (name.startsWith('*.')) {
+      const suffix = name.slice(1); // ".example.com"
+      if (target.endsWith(suffix) && target.slice(0, -suffix.length).indexOf('.') === -1 && target.length > suffix.length) return true;
+    }
+  }
+  return false;
+}
+
+export interface SslLiveCheck {
+  reachable: boolean;
+  certValid: boolean;
+  expiresAt: string | null;
+  error: string | null;
+}
+
+/**
+ * Decides the persisted SSL status after a live check (1.0.8 root fix).
+ * Before, /ssl/status only flipped pending -> active when the expiry
+ * string changed, so a recovered state whose certificate was already
+ * valid (or whose expiry probe returned null over the public hairpin
+ * route) stayed "pending" forever and the share UI fell back to the
+ * panel origin, breaking the Hiddify import fetch. Now: reachable +
+ * valid cert = active, always; unreachable keeps the state but records
+ * the real reason instead of a stale "recovered" note.
+ */
+export function sslStateAfterLiveCheck(current: SslState, live: SslLiveCheck): SslState {
+  if (!current.domain) return current;
+  if (live.reachable && live.certValid) {
+    return { ...current, status: 'active', expiresAt: live.expiresAt || current.expiresAt, lastError: null };
+  }
+  const reason =
+    live.error ||
+    (live.reachable
+      ? 'HTTPS answers but the certificate is not valid for this domain yet (issuance may still be running).'
+      : 'HTTPS did not answer on this server yet.');
+  return {
+    ...current,
+    status: current.status === 'active' ? 'active' : 'pending',
+    expiresAt: live.expiresAt || current.expiresAt,
+    lastError: reason.slice(0, 500),
+  };
+}
+
+/** ACME issuance methods the panel/menu offer, with their requirements. */
+export const ACME_METHODS = [
+  { id: 'caddy', challenge: 'HTTP-01 + TLS-ALPN-01 (automatic)', needs: 'ports 80+443 open, DNS A -> server' },
+  { id: 'cloudflare', challenge: 'DNS-01 via Cloudflare API', needs: 'Cloudflare zone + API token, no inbound port needed for issuance' },
+  { id: 'certbot', challenge: 'HTTP-01 via certbot+nginx', needs: 'port 80 open, DNS A -> server' },
+  { id: 'acme-ip', challenge: 'HTTP-01 short-lived IP certificate (acme.sh, tip-ui only)', needs: 'port 80 free/open, renews every few days' },
+] as const;
+
 export function sslDaysLeft(expiresAt: string | null | undefined, now: Date = new Date()): number | null {
   if (!expiresAt) return null;
   const t = new Date(expiresAt).getTime();
@@ -703,7 +770,11 @@ export function buildPanelUpdateScript(opts: {
 /** Sanitizes a persisted ssl object from disk/backup (never throws). */
 export function normalizeSslState(raw: unknown): SslState {
   if (!isPlainObject(raw)) return { ...EMPTY_SSL };
-  const domainCheck = validateSslDomain((raw as any).domain);
+  const rawDomain = typeof (raw as any).domain === 'string' ? (raw as any).domain.trim().toLowerCase() : '';
+  const domainCheck =
+    (raw as any).provider === 'acme-ip' && (isValidIpv4(rawDomain) || isValidIpv6(rawDomain))
+      ? { ok: true, value: rawDomain }
+      : validateSslDomain((raw as any).domain);
   const provider = ['caddy', 'cloudflare', 'certbot', 'acme-ip'].includes((raw as any).provider)
     ? (raw as any).provider
     : 'caddy';

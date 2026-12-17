@@ -182,8 +182,11 @@ x-ui فقط سرویس پنل را ری‌استارت می‌کند و به ه�
   `/etc/caddy/conf.d/anytls-panel.caddy`.
 - روش Cloudflare: توکن API با دسترسی Zone:DNS:Edit؛ گواهی با
   certbot DNS-01 گرفته می‌شود و توکن فقط روی سرور با مجوز 600 می‌ماند.
-- اگر نصب Caddy ممکن نباشد، از داخل پنل راه **certbot + nginx** خودکار
-  امتحان می‌شود.
+- روش‌های ACME صریح‌اند: Caddy خودکار **HTTP-01 (پورت 80) +
+  TLS-ALPN-01 (پورت 443)** را امتحان می‌کند (پیشنهادی و مطمئن‌ترین)،
+  Cloudflare **DNS-01** بدون نیاز به پورت ورودی برای صدور ولی با توکن،
+  و **certbot + nginx ‏HTTP-01** به‌عنوان جایگزین در پنل و گزینه ۷
+  زیرمنوی SSL منوی `tip-ui` وقتی Caddy گیر کرده است.
 - پیش‌نیاز: رکورد **A** دامنه به IP همین سرور اشاره کند و پورت‌های
   **80 و 443 و پورت پنل** در فایروال سرور و پنل ارائه‌دهنده باز باشند. وضعیت و
   انقضای گواهی در تنظیمات پنل و `tip-ui` ← SSL دیده می‌شود.
@@ -208,8 +211,7 @@ option 14 restarts only the panel service x-ui style and returns to the
 same address (tunnels drop for a few seconds and reconnect). Default: **Caddy** (auto-installed) with
 Let's Encrypt + auto-renewal, managed site file
 `/etc/caddy/conf.d/anytls-panel.caddy`. Cloudflare DNS-01 via certbot is
-available with an API token (stored on-server only, mode 600); if Caddy
-cannot be installed, the panel falls back to certbot+nginx. Requirements:
+available with an API token (stored on-server only, mode 600). ACME methods are explicit: Caddy automatically tries HTTP-01 (port 80) + TLS-ALPN-01 (port 443) and is the recommended, most reliable choice; Cloudflare DNS-01 needs no inbound port for issuance; certbot+nginx HTTP-01 is the fallback in the panel and tip-ui SSL submenu option 7 when Caddy is stuck. Requirements:
 the domain **A** record points to this server and ports **80/443 plus the panel port** are open
 in the server and provider firewalls. Certificate status/expiry is shown in
 Settings and in `tip-ui` → SSL. **Port 443 is reserved for the HTTPS
