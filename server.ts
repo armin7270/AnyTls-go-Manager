@@ -5420,16 +5420,34 @@ async function startServer() {
   const locationOutbounds = () =>
     normalizeOutboundSettings(appData.outboundSettings).outbounds
       .filter((o) => o.enabled && isLocationOutboundType(o.type));
-  const resolveLocationRotationId = (body: any): { id?: string; error?: string } => {
-    const wanted = typeof body?.locationRotationOutboundId === 'string' && body.locationRotationOutboundId
-      ? body.locationRotationOutboundId
-      : body?.locationRotation === true
-        ? locationOutbounds()[0]?.id
-        : undefined;
-    if (!wanted) return {};
-    const target = locationOutbounds().find((o) => o.id === wanted);
-    if (!target) return { error: 'Chosen location outbound does not exist, is disabled, or is not Tor/Psiphon' };
-    return { id: target.id };
+  // Multi-location rotation (1.2.23): EVERY Tor/Psiphon location the
+  // admin added can twin every supported protocol at once (4 Tor +
+  // 4 Psiphon = 8 location entries beside Direct), not just one.
+  const resolveLocationRotationIds = (body: any): { ids: string[]; error?: string } => {
+    const all = locationOutbounds();
+    let wanted: string[] = [];
+    if (Array.isArray(body?.locationRotationOutboundIds)) {
+      wanted = body.locationRotationOutboundIds.filter((x: unknown) => typeof x === 'string' && x);
+    } else if (typeof body?.locationRotationOutboundId === 'string' && body.locationRotationOutboundId) {
+      wanted = [body.locationRotationOutboundId];
+    } else if (body?.locationRotation === true) {
+      wanted = all.map((o) => o.id);
+    }
+    wanted = [...new Set(wanted)];
+    for (const id of wanted) {
+      if (!all.some((o) => o.id === id)) {
+        return { ids: [], error: 'Chosen location outbound does not exist, is disabled, or is not Tor/Psiphon' };
+      }
+    }
+    return { ids: wanted };
+  };
+  const createLocationTwins = async (base: StoredConfig, outboundIds: string[]): Promise<StoredConfig[]> => {
+    const twins: StoredConfig[] = [];
+    for (const id of outboundIds) {
+      const twin = await createLocationTwin(base, id);
+      if (twin) twins.push(twin);
+    }
+    return twins;
   };
   const freePortForProtocol = (protocol: ConfigProtocol): number => {
     let port = 20000;
@@ -5495,7 +5513,7 @@ async function startServer() {
     // the same profile/subscription. With location rotation each
     // supported protocol also gets its Tor/Psiphon twin beside direct.
     if (body.protocol === 'all') {
-      const rotation = resolveLocationRotationId(body);
+      const rotation = resolveLocationRotationIds(body);
       if (rotation.error) return { status: 400, payload: { error: rotation.error, field: 'locationRotationOutboundId' } };
       const created: StoredConfig[] = [];
       const skipped: Array<{ protocol: string; reason: string }> = [];
@@ -5507,10 +5525,10 @@ async function startServer() {
       for (const protocol of ALL_CONFIG_PROTOCOLS) {
         if (existingDirect.has(protocol)) {
           // Still top up its location twin when rotation is on.
-          if (rotation.id) {
+          if (rotation.ids.length) {
             const base = appData.configs.find((c) => c.remark.trim().toLowerCase() === String(body.remark || '').trim().toLowerCase() && !c.locationTwin && normalizeProtocol(c.protocol) === protocol);
-            const twin = base ? await createLocationTwin(base, rotation.id) : null;
-            if (twin) created.push(twin);
+            const twins = base ? await createLocationTwins(base, rotation.ids) : [];
+            created.push(...twins);
           }
           continue;
         }
@@ -5529,8 +5547,8 @@ async function startServer() {
           wgAddress: undefined,
           awgAddress: undefined,
           sharedInboundId: undefined,
-          outboundId: rotation.id ? DIRECT_OUTBOUND_ID : body.outboundId,
-          locationRotationOutboundId: rotation.id,
+          outboundId: rotation.ids.length ? DIRECT_OUTBOUND_ID : body.outboundId,
+          locationRotationOutboundIds: rotation.ids,
           locationRotation: undefined,
         }, actorLabel);
         if (result.config) created.push(result.config, ...(result.siblings || []));
@@ -5539,7 +5557,7 @@ async function startServer() {
       if (!created.length) {
         return { status: 400, payload: { error: 'No protocol could be created', skipped } };
       }
-      addAudit(appData, 'config.create-all', `${created[0].remark} all protocols x${created.length}${rotation.id ? ' +location twins' : ''}${actorLabel}`);
+      addAudit(appData, 'config.create-all', `${created[0].remark} all protocols x${created.length}${rotation.ids.length ? ` +${rotation.ids.length} location twins` : ''}${actorLabel}`);
       saveData(appData);
       return {
         status: 201,
@@ -5548,10 +5566,10 @@ async function startServer() {
         siblings: created.slice(1),
       };
     }
-    const rotation = resolveLocationRotationId(body);
+    const rotation = resolveLocationRotationIds(body);
     if (rotation.error) return { status: 400, payload: { error: rotation.error, field: 'locationRotationOutboundId' } };
     // Rotation means Direct beside location: the main entry is direct.
-    if (rotation.id) body.outboundId = DIRECT_OUTBOUND_ID;
+    if (rotation.ids.length) body.outboundId = DIRECT_OUTBOUND_ID;
     // Shared inbound join (1.2.4): protocol/port/server settings come
     // from the target inbound; the new user keeps own credential,
     // limit, expiry and subscription.
@@ -5662,9 +5680,8 @@ async function startServer() {
       config.sniList = [config.sni];
       saveData(appData);
     }
-    if (rotation.id) {
-      const twin = await createLocationTwin(config, rotation.id);
-      if (twin) siblings = [...siblings, twin];
+    if (rotation.ids.length) {
+      siblings = [...siblings, ...(await createLocationTwins(config, rotation.ids))];
     }
     return {
       status: 201,
@@ -6233,7 +6250,7 @@ async function startServer() {
     // All missing protocols + location twins (1.2.22): one tap completes
     // the profile; every supported protocol gets Direct + location.
     if (body.protocol === 'all') {
-      const rotation = resolveLocationRotationId(
+      const rotation = resolveLocationRotationIds(
         body.locationRotation === false ? body : { ...body, locationRotation: true },
       );
       if (rotation.error) {
@@ -6255,17 +6272,16 @@ async function startServer() {
           userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse,
           trafficResetDays: base.trafficResetDays, deviceLimit: base.deviceLimit,
           groupId: base.groupId || base.id,
-          outboundId: rotation.id ? DIRECT_OUTBOUND_ID : base.outboundId,
-          locationRotationOutboundId: rotation.id,
+          outboundId: rotation.ids.length ? DIRECT_OUTBOUND_ID : base.outboundId,
+          locationRotationOutboundIds: rotation.ids,
           obfsEnabled: protocol === 'hysteria2' ? true : undefined,
           portHopping: protocol === 'hysteria2' ? true : undefined,
         }, '');
         if (result.config) created.push(result.config, ...(result.siblings || []));
       }
-      if (rotation.id) {
+      if (rotation.ids.length) {
         for (const member of groupMembers(appData.configs, base).filter((m) => !m.locationTwin)) {
-          const twin = await createLocationTwin(member, rotation.id);
-          if (twin) created.push(twin);
+          created.push(...(await createLocationTwins(member, rotation.ids)));
         }
       }
       addAudit(appData, 'config.add-protocol', `${base.remark} +all x${created.length} (group)`);
@@ -6371,11 +6387,11 @@ async function startServer() {
     saveData(appData);
     await nftAddConfigRules(config.port, protocol, config.portRangeEnd);
     await startAnyTlsServer(config, 'second protocol added');
-    const rotation = resolveLocationRotationId(
+    const rotation = resolveLocationRotationIds(
       body.locationRotation === false ? body : { ...body, locationRotation: true },
     );
-    const twin = rotation.id ? await createLocationTwin(config, rotation.id) : null;
-    res.json({ success: true, config: toAdminConfig(config), ...(twin ? { locationTwin: toAdminConfig(twin) } : {}), group: groupMembers(appData.configs, config).map(toAdminConfig) });
+    const twins = rotation.ids.length ? await createLocationTwins(config, rotation.ids) : [];
+    res.json({ success: true, config: toAdminConfig(config), locationTwins: twins.map(toAdminConfig), group: groupMembers(appData.configs, config).map(toAdminConfig) });
   });
 
   // Bulk create must be registered before /api/configs/:id routes.
