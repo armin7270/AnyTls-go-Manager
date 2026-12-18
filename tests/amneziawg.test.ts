@@ -89,7 +89,7 @@ function awgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.15 version, constants, defaults carry no key/params (migration inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.26');
+  assert.equal(PANEL_VERSION, '1.2.27');
   assert.equal(AWG_INTERFACE, 'tipawg0');
   assert.equal(AWG_INBOUND_ID, 'amneziawg-tipawg0');
   assert.equal(AWG_DEFAULT_PORT, 51821);
@@ -261,7 +261,7 @@ test('client .conf carries all params; direct link is the .conf; list omits it',
   assert.deepEqual(directLinksFor(awgParams()), []);
 });
 
-test('TipPro subscription: awg endpoint, numeric jc/jmin/jmax/s1/s2, preshared_key (1.2.26)', () => {
+test('TipPro subscription: awg endpoint, numeric jc/jmin/jmax/s1/s2, preshared_key (1.2.27)', () => {
   const anytls: LinkParams = {
     host: '203.0.113.10', protocol: 'anytls', port: 8443,
     password: 'secret-anytls', remark: 'ali', sni: 'cloudflare.com',

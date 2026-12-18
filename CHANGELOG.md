@@ -1,5 +1,33 @@
 # Changelog — تغییرات
 
+## 1.2.27 — 2026-12-19
+
+- **Consolidated cores for 1GB servers**: one sing-box + one Xray
+  process per user profile (sharded at 48 inbounds) instead of one
+  Go process per config instance. Two All profiles with Tor/Psiphon
+  locations previously spawned ~76 tunnel processes on a 956MB
+  server; RAM filled, cores died with `spawn EAGAIN`, and several
+  inbounds never started. The same layout now runs 14 tunnel
+  processes (2 sing-box + 2 Xray + 8 Hysteria2 + 2 sshd; Hysteria2
+  stays per-instance for port hopping/QUIC tuning, WireGuard/
+  AmneziaWG are kernel interfaces). Ports, credentials, location
+  detours and nftables per-port counting are unchanged; sing-box
+  reloads on SIGHUP without dropping live connections, Xray
+  restarts only its own profile group. AnyTLS now always runs on
+  the consolidated sing-box core, so location egress applies to it
+  too. Spawn concurrency is bounded, EAGAIN/ENOMEM retries with
+  backoff, and Go cores get a soft heap cap.
+- **WireGuard/AmneziaWG sync false positive fixed**: interface
+  existence is read from sysfs (no spawn), so resource exhaustion
+  can no longer make the panel's own live `tipwg0`/`tipawg0` look
+  absent and report a bogus "UDP port already in use" sync failure.
+- **Honest status + resources**: the core badge counts distinct
+  inbounds (shared/consolidated members no longer force a permanent
+  "partially running"), RAM usage uses MemAvailable instead of
+  counting page cache as used, and the diagnostic report now carries
+  RAM available/swap/panel RSS, tunnel process count by core, failed
+  config count and EAGAIN count with a low-memory warning.
+
 ## 1.2.26 — 2026-12-19
 
 - **TipPro subscription Invalid entries fixed (TUIC + AmneziaWG)**:

@@ -26,7 +26,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 }
 
 test('1.2.4 version and shared protocol set', () => {
-  assert.equal(PANEL_VERSION, '1.2.26');
+  assert.equal(PANEL_VERSION, '1.2.27');
   for (const p of ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls']) {
     assert.equal(isSharedInboundProtocol(p), true, p);
   }
@@ -148,7 +148,7 @@ test('tuic server/client agree: uuid, password, alpn h3, sni; inbound has no net
   assert.deepEqual(out.tls.alpn, ['h3']);
   assert.equal(out.tls.server_name, 'tuic.local');
   assert.equal(out.tls.insecure, true);
-  assert.equal('network' in out, false); // 1.2.26: array breaks TipPro builder round-trip
+  assert.equal('network' in out, false); // 1.2.27: array breaks TipPro builder round-trip
 });
 
 test('extra hosts validation and expansion', () => {

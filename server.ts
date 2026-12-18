@@ -45,6 +45,8 @@ import {
   isUdpProtocol,
   normalizeTuicCongestion,
   buildSingBoxServerConfig,
+  buildConsolidatedSingBoxServerConfig,
+  buildConsolidatedXrayServerConfig,
   generateSs2022Key,
   allocateShadowTlsInnerPort,
   isValidSs2022Key,
@@ -996,6 +998,9 @@ interface ProcessInfo {
   keepAlive: boolean;
   intentionalStop: boolean;
   restartCount: number;
+  /** Consolidated core profile key (1.2.27), for stop after delete. */
+  coreProfileKey?: string;
+  spawnRetries?: number;
 }
 
 const activeProcesses = new Map<string, ProcessInfo>();
@@ -1421,10 +1426,23 @@ function prepareAmneziaWgConfig(cfg: StoredConfig, requestedAddress?: string): s
 }
 
 async function kernelInterfaceExists(kind: KernelProtocol): Promise<boolean> {
+  // sysfs first (1.2.27): no spawn, so resource exhaustion (EAGAIN
+  // under process/thread pressure) can never make our own live
+  // interface look absent — that false negative turned the port
+  // check below into a bogus "already in use by another process"
+  // sync failure while tipwg0/tipawg0 were up and listening.
+  try {
+    if (fs.existsSync(`/sys/class/net/${KERNEL_SPECS[kind].iface}`)) return true;
+  } catch { /* fall through to ip */ }
   try {
     await execFileAsync(ipBinary(), ['link', 'show', 'dev', KERNEL_SPECS[kind].iface], 5000);
     return true;
-  } catch {
+  } catch (err: any) {
+    // A spawn failure is not proof of absence; only a clean
+    // "does not exist" from ip is. When in doubt, assume present so
+    // syncconf proceeds against our own interface.
+    const text = `${err?.code || ''} ${err?.stderr || ''} ${err?.message || ''}`;
+    if (/EAGAIN|ENOMEM|EMFILE|ENFILE|ETIMEDOUT/.test(text)) return true;
     return false;
   }
 }
@@ -1435,6 +1453,13 @@ async function wireGuardInterfaceExists(): Promise<boolean> {
  *  alone lied in the 1.2.24 diagnostic (interface created, syncconf
  *  failed before link-up, summary still said up=yes). */
 async function kernelInterfaceUp(kind: KernelProtocol): Promise<boolean> {
+  try {
+    const oper = fs.readFileSync(`/sys/class/net/${KERNEL_SPECS[kind].iface}/operstate`, 'utf8').trim();
+    if (oper === 'up' || oper === 'unknown') {
+      const flags = fs.readFileSync(`/sys/class/net/${KERNEL_SPECS[kind].iface}/flags`, 'utf8').trim();
+      if (parseInt(flags, 16) & 0x1) return true;
+    }
+  } catch { /* fall through to ip */ }
   try {
     const out = (await execFileAsync(ipBinary(), ['-o', 'link', 'show', 'dev', KERNEL_SPECS[kind].iface], 5000)).stdout;
     const flags = out.match(/<([^>]*)>/)?.[1] || '';
@@ -1902,6 +1927,34 @@ function stopAnyTlsServer(configId: string): Promise<void> {
     }
     return teardownKernelInterface(kernelKind);
   }
+  // Consolidated families (1.2.27): stopping one inbound rebuilds its
+  // profile core without it; the shared child is never killed here
+  // unless the whole panel is shutting down.
+  const family = coreFamilyOf(cfg?.protocol ?? activeProcesses.get(configId)?.protocol);
+  if (family) {
+    const info = activeProcesses.get(configId);
+    const profileKey = cfg ? configGroupKey(cfg) : info?.coreProfileKey;
+    coreExcluded.add(configId);
+    if (info) {
+      info.status = 'stopped';
+      info.pid = undefined;
+      info.process = undefined;
+      info.intentionalStop = true;
+    }
+    if (panelShuttingDown) {
+      const stops: Array<Promise<void>> = [];
+      for (const group of coreGroups.values()) {
+        if (group.child) stops.push(stopCoreGroupChild(group));
+      }
+      return Promise.all(stops).then(() => undefined);
+    }
+    if (!profileKey) return Promise.resolve();
+    if (coreBatchDepth > 0) {
+      coreBatchPending.add(`${family}:${profileKey}`);
+      return Promise.resolve();
+    }
+    return reconcileCoreProfile(family, profileKey).then(() => undefined).catch(() => undefined);
+  }
   const info = activeProcesses.get(configId);
   if (!info || !info.process) {
     if (info) {
@@ -2190,12 +2243,599 @@ async function reclaimOrphanedCore(config: StoredConfig): Promise<boolean> {
   return waitPortFree(config.port, 3000, protocol);
 }
 
+// ---------------------------------------------------------------------------
+// Consolidated core groups (1.2.27)
+// One sing-box + one Xray process per user profile (sharded at 48
+// inbounds) instead of one Go process per config instance. Two All
+// profiles with locations previously spawned ~76 tunnel processes on
+// a 956MB server and died with spawn EAGAIN. Hysteria2 (port hopping
+// + QUIC tuning) and sshd stay per-instance; WireGuard/AmneziaWG are
+// kernel interfaces. sing-box reloads on SIGHUP without dropping
+// live connections; Xray restarts only its own profile group.
+// ---------------------------------------------------------------------------
+
+type CoreFamily = 'sing-box' | 'xray';
+
+interface CoreGroup {
+  id: string;
+  family: CoreFamily;
+  profileKey: string;
+  child?: ChildProcess;
+  pid?: number;
+  configHash: string;
+  memberIds: string[];
+  intentionalStop: boolean;
+  consecutiveFailures: number;
+  restartTimer?: ReturnType<typeof setTimeout>;
+}
+
+const coreGroups = new Map<string, CoreGroup>();
+const coreExcluded = new Set<string>();
+let coreBatchDepth = 0;
+const coreBatchPending = new Set<string>();
+let panelShuttingDown = false;
+const CORE_SHARD_SIZE = 48;
+
+function coreFamilyOf(protocol: unknown): CoreFamily | null {
+  const p = normalizeProtocol(protocol);
+  if (isXrayProtocol(p)) return 'xray';
+  if (isSingBoxProtocol(p) || p === 'anytls') return 'sing-box';
+  return null;
+}
+
+function memAvailableMB(): number {
+  try {
+    const text = fs.readFileSync('/proc/meminfo', 'utf8');
+    const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
+    if (m) return Math.round(Number(m[1]) / 1024);
+  } catch { /* non-Linux */ }
+  return Math.round(os.freemem() / 1024 / 1024);
+}
+
+function tunnelResourceStats(): {
+  ramTotalMB: number; ramAvailableMB: number; swapUsedMB: number;
+  panelRssMB: number; tunnelProcesses: number;
+  processesByCore: Record<string, number>;
+  failedConfigs: number; eagainFailures: number;
+} {
+  const pidsByCore = new Map<string, Set<number>>();
+  let failedConfigs = 0;
+  let eagainFailures = 0;
+  const handled = new Set<string>();
+  for (const cfg of appData.configs) {
+    const primary = inboundPrimary(cfg);
+    if (handled.has(primary.id)) continue;
+    handled.add(primary.id);
+    const info = activeProcesses.get(primary.id);
+    if (!info) continue;
+    const family = coreFamilyOf(primary.protocol)
+      || (normalizeProtocol(primary.protocol) === 'hysteria2' ? 'hysteria2'
+        : normalizeProtocol(primary.protocol) === 'ssh' ? 'sshd' : 'kernel');
+    if (info.pid && info.status === 'running') {
+      if (!pidsByCore.has(family)) pidsByCore.set(family, new Set());
+      pidsByCore.get(family)!.add(info.pid);
+    }
+    if (info.status === 'failed') {
+      failedConfigs++;
+      if (/EAGAIN/.test(info.error || '')) eagainFailures++;
+    }
+  }
+  const processesByCore: Record<string, number> = {};
+  let tunnelProcesses = 0;
+  for (const [k, v] of pidsByCore) { processesByCore[k] = v.size; tunnelProcesses += v.size; }
+  return {
+    ramTotalMB: Math.round(os.totalmem() / 1024 / 1024),
+    ramAvailableMB: memAvailableMB(),
+    swapUsedMB: swapUsedMB(),
+    panelRssMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+    tunnelProcesses,
+    processesByCore,
+    failedConfigs,
+    eagainFailures,
+  };
+}
+
+function swapUsedMB(): number {
+  try {
+    const text = fs.readFileSync('/proc/meminfo', 'utf8');
+    const total = /^SwapTotal:\s+(\d+)\s+kB/m.exec(text);
+    const free = /^SwapFree:\s+(\d+)\s+kB/m.exec(text);
+    if (total && free) return Math.round((Number(total[1]) - Number(free[1])) / 1024);
+  } catch { /* non-Linux */ }
+  return 0;
+}
+
+/** Bounded-concurrency spawn gate: no thundering herd on restart. */
+let spawnActive = 0;
+const spawnWaiters: Array<() => void> = [];
+async function acquireSpawnSlot(): Promise<void> {
+  if (spawnActive < 4) {
+    spawnActive++;
+    return;
+  }
+  await new Promise<void>((resolve) => spawnWaiters.push(resolve));
+  spawnActive++;
+}
+function releaseSpawnSlot(): void {
+  spawnActive = Math.max(0, spawnActive - 1);
+  const next = spawnWaiters.shift();
+  if (next) next();
+}
+
+function coreGroupFile(groupId: string): string {
+  const hash = crypto.createHash('sha256').update(groupId).digest('hex').slice(0, 16);
+  return path.join(DATA_DIR, 'core-groups', `${hash}.json`);
+}
+
+function groupLog(group: CoreGroup, message: string, level: LogLevel = 'info'): void {
+  const clean = redactLogText(message, knownSecrets());
+  const timestamp = new Date().toLocaleTimeString('en-GB');
+  for (const id of group.memberIds) {
+    const info = activeProcesses.get(id);
+    if (!info) continue;
+    info.logs.push(`[${timestamp}] ${clean}`);
+    if (info.logs.length > 100) info.logs.splice(0, info.logs.length - 100);
+  }
+  pushLog(level, group.memberIds[0] || '', `core ${group.family}`, clean);
+}
+
+function ensureProcessInfo(config: StoredConfig): ProcessInfo {
+  let info = activeProcesses.get(config.id);
+  if (!info) {
+    info = {
+      configId: config.id,
+      port: config.port,
+      protocol: normalizeProtocol(config.protocol),
+      status: 'stopped',
+      error: '',
+      logs: [],
+      lastAttemptAt: Date.now(),
+      keepAlive: true,
+      intentionalStop: false,
+      restartCount: 0,
+    };
+    activeProcesses.set(config.id, info);
+  }
+  info.port = config.port;
+  info.protocol = normalizeProtocol(config.protocol);
+  info.coreProfileKey = configGroupKey(config);
+  return info;
+}
+
+/** Per-config preparation identical to the old per-instance start:
+ *  certs, key healing, secret paths. Returns builder entry or throws. */
+async function prepareConsolidatedEntry(
+  config: StoredConfig,
+  family: CoreFamily,
+): Promise<Record<string, unknown>> {
+  const protocol = normalizeProtocol(config.protocol);
+  const members = inboundMembers(config);
+  const shared = members.length > 1;
+  const liveMembers = activeInboundMembers(config);
+  const outboundSettings = outboundSettingsForConfig(appData.outboundSettings, config.outboundId);
+  const key = `in-${config.id}`;
+  if (family === 'xray') {
+    if (protocol === 'vless') ensureRealityKeys(config);
+    if (protocol === 'vless-ws' && !config.wsPath) { config.wsPath = '/tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
+    if (protocol === 'vless-grpc' && !config.grpcServiceName) { config.grpcServiceName = 'tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
+    return {
+      key, protocol, port: config.port, uuid: config.password,
+      uuids: liveMembers.map((m) => m.password), sni: config.sni,
+      privateKey: config.realityPrivateKey, shortId: config.realityShortId,
+      wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
+      outboundSettings,
+    };
+  }
+  let certFile = ''; let keyFile = ''; let serverName = '';
+  if (protocol === 'anytls' || protocol === 'trojan' || protocol === 'tuic') {
+    const tlsSource = protocol === 'anytls' ? 'self-signed' : normalizeTlsSource(config.tlsSource);
+    const domainCert = tlsSource === 'self-signed' ? null : findDomainCert();
+    if (tlsSource === 'panel' && !domainCert) {
+      throw new Error(
+        'TLS source is set to the panel certificate, but domain SSL is not active (or its certificate files were not found). Enable domain SSL in Settings, or switch this config to Auto / Self-signed in the TLS center.',
+      );
+    }
+    if (domainCert) {
+      certFile = domainCert.cert; keyFile = domainCert.key; serverName = domainCert.domain;
+      if (config.sni !== domainCert.domain || config.certPinSha256) {
+        config.sni = domainCert.domain; config.sniList = [domainCert.domain]; config.certPinSha256 = undefined; saveData(appData);
+      }
+    } else {
+      if (!config.sni || config.sni === (appData.ssl?.domain || '').trim().toLowerCase()) {
+        config.sni = protocol === 'tuic' ? 'tuic.local' : protocol === 'trojan' ? 'trojan.local' : DEFAULT_SNI;
+        config.sniList = [config.sni];
+      }
+      const selfSigned = await ensureHysteria2SelfSigned(config);
+      certFile = selfSigned.cert; keyFile = selfSigned.key; serverName = config.sni;
+      if (protocol !== 'anytls' && config.certPinSha256 !== selfSigned.pin) {
+        config.certPinSha256 = selfSigned.pin; saveData(appData);
+      }
+    }
+  }
+  if (protocol === 'ss2022') {
+    for (const m of liveMembers) {
+      if (!isValidSs2022Key(m.password)) m.password = generateSs2022Key();
+    }
+    if (shared && !isValidSs2022Key(config.sharedServerKey || '')) {
+      config.sharedServerKey = generateSs2022Key();
+    }
+    saveData(appData);
+  }
+  if (protocol === 'tuic') {
+    for (const m of liveMembers) {
+      if (!isValidUuid(m.tuicUuid)) m.tuicUuid = crypto.randomUUID();
+    }
+    saveData(appData);
+  }
+  if (protocol === 'shadowtls') {
+    if (!isValidSs2022Key(config.shadowtlsInnerKey || '')) config.shadowtlsInnerKey = generateSs2022Key();
+    config.shadowtlsInnerPort = allocateShadowTlsInnerPort(appData.configs, config.shadowtlsInnerPort || 30000 + (config.port % 20000), config.id);
+    if (!config.sni) config.sni = 'www.microsoft.com';
+    saveData(appData);
+  }
+  return {
+    key, protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
+    users: liveMembers.map((m) => ({ name: m.id, password: m.password, uuid: m.tuicUuid })),
+    serverKey: shared && protocol === 'ss2022' ? config.sharedServerKey : undefined,
+    uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion),
+    shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort,
+    handshakeServer: config.sni,
+    outboundSettings,
+    tailscaleStateRoot: path.join(DATA_DIR, 'tailscale', 'core-group'),
+  };
+}
+
+function markGroupMembers(
+  group: CoreGroup,
+  status: 'running' | 'stopped' | 'failed',
+  error = '',
+): void {
+  for (const id of group.memberIds) {
+    const info = activeProcesses.get(id);
+    if (!info) continue;
+    info.status = status;
+    info.error = error;
+    info.pid = status === 'running' ? group.pid : undefined;
+    info.process = status === 'running' ? group.child : undefined;
+    info.lastAttemptAt = Date.now();
+    if (status === 'running') info.startedAt = new Date().toISOString();
+    setConfigProcessError(id, error);
+  }
+}
+
+async function stopCoreGroupChild(group: CoreGroup): Promise<void> {
+  const child = group.child;
+  if (!child) return;
+  group.intentionalStop = true;
+  group.child = undefined;
+  group.pid = undefined;
+  await new Promise<void>((resolve) => {
+    let exited = false;
+    const finish = () => resolve();
+    child.once('exit', () => { exited = true; finish(); });
+    try { child.kill('SIGTERM'); } catch { finish(); }
+    setTimeout(() => { if (!exited) { try { child.kill('SIGKILL'); } catch {} } }, 800);
+    setTimeout(finish, 2500);
+  });
+}
+
+async function spawnCoreGroup(
+  group: CoreGroup,
+  binaryPath: string,
+  cfgPath: string,
+): Promise<boolean> {
+  const args = group.family === 'xray' ? ['run', '-c', cfgPath] : ['run', '-c', cfgPath];
+  const assetDir = fs.existsSync('/usr/local/share/xray/geoip.dat') ? '/usr/local/share/xray' : path.dirname(binaryPath);
+  let lastError = '';
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt > 0) {
+      const backoff = 1000 * 2 ** (attempt - 1);
+      groupLog(group, `Spawn retry ${attempt}/3 after ${lastError}; backing off ${backoff}ms`, 'warn');
+      await new Promise((r) => setTimeout(r, backoff));
+    }
+    await acquireSpawnSlot();
+    try {
+      const child = spawn(binaryPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+        env: {
+          ...process.env,
+          // Soft Go heap cap: consolidated cores stay lean on 1GB RAM.
+          GOMEMLIMIT: '128MiB',
+          GOGC: '50',
+          ...(group.family === 'xray' ? { XRAY_LOCATION_ASSET: assetDir } : {}),
+        },
+      });
+      const spawnError = await new Promise<string>((resolve) => {
+        let settled = false;
+        child.once('error', (err: Error) => {
+          if (!settled) { settled = true; resolve(err.message); }
+        });
+        setTimeout(() => { if (!settled) { settled = true; resolve(''); } }, 250);
+      });
+      if (spawnError) {
+        lastError = spawnError;
+        if (!/EAGAIN|ENOMEM|EMFILE|ENFILE/.test(spawnError)) break;
+        continue;
+      }
+      group.child = child;
+      group.pid = child.pid;
+      group.intentionalStop = false;
+      try {
+        fs.mkdirSync(path.join(DATA_DIR, 'processes'), { recursive: true, mode: 0o700 });
+        const hash = crypto.createHash('sha256').update(group.id).digest('hex').slice(0, 16);
+        if (child.pid) fs.writeFileSync(path.join(DATA_DIR, 'processes', `group-${hash}.pid`), String(child.pid), { mode: 0o600 });
+      } catch { /* orphan reclaim is best effort */ }
+      const ingest = (data: Buffer, fallback: LogLevel) => {
+        for (const rawLine of data.toString().split(/\r?\n/)) {
+          const msg = stripAnsi(rawLine).trim();
+          if (!msg) continue;
+          groupLog(group, msg, classifyLogLevel(msg, fallback));
+        }
+      };
+      child.stdout?.on('data', (d: Buffer) => ingest(d, 'info'));
+      child.stderr?.on('data', (d: Buffer) => ingest(d, 'error'));
+      child.on('exit', (code: number | null, signal: string | null) => {
+        if (group.child !== child) return;
+        group.child = undefined;
+        group.pid = undefined;
+        group.configHash = '';
+        if (group.intentionalStop || panelShuttingDown) return;
+        const error = `Consolidated ${group.family} core exited unexpectedly (code ${code ?? 'null'}, signal ${signal ?? 'none'})`;
+        groupLog(group, error, 'error');
+        markGroupMembers(group, 'failed', error);
+        group.consecutiveFailures++;
+        if (group.consecutiveFailures <= 5) {
+          const delay = Math.min(30000, 3000 * 2 ** (group.consecutiveFailures - 1));
+          group.restartTimer = setTimeout(() => {
+            reconcileCoreProfile(group.family, group.profileKey).catch(() => {});
+          }, delay);
+        }
+      });
+      // Give the core a moment to bind or die on a bad config.
+      await new Promise((r) => setTimeout(r, 600));
+      if (group.child === child && child.exitCode === null) {
+        group.consecutiveFailures = 0;
+        return true;
+      }
+      lastError = `core exited during startup (code ${child.exitCode ?? 'null'})`;
+      group.child = undefined;
+      group.pid = undefined;
+    } finally {
+      releaseSpawnSlot();
+    }
+  }
+  markGroupMembers(group, 'failed', `Failed to launch consolidated ${group.family} core: ${lastError}`);
+  return false;
+}
+
+/**
+ * Rebuild every shard of one profile+family from current appData.
+ * Desired members are derived, so disable/expiry/delete/limit paths
+ * only need to trigger this; excluded ids are explicit stops.
+ */
+async function reconcileCoreProfile(family: CoreFamily, profileKey: string): Promise<boolean> {
+  reconcileLocationSidecars();
+  // Stale-group sweep: a config whose profile key changed since its
+  // group spawned (All create assigns groupId after the first
+  // protocol starts) must not leave an orphan core holding its port.
+  for (const [id, group] of [...coreGroups.entries()]) {
+    if (group.family !== family || group.profileKey === profileKey) continue;
+    const moved = group.memberIds.some((memberId) => {
+      const cfg = appData.configs.find((c) => c.id === memberId);
+      return cfg && configGroupKey(inboundPrimary(cfg)) !== group.profileKey;
+    });
+    if (moved) {
+      if (group.child) await stopCoreGroupChild(group);
+      coreGroups.delete(id);
+    }
+  }
+  const primaries: StoredConfig[] = [];
+  const handled = new Set<string>();
+  for (const cfg of appData.configs) {
+    const primary = inboundPrimary(cfg);
+    if (handled.has(primary.id)) continue;
+    handled.add(primary.id);
+    if (coreFamilyOf(primary.protocol) !== family) continue;
+    if (configGroupKey(primary) !== profileKey) continue;
+    if (coreExcluded.has(primary.id)) continue;
+    if (activeInboundMembers(primary).length === 0) continue;
+    primaries.push(primary);
+  }
+  primaries.sort((a, b) => a.port - b.port || a.id.localeCompare(b.id));
+  const shards: StoredConfig[][] = [];
+  for (let i = 0; i < primaries.length; i += CORE_SHARD_SIZE) {
+    shards.push(primaries.slice(i, i + CORE_SHARD_SIZE));
+  }
+  if (shards.length === 0) shards.push([]);
+  let allOk = true;
+  for (let shardIdx = 0; shardIdx < shards.length; shardIdx++) {
+    const members = shards[shardIdx];
+    const groupId = `${family}:${profileKey}:${shardIdx}`;
+    let group = coreGroups.get(groupId);
+    if (!group) {
+      group = {
+        id: groupId, family, profileKey, configHash: '',
+        memberIds: [], intentionalStop: false, consecutiveFailures: 0,
+      };
+      coreGroups.set(groupId, group);
+    }
+    group.memberIds = members.map((m) => m.id);
+    for (const m of members) ensureProcessInfo(m);
+    if (members.length === 0) {
+      if (group.child) await stopCoreGroupChild(group);
+      group.configHash = '';
+      continue;
+    }
+    const binaryPath = family === 'xray' ? getXrayBinaryPath() : getSingBoxBinaryPath();
+    if (!binaryPath) {
+      markGroupMembers(group, 'failed', `${family} binary not found. Run the panel update (install.sh) on the server.`);
+      allOk = false;
+      continue;
+    }
+    // Prepare entries; a config that cannot prepare fails alone and
+    // never takes its profile siblings down with it.
+    const entries: Array<Record<string, unknown>> = [];
+    const entryMembers: StoredConfig[] = [];
+    for (const m of members) {
+      try {
+        entries.push(await prepareConsolidatedEntry(m, family));
+        entryMembers.push(m);
+      } catch (err: any) {
+        const info = ensureProcessInfo(m);
+        info.status = 'failed';
+        info.error = String(err?.message || err);
+        info.lastAttemptAt = Date.now();
+        setConfigProcessError(m.id, info.error);
+        allOk = false;
+      }
+    }
+    group.memberIds = entryMembers.map((m) => m.id);
+    if (entries.length === 0) {
+      if (group.child) await stopCoreGroupChild(group);
+      group.configHash = '';
+      continue;
+    }
+    // Foreign port occupants: exclude that inbound, keep the rest.
+    // Our own orphans (pre-1.2.27 per-instance cores, previous panel
+    // run) are reclaimed first. Ports our live group child holds are
+    // expected and skipped.
+    const usableEntries: Array<Record<string, unknown>> = [];
+    const usableMembers: StoredConfig[] = [];
+    for (const [i, m] of entryMembers.entries()) {
+      const protocol = normalizeProtocol(m.protocol);
+      let occupied = isUdpProtocol(protocol)
+        ? await isUdpPortOccupied(m.port)
+        : await isPortOccupied(m.port);
+      if (occupied && group.child) {
+        const occ = findPortOccupant(m.port, isUdpProtocol(protocol));
+        if (occ && occ.pid === group.pid) occupied = false;
+      }
+      if (occupied && (await reclaimOrphanedCore(m))) occupied = false;
+      if (occupied) {
+        const occ = findPortOccupant(m.port, isUdpProtocol(protocol));
+        const who = occ ? ` Held by ${occ.name} (PID ${occ.pid}), which is not a panel core.` : '';
+        const info = ensureProcessInfo(m);
+        info.status = 'failed';
+        info.error = `Port ${m.port}/${isUdpProtocol(protocol) ? 'udp' : 'tcp'} is already in use by another process.${who} The panel will not kill it; free the port or choose a different one.`;
+        info.lastAttemptAt = Date.now();
+        setConfigProcessError(m.id, info.error);
+        allOk = false;
+        continue;
+      }
+      await ufwAllow(m.port, protocol, m.portRangeEnd);
+      usableEntries.push(entries[i]);
+      usableMembers.push(m);
+    }
+    group.memberIds = usableMembers.map((m) => m.id);
+    if (usableEntries.length === 0) {
+      if (group.child) await stopCoreGroupChild(group);
+      group.configHash = '';
+      continue;
+    }
+    const built = family === 'xray'
+      ? buildConsolidatedXrayServerConfig(usableEntries as never)
+      : buildConsolidatedSingBoxServerConfig(usableEntries as never);
+    const json = JSON.stringify(built, null, 2);
+    const hash = crypto.createHash('sha256').update(json).digest('hex');
+    const cfgPath = coreGroupFile(groupId);
+    if (group.child && group.configHash === hash) {
+      markGroupMembers(group, 'running');
+      continue;
+    }
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cfgPath, json, { mode: 0o600 });
+    try { fs.chmodSync(cfgPath, 0o600); } catch {}
+    const avail = memAvailableMB();
+    if (avail < 64) {
+      groupLog(group, `Low memory warning: ${avail}MB available before starting consolidated ${family} core (${usableMembers.length} inbounds). Consider fewer locations/profiles or more RAM.`, 'warn');
+    }
+    if (group.child && family === 'sing-box') {
+      // Hot reload: live connections survive a config change.
+      try {
+        group.child.kill('SIGHUP');
+        await new Promise((r) => setTimeout(r, 700));
+        if (group.child && group.child.exitCode === null) {
+          group.configHash = hash;
+          markGroupMembers(group, 'running');
+          groupLog(group, `Consolidated sing-box core reloaded (PID ${group.pid}, ${usableMembers.length} inbounds, no disconnect)`);
+          continue;
+        }
+      } catch { /* fall through to respawn */ }
+      group.child = undefined;
+      group.pid = undefined;
+    } else if (group.child) {
+      groupLog(group, `Restarting consolidated ${family} core for config change (${usableMembers.length} inbounds); live connections on this profile reconnect`);
+      await stopCoreGroupChild(group);
+      // Wait for member ports to free before respawn.
+      for (const m of usableMembers.slice(0, 4)) {
+        await waitPortFree(m.port, 2000, normalizeProtocol(m.protocol));
+      }
+    }
+    group.configHash = hash;
+    const ok = await spawnCoreGroup(group, binaryPath, cfgPath);
+    if (ok) {
+      markGroupMembers(group, 'running');
+      groupLog(group, `Consolidated ${family} core running (PID ${group.pid}, ${usableMembers.length} inbounds in one process)`);
+    } else {
+      group.configHash = '';
+      allOk = false;
+    }
+  }
+  // Drop stale shards beyond the current shard count.
+  for (const [id, group] of [...coreGroups.entries()]) {
+    if (group.family !== family || group.profileKey !== profileKey) continue;
+    const idx = Number(id.split(':').pop());
+    if (Number.isInteger(idx) && idx >= shards.length) {
+      if (group.child) await stopCoreGroupChild(group);
+      coreGroups.delete(id);
+    }
+  }
+  return allOk;
+}
+
+function beginCoreBatch(): void {
+  coreBatchDepth++;
+}
+async function endCoreBatch(): Promise<void> {
+  coreBatchDepth = Math.max(0, coreBatchDepth - 1);
+  if (coreBatchDepth > 0) return;
+  const pending = [...coreBatchPending];
+  coreBatchPending.clear();
+  for (const item of pending) {
+    const [family, ...rest] = item.split(':');
+    await reconcileCoreProfile(family as CoreFamily, rest.join(':')).catch(() => {});
+  }
+}
+
 async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<boolean> {
   // Any member start request rebuilds the whole shared inbound.
   const config = inboundPrimary(configIn);
   const members = inboundMembers(config);
   const shared = members.length > 1;
   const liveMembers = shared ? activeInboundMembers(config) : [config];
+  // Consolidated families (1.2.27): one core process per profile.
+  const family = coreFamilyOf(config.protocol);
+  if (family) {
+    const info = ensureProcessInfo(config);
+    info.keepAlive = true;
+    info.intentionalStop = false;
+    info.lastAttemptAt = Date.now();
+    if (activeInboundMembers(config).length === 0) {
+      coreExcluded.add(config.id);
+      info.status = 'stopped';
+      if (coreBatchDepth > 0) coreBatchPending.add(`${family}:${configGroupKey(config)}`);
+      else await reconcileCoreProfile(family, configGroupKey(config)).catch(() => {});
+      return false;
+    }
+    coreExcluded.delete(config.id);
+    if (coreBatchDepth > 0) {
+      coreBatchPending.add(`${family}:${configGroupKey(config)}`);
+      return true;
+    }
+    await reconcileCoreProfile(family, configGroupKey(config));
+    return activeProcesses.get(config.id)?.status === 'running';
+  }
   const existing = activeProcesses.get(config.id);
   const keepAlive = existing?.keepAlive ?? true;
   const previousLogs = existing?.logs ?? [];
@@ -2372,6 +3012,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
       child = spawn(binaryPath, ['--disable-update-check', 'server', '-c', yamlPath], {
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: false,
+        env: { ...process.env, GOMEMLIMIT: '64MiB', GOGC: '50' },
       });
     } else if (protocol === 'ssh') {
       // Shared inbound: one sshd, every live member's no-shell account;
@@ -2551,6 +3192,17 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
       addProcessLog(config.id, info.error, 'error');
       setConfigProcessError(config.id, info.error);
       console.error(`[AnyTLS ${config.port}] Process error: ${err.message}`);
+      // Resource exhaustion (EAGAIN/ENOMEM) is transient on small
+      // servers: retry with backoff instead of waiting for watchdog.
+      if (/EAGAIN|ENOMEM|EMFILE|ENFILE/.test(err.message) && !panelShuttingDown) {
+        const attempt = (info.spawnRetries || 0) + 1;
+        info.spawnRetries = attempt;
+        if (attempt <= 3) {
+          const delay = 2000 * 2 ** (attempt - 1);
+          addProcessLog(config.id, `Spawn resource error; retry ${attempt}/3 in ${delay}ms`, 'warn');
+          setTimeout(() => { startAnyTlsServer(config, 'spawn retry').catch(() => {}); }, delay);
+        }
+      }
     });
     child.on('exit', (code: number | null, signal: string | null) => {
       const wasIntentional = info.intentionalStop;
@@ -2716,6 +3368,17 @@ function noteSeenIp(
 }
 
 async function syncAllAnyTlsProcesses(): Promise<void> {
+  // Batch consolidated cores: register every inbound first, spawn
+  // each profile core once at the end (no restart-per-config herd).
+  beginCoreBatch();
+  try {
+    await syncAllAnyTlsProcessesInner();
+  } finally {
+    await endCoreBatch();
+  }
+}
+
+async function syncAllAnyTlsProcessesInner(): Promise<void> {
   const activeIds = new Set<string>();
   const handledInbounds = new Set<string>();
   for (const cfg of appData.configs) {
@@ -3102,11 +3765,13 @@ function startWatchdog(): void {
 }
 
 process.on('SIGTERM', async () => {
+  panelShuttingDown = true;
   locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
 });
 process.on('SIGINT', async () => {
+  panelShuttingDown = true;
   locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
@@ -5605,6 +6270,8 @@ async function startServer() {
           .filter((c) => c.remark.trim().toLowerCase() === String(body.remark || '').trim().toLowerCase() && !c.locationTwin)
           .map((c) => normalizeProtocol(c.protocol)),
       );
+      beginCoreBatch();
+      try {
       for (const protocol of ALL_CONFIG_PROTOCOLS) {
         if (existingDirect.has(protocol)) {
           // Still top up its location twin when rotation is on.
@@ -5636,6 +6303,9 @@ async function startServer() {
         }, actorLabel);
         if (result.config) created.push(result.config, ...(result.siblings || []));
         else skipped.push({ protocol, reason: String(result.payload?.error || 'create failed') });
+      }
+      } finally {
+        await endCoreBatch();
       }
       if (!created.length) {
         return { status: 400, payload: { error: 'No protocol could be created', skipped } };
@@ -7558,7 +8228,9 @@ async function startServer() {
     const { cpuUsage, cpuReady } = sampleCpuUsage();
     const { netRxBps, netTxBps } = sampleNetRates();
     const totalMem = os.totalmem();
-    const usedMem = totalMem - os.freemem();
+    // MemAvailable, not total-freemem: page cache is reclaimable and
+    // counting it as used made a healthy 1GB box look 90% full.
+    const usedMem = totalMem - memAvailableMB() * 1024 * 1024;
 
     let diskUsedGB: number | null = null;
     let diskTotalGB: number | null = null;
@@ -7585,12 +8257,20 @@ async function startServer() {
     ]);
 
     const activeConfigs = appData.configs.filter((c) => c.status === 'active');
-    const runningCount = activeConfigs.filter(
-      (c) => activeProcesses.get(c.id)?.status === 'running',
+    // Count distinct inbounds via their primary: shared members and
+    // consolidated profile cores share one process slot, so a raw
+    // per-config lookup permanently reported "partial" (1.2.27 fix).
+    const inboundPrimaries = new Map<string, StoredConfig>();
+    for (const c of activeConfigs) {
+      const primary = inboundPrimary(c);
+      if (activeInboundMembers(primary).length > 0) inboundPrimaries.set(primary.id, primary);
+    }
+    const runningCount = [...inboundPrimaries.keys()].filter(
+      (id) => activeProcesses.get(id)?.status === 'running',
     ).length;
     let coreStatus: 'running' | 'partial' | 'stopped' | 'not-installed';
-    if (!anytlsInstalled && !hysteriaInstalled) coreStatus = 'not-installed';
-    else if (activeConfigs.length > 0 && runningCount === activeConfigs.length) coreStatus = 'running';
+    if (!singboxInstalled && !hysteriaInstalled && !xrayInstalled) coreStatus = 'not-installed';
+    else if (inboundPrimaries.size > 0 && runningCount === inboundPrimaries.size) coreStatus = 'running';
     else if (runningCount > 0) coreStatus = 'partial';
     else coreStatus = 'stopped';
 
@@ -7632,6 +8312,9 @@ async function startServer() {
       amneziawgInstalled: Boolean(getAmneziaWgBinaryPath()),
       amneziawg: buildAmneziaWgView(appData.amneziawg, appData.configs),
       coreStatus,
+      runningInbounds: runningCount,
+      totalInbounds: inboundPrimaries.size,
+      resources: tunnelResourceStats(),
       activeConfigsCount: activeConfigs.length,
       totalConfigsCount: appData.configs.length,
       osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
@@ -7857,6 +8540,7 @@ async function startServer() {
         lastSyncAt: trafficState.lastSyncAt,
         error: trafficState.error,
       },
+      resources: tunnelResourceStats(),
       wireguard: {
         installed: Boolean(getWireGuardBinaryPath()),
         interfaceUp: await kernelInterfaceUp('wireguard'),
@@ -7909,7 +8593,7 @@ async function startServer() {
         protocol: normalizeProtocol(c.protocol),
         port: c.port,
         status: processStatusFor(c),
-        pid: activeProcesses.get(c.id)?.pid ?? null,
+        pid: activeProcesses.get(inboundPrimary(c).id)?.pid ?? null,
         listening: processChecks[i].isListening,
         sni: isTlsSourceProtocol(c.protocol)
           ? resolveTlsLinkParams(c, appData.ssl, effectiveHost()).serverName

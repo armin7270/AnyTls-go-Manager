@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.26';
+export const PANEL_VERSION = '1.2.27';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -3828,7 +3828,10 @@ export interface OutboundEngineSupport {
 
 export function outboundEngineSupport(protocol: unknown, shared = false): OutboundEngineSupport {
   const p = normalizeProtocol(protocol);
-  if (isSingBoxProtocol(p) || (p === 'anytls' && shared)) {
+  // 1.2.27: AnyTLS always runs on the consolidated sing-box core
+  // (one process per profile); anytls-go per-instance processes are
+  // gone, so location egress/routing now apply to solo AnyTLS too.
+  if (isSingBoxProtocol(p) || p === 'anytls') {
     return {
       protocol: p, shared: p === 'anytls' ? shared : false, engine: 'sing-box',
       chain: true, warp: true, tailscale: true, tor: true, psiphon: true, domainRouting: true, ipRouting: true,
@@ -3857,17 +3860,13 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
   };
 }
 
-/** Every protocol's support row for the panel (AnyTLS listed twice). */
+/** Every protocol's support row for the panel. */
 export function outboundEngineMatrix(): OutboundEngineSupport[] {
   const protocols: ConfigProtocol[] = [
     'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
     'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh', 'wireguard', 'amneziawg',
   ];
-  return [
-    outboundEngineSupport('anytls', false),
-    outboundEngineSupport('anytls', true),
-    ...protocols.slice(1).map((p) => outboundEngineSupport(p, false)),
-  ];
+  return protocols.map((p) => outboundEngineSupport(p, false));
 }
 
 /** All protocols the All create mode builds for one user (1.2.22). */
@@ -6301,6 +6300,153 @@ export function buildSingBoxServerConfig(opts: {
   };
 }
 
+/**
+ * Consolidated core configs (1.2.27): one sing-box / one Xray process
+ * per user profile hosting every inbound of that family, instead of
+ * one Go process per config instance. On a 1GB server two All
+ * profiles with locations spawned ~76 tunnel processes and died with
+ * spawn EAGAIN; consolidation brings that to a handful. Each entry is
+ * built by the exact per-instance builder above, then inbounds are
+ * retagged per config, outbounds/endpoints unioned by tag, global
+ * routing rules kept first (deduped), and each inbound's own default
+ * egress (direct vs Tor/Psiphon location) becomes an inbound-scoped
+ * route rule — so ports, credentials and detours are unchanged.
+ */
+export type SingBoxConsolidatedEntry = Parameters<typeof buildSingBoxServerConfig>[0] & { key: string };
+export type XrayConsolidatedEntry = Parameters<typeof buildXrayServerConfig>[0] & { key: string };
+
+function dedupeJson<T>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const k = JSON.stringify(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
+
+export function buildConsolidatedSingBoxServerConfig(
+  entries: SingBoxConsolidatedEntry[],
+): Record<string, unknown> {
+  const inbounds: Array<Record<string, unknown>> = [];
+  const outboundsByTag = new Map<string, Record<string, unknown>>();
+  const endpointsByTag = new Map<string, Record<string, unknown>>();
+  const sniffRules: Array<Record<string, unknown>> = [];
+  const globalRules: Array<Record<string, unknown>> = [];
+  const privateRejectRules: Array<Record<string, unknown>> = [];
+  const defaultRules: Array<Record<string, unknown>> = [];
+  for (const entry of entries) {
+    const { key, ...opts } = entry;
+    const built = buildSingBoxServerConfig(opts) as {
+      inbounds: Array<Record<string, unknown>>;
+      outbounds?: Array<Record<string, unknown>>;
+      endpoints?: Array<Record<string, unknown>>;
+      route?: { rules?: Array<Record<string, unknown>>; final?: string };
+    };
+    const tags: string[] = [];
+    for (const inbound of built.inbounds) {
+      const isInner = inbound.tag === 'shadowtls-ss-in';
+      const tag = isInner ? `${key}-inner` : key;
+      tags.push(tag);
+      inbounds.push({
+        ...inbound,
+        tag,
+        ...(inbound.detour ? { detour: `${key}-inner` } : {}),
+      });
+    }
+    for (const o of built.outbounds || []) {
+      if (!outboundsByTag.has(String(o.tag))) outboundsByTag.set(String(o.tag), o);
+    }
+    for (const e of built.endpoints || []) {
+      if (!endpointsByTag.has(String(e.tag))) endpointsByTag.set(String(e.tag), e);
+    }
+    let hadPrivateReject = false;
+    for (const rule of built.route?.rules || []) {
+      if (rule.action === 'sniff') sniffRules.push(rule);
+      else if (rule.ip_is_private === true && rule.action === 'reject') hadPrivateReject = true;
+      else globalRules.push(rule);
+    }
+    // Private-destination reject only where the per-instance config
+    // had it (routing active), scoped to this inbound so a plain
+    // direct inbound keeps its historical behaviour.
+    if (hadPrivateReject) {
+      privateRejectRules.push({ inbound: tags, ip_is_private: true, action: 'reject' });
+    }
+    const defaultTag = built.route?.final || 'direct';
+    defaultRules.push({ inbound: tags, outbound: defaultTag });
+  }
+  if (!outboundsByTag.has('direct')) {
+    outboundsByTag.set('direct', { type: 'direct', tag: 'direct' });
+  }
+  const endpoints = [...endpointsByTag.values()];
+  return {
+    log: { level: 'warn', timestamp: true },
+    inbounds,
+    outbounds: [...outboundsByTag.values()],
+    ...(endpoints.length ? { endpoints } : {}),
+    route: {
+      rules: [
+        ...dedupeJson(sniffRules),
+        ...dedupeJson(globalRules),
+        ...privateRejectRules,
+        ...defaultRules,
+      ],
+      final: 'direct',
+      auto_detect_interface: false,
+    },
+  };
+}
+
+export function buildConsolidatedXrayServerConfig(
+  entries: XrayConsolidatedEntry[],
+): Record<string, unknown> {
+  const inbounds: Array<Record<string, unknown>> = [];
+  const outboundsByTag = new Map<string, Record<string, unknown>>();
+  const globalRules: Array<Record<string, unknown>> = [];
+  const defaultRules: Array<Record<string, unknown>> = [];
+  for (const entry of entries) {
+    const { key, ...opts } = entry;
+    const built = buildXrayServerConfig(opts) as {
+      inbounds: Array<Record<string, unknown>>;
+      outbounds?: Array<Record<string, unknown>>;
+      routing?: { rules?: Array<Record<string, unknown>> };
+    };
+    for (const inbound of built.inbounds) inbounds.push({ ...inbound, tag: key });
+    for (const o of built.outbounds || []) {
+      if (!outboundsByTag.has(String(o.tag))) outboundsByTag.set(String(o.tag), o);
+    }
+    for (const rule of built.routing?.rules || []) {
+      // The private-IP block is re-added once, after global rules and
+      // before per-inbound defaults, matching per-instance order.
+      if (rule.outboundTag === 'block') continue;
+      globalRules.push(rule);
+    }
+    const defaultTag = outboundTag(effectiveOutbounds(opts.outboundSettings, 'xray').defaultId);
+    defaultRules.push({ type: 'field', inboundTag: [key], outboundTag: defaultTag });
+  }
+  const direct = outboundsByTag.get('direct') || {
+    tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' },
+  };
+  const block = outboundsByTag.get('block') || { tag: 'block', protocol: 'blackhole' };
+  const rest = [...outboundsByTag.values()].filter((o) => o.tag !== 'direct' && o.tag !== 'block');
+  return {
+    log: { loglevel: 'warning' },
+    inbounds,
+    policy: XRAY_POLICY,
+    outbounds: [direct, ...rest, block],
+    routing: {
+      domainStrategy: 'IPIfNonMatch',
+      rules: [
+        ...dedupeJson(globalRules),
+        { type: 'field', ip: ['geoip:private'], outboundTag: 'block' },
+        ...defaultRules,
+      ],
+    },
+  };
+}
+
 export function generateShadowTlsLink(params: LinkParams): string {
   const query = new URLSearchParams();
   query.set('version','3'); query.set('sni', effectiveSni(params.sni || DEFAULT_REALITY_SNI));
@@ -8520,6 +8666,17 @@ export interface DiagnosticInput {
     lastSyncAt: string | null;
     error: string | null;
   };
+  /** Resource headroom + consolidated core counts (1.2.27). */
+  resources?: {
+    ramTotalMB: number;
+    ramAvailableMB: number;
+    swapUsedMB: number;
+    panelRssMB: number;
+    tunnelProcesses: number;
+    processesByCore: Record<string, number>;
+    failedConfigs: number;
+    eagainFailures: number;
+  } | null;
   /** Domain HTTPS state (1.0.6); domain is not a secret, path stays masked. */
   ssl?: {
     domain: string;
@@ -8710,6 +8867,20 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push(`${L.serverIpv6}: ${input.serverIpv6.length ? input.serverIpv6.join(', ') : L.none}`);
   lines.push(`${L.dns}: ${input.dnsResolvers.length ? input.dnsResolvers.join(', ') : L.none}`);
   lines.push('');
+  if (input.resources) {
+    const r = input.resources;
+    const byCore = Object.entries(r.processesByCore).map(([k, v]) => `${k}=${v}`).join(' ');
+    lines.push(
+      fa
+        ? `منابع سرور: RAM کل=${r.ramTotalMB}MB در دسترس=${r.ramAvailableMB}MB swap مصرفی=${r.swapUsedMB}MB حافظه پنل=${r.panelRssMB}MB پروسس تونل=${r.tunnelProcesses} (${byCore}) کانفیگ خراب=${r.failedConfigs} خطای EAGAIN=${r.eagainFailures}`
+        : `Server resources: RAM total=${r.ramTotalMB}MB available=${r.ramAvailableMB}MB swap used=${r.swapUsedMB}MB panel RSS=${r.panelRssMB}MB tunnel processes=${r.tunnelProcesses} (${byCore}) failed configs=${r.failedConfigs} EAGAIN failures=${r.eagainFailures}`,
+    );
+    if (r.ramAvailableMB < 128) {
+      lines.push(fa
+        ? 'هشدار منابع: حافظه در دسترس کم است؛ لوکیشن/پروفایل کمتر یا RAM بیشتر لازم است، وگرنه پروسس‌ها با EAGAIN بالا نمی‌آیند.'
+        : 'Resource warning: available RAM is low; use fewer locations/profiles or more RAM, otherwise cores fail to spawn with EAGAIN.');
+    }
+  }
   const ta = input.trafficAccounting;
   lines.push(
     `${L.traffic}: ${ta.enabled ? L.trafficOn : L.trafficOff}, method=${ta.method}` +

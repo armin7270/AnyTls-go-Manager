@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.26');
+  assert.equal(PANEL_VERSION, '1.2.27');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -176,9 +176,9 @@ test('secrets are write-only: empty keeps stored, view never leaks them', () => 
   assert.equal(log.includes('chain-secret-1'), false);
 });
 
-test('engine matrix is honest: anytls-go/sshd direct, hysteria no warp/protocol', () => {
-  assert.equal(outboundEngineSupport('anytls', false).directOnly, true);
-  assert.equal(outboundEngineSupport('anytls', false).engine, 'anytls-go');
+test('engine matrix is honest: anytls on consolidated sing-box, sshd direct, hysteria no warp/protocol', () => {
+  assert.equal(outboundEngineSupport('anytls', false).directOnly, false);
+  assert.equal(outboundEngineSupport('anytls', false).engine, 'sing-box');
   assert.equal(outboundEngineSupport('anytls', true).engine, 'sing-box');
   assert.equal(outboundEngineSupport('anytls', true).warp, true);
   assert.equal(outboundEngineSupport('ssh').directOnly, true);
@@ -188,7 +188,7 @@ test('engine matrix is honest: anytls-go/sshd direct, hysteria no warp/protocol'
   assert.deepEqual(hy.protocolRouting, []);
   assert.deepEqual(outboundEngineSupport('vless').protocolRouting, ['http', 'tls', 'quic', 'bittorrent']);
   assert.equal(outboundEngineSupport('trojan').protocolRouting.length, 9);
-  assert.equal(outboundEngineMatrix().length, 14); // + WireGuard (1.2.7) + AmneziaWG (1.2.12) kernel rows
+  assert.equal(outboundEngineMatrix().length, 13); // one row per protocol (1.2.27: AnyTLS single sing-box row)
 });
 
 test('factory settings reproduce the 1.2.4 core configs exactly', () => {
@@ -497,7 +497,7 @@ test('builders: tor/psiphon become local SOCKS (tcp) on sing-box/xray/hysteria',
   assert.equal(outboundEngineSupport('trojan').tor, true);
   assert.equal(outboundEngineSupport('vless').psiphon, true);
   assert.equal(outboundEngineSupport('hysteria2').tor, true);
-  assert.equal(outboundEngineSupport('anytls', false).tor, false);
+  assert.equal(outboundEngineSupport('anytls', false).tor, true);
   assert.equal(outboundEngineSupport('anytls', true).psiphon, true);
   assert.equal(outboundEngineSupport('ssh').psiphon, false);
   assert.equal(outboundEngineSupport('wireguard').tor, false);
