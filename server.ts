@@ -46,6 +46,7 @@ import {
   normalizeTuicCongestion,
   buildSingBoxServerConfig,
   generateSs2022Key,
+  allocateShadowTlsInnerPort,
   isValidSs2022Key,
   SINGBOX_VERSION,
   isUuidProtocol,
@@ -574,7 +575,10 @@ function normalizeData(data: AppData): boolean {
     }
     if (cfg.protocol === 'shadowtls') {
       if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) { cfg.shadowtlsInnerKey = generateSs2022Key(); changed = true; }
-      if (!cfg.shadowtlsInnerPort) { cfg.shadowtlsInnerPort = 30000 + (parseInt(cfg.id.replace(/\D/g,'').slice(-4) || '0',10) % 20000); changed = true; }
+      if (!cfg.inboundId || cfg.inboundId === cfg.id) {
+        const innerPort = allocateShadowTlsInnerPort(d.configs, cfg.shadowtlsInnerPort || 30000 + (cfg.port % 20000), cfg.id);
+        if (cfg.shadowtlsInnerPort !== innerPort) { cfg.shadowtlsInnerPort = innerPort; changed = true; }
+      }
       if (!cfg.sni) { cfg.sni = 'www.microsoft.com'; cfg.sniList=[cfg.sni]; changed=true; }
     }
     if (typeof cfg.trafficUsedBytes !== 'number' || !Number.isFinite(cfg.trafficUsedBytes)) {
@@ -1229,6 +1233,35 @@ function kernelStubbed(kind: KernelProtocol): boolean {
 function wireGuardStubbed(): boolean {
   return kernelStubbed('wireguard');
 }
+
+/** Last peer-sync outcome per kernel interface (1.2.25). An interface
+ *  can exist while syncconf fails (live 1.2.24 diagnostic: tipwg0
+ *  "up" with 2/2 peers while every syncconf died with Permission
+ *  denied), so status/diagnostic must carry the sync result, not
+ *  just interface existence. */
+const kernelSyncState: Record<KernelProtocol, { ok: boolean | null; error: string; at: string | null }> = {
+  wireguard: { ok: null, error: '', at: null },
+  amneziawg: { ok: null, error: '', at: null },
+};
+
+/**
+ * Where the syncconf file lives (1.2.25). Ubuntu's AppArmor profile
+ * for /usr/bin/wg only allows reading config files under
+ * /etc/wireguard and drops DAC override, so `wg syncconf tipwg0
+ * /opt/anytls-panel/data/wireguard/tipwg0.conf` failed with
+ * "fopen: Permission denied" even as root, while unconfined awg
+ * worked through the identical code path. Production WireGuard
+ * therefore writes /etc/wireguard/tipwg0.conf (dir 0700, file 0600:
+ * secrets are not weakened). Stub/test mode stays in the isolated
+ * data dir so tests never touch the host /etc/wireguard.
+ */
+function kernelConfigPath(kind: KernelProtocol): string {
+  const spec = KERNEL_SPECS[kind];
+  if (kind === 'wireguard' && !kernelStubbed(kind)) {
+    return path.join('/etc/wireguard', `${spec.iface}.conf`);
+  }
+  return path.join(DATA_DIR, spec.dataDir, `${spec.iface}.conf`);
+}
 function getKernelBinaryPath(kind: KernelProtocol): string | null {
   const spec = KERNEL_SPECS[kind];
   const candidates = [process.env[spec.binaryEnv] || '', ...spec.binaryCandidates].filter(Boolean);
@@ -1398,6 +1431,18 @@ async function kernelInterfaceExists(kind: KernelProtocol): Promise<boolean> {
 async function wireGuardInterfaceExists(): Promise<boolean> {
   return kernelInterfaceExists('wireguard');
 }
+/** True only when the interface exists AND its link is UP. Existence
+ *  alone lied in the 1.2.24 diagnostic (interface created, syncconf
+ *  failed before link-up, summary still said up=yes). */
+async function kernelInterfaceUp(kind: KernelProtocol): Promise<boolean> {
+  try {
+    const out = (await execFileAsync(ipBinary(), ['-o', 'link', 'show', 'dev', KERNEL_SPECS[kind].iface], 5000)).stdout;
+    const flags = out.match(/<([^>]*)>/)?.[1] || '';
+    return flags.split(',').includes('UP');
+  } catch {
+    return false;
+  }
+}
 async function amneziaWgInterfaceExists(): Promise<boolean> {
   return kernelInterfaceExists('amneziawg');
 }
@@ -1453,7 +1498,7 @@ async function ensureKernelNat(kind: KernelProtocol, settings: WireGuardSettings
  * with an honest, actionable message (missing tools, no root, kernel
  * module unavailable, foreign UDP occupant) instead of pretending.
  */
-async function syncKernelInterface(kind: KernelProtocol, liveMembers: StoredConfig[]): Promise<void> {
+async function syncKernelInterfaceInner(kind: KernelProtocol, liveMembers: StoredConfig[]): Promise<void> {
   const spec = KERNEL_SPECS[kind];
   if (os.platform() !== 'linux' && !kernelStubbed(kind)) {
     throw new Error(`${spec.label} engine needs Linux (kernel interface ${spec.iface})`);
@@ -1501,24 +1546,35 @@ async function syncKernelInterface(kind: KernelProtocol, liveMembers: StoredConf
       );
     });
   }
-  const dir = path.join(DATA_DIR, spec.dataDir);
+  const cfgPath = kernelConfigPath(kind);
+  const dir = path.dirname(cfgPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const cfgPath = path.join(dir, `${spec.iface}.conf`);
   const peers = liveMembers.map((m) => ({
     publicKey: peerGet(m, kind, 'PublicKey') || '',
     presharedKey: peerGet(m, kind, 'PresharedKey'),
     address: peerGet(m, kind, 'Address') || '',
     remark: m.remark,
   }));
+  // Atomic replace in the same directory: syncconf never reads a
+  // half-written config, and the temp file is 0600 from birth.
+  const tmpPath = path.join(dir, `.${spec.iface}.conf.tmp-${process.pid}`);
   fs.writeFileSync(
-    cfgPath,
+    tmpPath,
     kind === 'wireguard'
       ? buildWireGuardServerConfig(settings, peers)
       : buildAmneziaWgServerConfig(settings as AmneziaWgSettings, peers),
     { mode: 0o600 },
   );
+  try { fs.chmodSync(tmpPath, 0o600); } catch {}
+  fs.renameSync(tmpPath, cfgPath);
   try { fs.chmodSync(cfgPath, 0o600); } catch {}
   await execFileAsync(tool, ['syncconf', spec.iface, cfgPath], 10000);
+  // 1.2.25 migration: drop the stale pre-AppArmor-fix copy (it holds
+  // the server private key) once the new location syncs cleanly.
+  const stalePath = path.join(DATA_DIR, spec.dataDir, `${spec.iface}.conf`);
+  if (stalePath !== cfgPath) {
+    try { fs.unlinkSync(stalePath); } catch {}
+  }
   // Only touch the interface address when it drifted (subnet change /
   // first bring-up); flushing on every peer sync would blip sessions.
   const serverAddress = wireGuardServerAddress(settings);
@@ -1541,6 +1597,19 @@ async function syncKernelInterface(kind: KernelProtocol, liveMembers: StoredConf
         await execFileAsync('ufw', ['route', 'allow', 'in', 'on', spec.iface], 10000).catch(() => {});
       }
     } catch {}
+  }
+}
+async function syncKernelInterface(kind: KernelProtocol, liveMembers: StoredConfig[]): Promise<void> {
+  try {
+    await syncKernelInterfaceInner(kind, liveMembers);
+    kernelSyncState[kind] = { ok: true, error: '', at: new Date().toISOString() };
+  } catch (err: any) {
+    kernelSyncState[kind] = {
+      ok: false,
+      error: String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 300),
+      at: new Date().toISOString(),
+    };
+    throw err;
   }
 }
 async function syncWireGuardInterface(liveMembers: StoredConfig[]): Promise<void> {
@@ -2388,7 +2457,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
       }
       if (protocol === 'shadowtls') {
         if (!isValidSs2022Key(config.shadowtlsInnerKey || '')) config.shadowtlsInnerKey = generateSs2022Key();
-        if (!config.shadowtlsInnerPort) config.shadowtlsInnerPort = 30000 + (config.port % 20000);
+        config.shadowtlsInnerPort = allocateShadowTlsInnerPort(appData.configs, config.shadowtlsInnerPort || 30000 + (config.port % 20000), config.id);
         if (!config.sni) config.sni = 'www.microsoft.com';
         saveData(appData);
       }
@@ -3151,6 +3220,17 @@ function portConflict(
       return `Port ${port}/${l4} is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page. Choose a free port such as 8443.`;
     }
   }
+  if (usesTcp(protocol)) {
+    const innerClash = appData.configs.find(
+      (c) => c.id !== excludeId && normalizeProtocol(c.protocol) === 'shadowtls' &&
+        (!c.inboundId || c.inboundId === c.id) &&
+        typeof c.shadowtlsInnerPort === 'number' &&
+        c.shadowtlsInnerPort >= port && c.shadowtlsInnerPort <= end,
+    );
+    if (innerClash) {
+      return `Port ${innerClash.shadowtlsInnerPort}/tcp is the loopback inner port of ShadowTLS config "${innerClash.remark}"; choose a different port.`;
+    }
+  }
   const other = appData.configs.find((c) => {
     if (c.id === excludeId) return false;
     const overlap =
@@ -3219,7 +3299,7 @@ function createStoredConfig(
     tuicUuid: v.protocol === 'tuic' ? v.tuicUuid || crypto.randomUUID() : undefined,
     tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
     shadowtlsInnerKey: v.protocol === 'shadowtls' ? generateSs2022Key() : undefined,
-    shadowtlsInnerPort: v.protocol === 'shadowtls' ? 30000 + (v.port % 20000) : undefined,
+    shadowtlsInnerPort: v.protocol === 'shadowtls' ? allocateShadowTlsInnerPort([...appData.configs, { id: newId, protocol: v.protocol, port: v.port }], 30000 + (v.port % 20000), newId) : undefined,
     ...(v.protocol === 'wireguard'
       ? (() => {
           const kp = generateWireGuardKeyPair();
@@ -5201,7 +5281,10 @@ async function startServer() {
       ...view,
       installed: Boolean(getKernelBinaryPath(kind)),
       ...(kind === 'amneziawg' ? { moduleLoaded: amneziaWgModuleLoaded() } : {}),
-      interfaceUp: await kernelInterfaceExists(kind),
+      interfaceUp: await kernelInterfaceUp(kind),
+      syncOk: kernelSyncState[kind].ok,
+      syncError: kernelSyncState[kind].error || null,
+      lastSyncAt: kernelSyncState[kind].at,
       countingNote:
         `Traffic is counted exactly per peer from the kernel (${spec.binaryName} show transfer); personal cap, expiry and disable apply per user. Egress is NAT direct; outbound routing does not apply to kernel ${spec.label}.` +
         (kind === 'amneziawg'
@@ -6798,7 +6881,7 @@ async function startServer() {
       peerSet(cfg, oldKernelKind, 'LastHandshakeAt', undefined);
       if (cfg.inboundId === KERNEL_SPECS[oldKernelKind].inboundId) cfg.inboundId = undefined;
     }
-    if (v.protocol === 'shadowtls') { if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) cfg.shadowtlsInnerKey = generateSs2022Key(); if (!cfg.shadowtlsInnerPort) cfg.shadowtlsInnerPort = 30000 + (v.port % 20000); if (!cfg.sni && !v.sni) { v.sni='www.microsoft.com'; v.sniList=[v.sni]; } } else { cfg.shadowtlsInnerKey = undefined; cfg.shadowtlsInnerPort = undefined; }
+    if (v.protocol === 'shadowtls') { if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) cfg.shadowtlsInnerKey = generateSs2022Key(); cfg.shadowtlsInnerPort = allocateShadowTlsInnerPort(appData.configs, cfg.shadowtlsInnerPort || 30000 + (v.port % 20000), cfg.id); if (!cfg.sni && !v.sni) { v.sni='www.microsoft.com'; v.sniList=[v.sni]; } } else { cfg.shadowtlsInnerKey = undefined; cfg.shadowtlsInnerPort = undefined; }
     if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
     if (expireDaysProvided || body.expireOnFirstUse !== undefined) {
       cfg.expireDays = v.expireDays;
@@ -7776,7 +7859,9 @@ async function startServer() {
       },
       wireguard: {
         installed: Boolean(getWireGuardBinaryPath()),
-        interfaceUp: await wireGuardInterfaceExists(),
+        interfaceUp: await kernelInterfaceUp('wireguard'),
+        syncOk: kernelSyncState.wireguard.ok,
+        syncError: kernelSyncState.wireguard.error || null,
         port: wireGuardSettings().port,
         subnet: wireGuardSettings().subnet,
         peerCount: buildWireGuardView(appData.wireguard, appData.configs).peerCount,
@@ -7785,7 +7870,9 @@ async function startServer() {
       amneziawg: {
         installed: Boolean(getAmneziaWgBinaryPath()),
         moduleLoaded: amneziaWgModuleLoaded(),
-        interfaceUp: await amneziaWgInterfaceExists(),
+        interfaceUp: await kernelInterfaceUp('amneziawg'),
+        syncOk: kernelSyncState.amneziawg.ok,
+        syncError: kernelSyncState.amneziawg.error || null,
         port: amneziaWgSettings().port,
         subnet: amneziaWgSettings().subnet,
         peerCount: buildAmneziaWgView(appData.amneziawg, appData.configs).peerCount,

@@ -355,7 +355,9 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       if (config.protocol === 'shadowtls') {
         return [
           { type: 'shadowsocks', tag: 'proxy', method: 'chacha20-ietf-poly1305',
-            password: config.shadowtlsInnerKey || '', network: 'tcp', detour: 'proxy-shadowtls',
+            password: config.shadowtlsInnerKey || '', network: 'tcp',
+            multiplex: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
+            detour: 'proxy-shadowtls',
             domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
           { type: 'shadowtls', tag: 'proxy-shadowtls', server: cleanHost, server_port: config.port,
             version: 3, password: (config.clientPassword || config.password),

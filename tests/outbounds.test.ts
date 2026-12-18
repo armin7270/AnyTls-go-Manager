@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.24');
+  assert.equal(PANEL_VERSION, '1.2.25');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -567,6 +567,10 @@ const server = net.createServer((socket) => {
   let stage = 0; let buf = Buffer.alloc(0);
   socket.on('data', (data) => {
     if (stage === 2) {
+      if (String(data).includes('rate-limited')) {
+        socket.end('HTTP/1.1 429 Too Many Requests\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n');
+        return;
+      }
       const body = JSON.stringify({ status: 'success', countryCode: country, query: '203.0.113.77' });
       socket.end('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + body.length + '\\r\\nConnection: close\\r\\n\\r\\n' + body);
       return;
@@ -636,6 +640,31 @@ test('sidecar smoke: enabled tor/psiphon always run and reach ready with real ex
   const probe = await socks5HttpGet(torPort, 'example.com', 80, '/json');
   assert.equal(probe.status, 200);
   assert.match(probe.body, /203\.0\.113\.77/);
+  mgr.stopAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('1.2.25 exit probe: HTTP 429 on first host falls back to second host', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-429-'));
+  const stub = writeStubSidecar(dir);
+  const shim = path.join(dir, 'shim.sh');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, { mode: 0o755 });
+  const mgr = new LocationSidecars({
+    dataDir: dir,
+    torBinary: () => shim,
+    psiphonBinary: () => shim,
+    log: () => {},
+    mask: (t) => t,
+    exitCheck: [
+      { host: 'example.com', port: 80, path: '/rate-limited' },
+      { host: 'example.com', port: 80, path: '/json' },
+    ],
+  });
+  const s = locationSettings();
+  mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
+  const torTest = await mgr.test('ob-tor-nl', 8000);
+  assert.equal(torTest?.state, 'ready');
+  assert.equal(torTest?.exitIp, '203.0.113.77');
   mgr.stopAll();
   fs.rmSync(dir, { recursive: true, force: true });
 });

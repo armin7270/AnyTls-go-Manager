@@ -35,7 +35,7 @@ export interface SidecarManagerOptions {
   log: (level: 'info' | 'warn' | 'error', message: string) => void;
   mask: (text: string) => string;
   /** Exit-IP probe target reached THROUGH the SOCKS (tests override). */
-  exitCheck?: { host: string; port: number; path: string };
+  exitCheck?: { host: string; port: number; path: string } | Array<{ host: string; port: number; path: string }>;
 }
 
 interface SidecarState {
@@ -515,7 +515,7 @@ export class LocationSidecars {
     try {
       cookieHex = fs.readFileSync(path.join(dir, 'control_auth_cookie')).toString('hex');
     } catch { return null; }
-    const port = (st.def.localPort as number) + 1000;
+    const port = torControlPort(st.def.localPort as number); // 1.2.25: was +1000, torrc listens on +500 since 1.2.21
     return new Promise((resolve) => {
       const socket = net.connect(port, '127.0.0.1');
       let buf = '';
@@ -539,7 +539,7 @@ export class LocationSidecars {
     try {
       cookieHex = fs.readFileSync(path.join(dir, 'control_auth_cookie')).toString('hex');
     } catch { return; }
-    const port = (st.def.localPort as number) + 1000;
+    const port = torControlPort(st.def.localPort as number); // 1.2.25: was +1000, torrc listens on +500 since 1.2.21
     await new Promise<void>((resolve) => {
       const socket = net.connect(port, '127.0.0.1');
       const timer = setTimeout(() => { socket.destroy(); resolve(); }, 4000);
@@ -571,7 +571,7 @@ export class LocationSidecars {
         }
       }
       const probes = this.opts.exitCheck
-        ? [this.opts.exitCheck]
+        ? (Array.isArray(this.opts.exitCheck) ? this.opts.exitCheck : [this.opts.exitCheck])
         : [
             { host: 'ip-api.com', port: 80, path: '/json/?fields=status,countryCode,query' },
             { host: 'ipwho.is', port: 80, path: '/' },
@@ -581,23 +581,39 @@ export class LocationSidecars {
       // 45s and a second probe host before believing a failure.
       const timeoutMs = def.type === 'tor' ? 45000 : 25000;
       let res: Awaited<ReturnType<typeof socks5HttpGet>> | null = null;
+      let exitIp: string | null = null;
+      let exitCountry: string | null = null;
       let probeErr: Error | null = null;
       for (const probe of probes) {
         try {
-          res = await socks5HttpGet(def.localPort as number, probe.host, probe.port, probe.path, timeoutMs);
-          break;
+          const candidate = await socks5HttpGet(def.localPort as number, probe.host, probe.port, probe.path, timeoutMs);
+          let ip: string | null = null;
+          let country: string | null = null;
+          try {
+            const json = JSON.parse(candidate.body);
+            if (typeof json.query === 'string') ip = json.query;
+            if (!ip && typeof json.ip === 'string') ip = json.ip;
+            country = normalizeCountryCode(json.countryCode ?? json.country_code);
+          } catch { /* no IP below */ }
+          if (ip) {
+            res = candidate;
+            exitIp = ip;
+            exitCountry = country;
+            break;
+          }
+          // 1.2.25: a rate-limited (HTTP 429) or IP-less answer from
+          // the first probe host used to end the check even though a
+          // fallback host exists (live 1.2.24 diagnostic: Tor FR
+          // ready, last probe HTTP 429). Try the next host; only a
+          // failure on every host counts as an exit failure.
+          probeErr = new Error(
+            candidate.status === 429
+              ? `exit-check provider rate-limited the probe (HTTP 429 from ${probe.host})`
+              : `exit check returned no IP (HTTP ${candidate.status} from ${probe.host})`,
+          );
         } catch (e: any) { probeErr = e; }
       }
-      if (!res) throw probeErr || new Error('exit check failed');
-      let exitIp: string | null = null;
-      let exitCountry: string | null = null;
-      try {
-        const json = JSON.parse(res.body);
-        if (typeof json.query === 'string') exitIp = json.query;
-        if (!exitIp && typeof json.ip === 'string') exitIp = json.ip;
-        exitCountry = normalizeCountryCode(json.countryCode ?? json.country_code);
-      } catch { /* handled below */ }
-      if (!exitIp) throw new Error(`exit check returned no IP (HTTP ${res.status})`);
+      if (!res || !exitIp) throw probeErr || new Error('exit check failed');
       st.attempts = 0;
       st.probeFailures = 0;
       const wanted = normalizeCountryCode(def.country);

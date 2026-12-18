@@ -18,8 +18,8 @@ import {
   generateSingBoxFullMulti,
 } from '../server/core';
 
-test('version is 1.2.24', () => {
-  assert.equal(PANEL_VERSION, '1.2.24');
+test('version is 1.2.25', () => {
+  assert.equal(PANEL_VERSION, '1.2.25');
 });
 
 test('psiphon never self-halts on establish timeout', () => {

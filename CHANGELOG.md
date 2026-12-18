@@ -1,5 +1,33 @@
 # Changelog — تغییرات
 
+## 1.2.25 — 2026-12-18
+
+- **WireGuard peer sync fixed on Ubuntu (AppArmor)**: Ubuntu's
+  AppArmor profile for `/usr/bin/wg` only allows reading config files
+  under `/etc/wireguard`, so `wg syncconf` on the panel data-dir copy
+  failed with `fopen: Permission denied` even as root (live 1.2.24
+  diagnostic: interface existed, peers never synced, AmneziaWG fine
+  through the same code path). Production now writes
+  `/etc/wireguard/tipwg0.conf` atomically (dir 0700, file 0600 —
+  secrets not weakened), removes the stale data-dir copy after a
+  clean sync, and status/diagnostic report the real link state plus
+  `sync=ok/FAILED` with the sync error instead of interface
+  existence alone.
+- **ShadowTLS inner multiplex**: the loopback Shadowsocks inbound
+  now enables multiplex (like Trojan/SS2022) and the subscription
+  pair requests h2mux, so clients that inject mux into Shadowsocks
+  outbounds (TipPro/Hiddify) no longer break inside ShadowTLS;
+  plain clients still work. Verified with real sing-box traffic
+  (direct + Tor/Psiphon location detour, mux and plain). The inner
+  loopback port is now allocated collision-free against public and
+  other inner ports, and public configs can no longer take it.
+  Refresh the subscription once after updating.
+- **Tor exit probe fallback**: an HTTP 429 (or IP-less answer) from
+  the first exit-check host now falls through to the fallback host
+  and is reported as provider rate-limiting, not exit failure. Tor
+  control-port queries (bootstrap/NEWNYM) now use the real +500
+  control port instead of the stale +1000.
+
 ## 1.2.24 — 2026-12-18
 
 - **TipPro branding**: the panel client is now TipPro, so every

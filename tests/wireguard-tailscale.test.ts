@@ -99,7 +99,7 @@ function wgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.15 version, defaults carry no server key (migration is inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.24');
+  assert.equal(PANEL_VERSION, '1.2.25');
   assert.equal(WG_INTERFACE, 'tipwg0');
   const d = defaultWireGuardSettings();
   assert.equal(d.port, 51820);
@@ -604,7 +604,8 @@ test('diagnostic report: wireguard/tailscale summary carries no secrets', () => 
       dnsResolvers: ['1.1.1.1'],
       trafficAccounting: { enabled: true, method: 'nftables', lastSyncAt: null, error: null },
       wireguard: {
-        installed: true, interfaceUp: true, port: 51820,
+        installed: true, interfaceUp: false, syncOk: false,
+        syncError: 'fopen: Permission denied', port: 51820,
         subnet: '10.66.0.0/24', peerCount: 2, activePeerCount: 1,
       },
       tailscaleOutbounds: ['Tailnet'],
@@ -614,6 +615,9 @@ test('diagnostic report: wireguard/tailscale summary carries no secrets', () => 
     'en',
   );
   assert.ok(report.includes('WireGuard (tipwg0)'));
+  // 1.2.25: interface existence must not hide a failed peer sync.
+  assert.ok(report.includes('sync=FAILED'));
+  assert.ok(report.includes('syncError=fopen: Permission denied'));
   assert.ok(report.includes('counting=per-peer'));
   assert.ok(report.includes('Tailscale outbounds: Tailnet (auth key masked)'));
   assert.equal(report.includes(TS_AUTH), false);

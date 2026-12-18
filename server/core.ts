@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.24';
+export const PANEL_VERSION = '1.2.25';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -41,8 +41,46 @@ export const SS2022_METHOD = '2022-blake3-aes-128-gcm';
  * inner cipher every ShadowTLS client implements identically.
  * Existing configs keep their inner key value; clients must refresh
  * the subscription once after updating.
+ * 1.2.25: the inner Shadowsocks inbound now enables multiplex (like
+ * Trojan/SS2022) and the client pair requests h2mux. TipPro/Hiddify
+ * can inject mux into Shadowsocks outbounds; without server-side
+ * multiplex that stream broke inside ShadowTLS while the plain pair
+ * passed locally. Plain (non-mux) clients still work: sing-box
+ * accepts both on a multiplex-enabled inbound (verified with real
+ * sing-box traffic, direct + location detour).
  */
 export const SHADOWTLS_INNER_METHOD = 'chacha20-ietf-poly1305';
+
+/**
+ * Loopback inner-SS port for one ShadowTLS inbound (1.2.25). The old
+ * formula (30000 + publicPort % 20000) was never checked against other
+ * configs: a public TCP config or another ShadowTLS inner inbound on
+ * the same port made the detour land on the wrong listener (inner
+ * cipher auth failure) or the core fail to bind. Preferred port is
+ * kept when free so existing healthy configs do not move.
+ */
+export function allocateShadowTlsInnerPort(
+  configs: Array<{ id?: string; protocol?: string; port?: number; portRangeEnd?: number; shadowtlsInnerPort?: number }>,
+  preferred?: number,
+  excludeId?: string,
+): number {
+  const used = new Set<number>();
+  for (const c of configs) {
+    if (excludeId && c.id === excludeId) continue;
+    const proto = normalizeProtocol(c.protocol);
+    if (proto !== 'hysteria2' && proto !== 'tuic' && proto !== 'wireguard' && proto !== 'amneziawg') {
+      if (typeof c.port === 'number') used.add(c.port);
+    }
+    if (proto === 'shadowtls' && typeof c.shadowtlsInnerPort === 'number') used.add(c.shadowtlsInnerPort);
+  }
+  const free = (port: unknown): port is number =>
+    typeof port === 'number' && Number.isInteger(port) && port >= 1024 && port <= 65535 &&
+    !(port >= 19000 && port <= 19999) && !used.has(port);
+  if (free(preferred)) return preferred;
+  for (let port = 30000; port <= 49999; port++) if (free(port)) return port;
+  for (let port = 50000; port <= 65435; port++) if (free(port)) return port;
+  return 30000;
+}
 /** SS2022 key check: base64 of 16 bytes (aes-128) or 32 bytes (aes-256). */
 export function isValidSs2022Key(v: unknown): v is string {
   if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
@@ -6201,7 +6239,7 @@ export function buildSingBoxServerConfig(opts: {
     const innerPort = opts.shadowtlsInnerPort || 0;
     return { log:{level:'warn',timestamp:true}, inbounds:[
       { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, tcp_fast_open:true, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
-      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
+      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'', multiplex:{enabled:true} },
     ], ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }) };
   }
   // NOTE (1.2.8): sing-box TUIC *inbound* has no `network` field
@@ -6615,7 +6653,7 @@ export function singBoxOutbounds(
   }
   if (normalizeProtocol(params.protocol) === 'shadowtls') {
     return [
-      { type:'shadowsocks', tag:tagBase, method:SHADOWTLS_INNER_METHOD, password:params.shadowtlsInnerKey||'', network:'tcp', detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
+      { type:'shadowsocks', tag:tagBase, method:SHADOWTLS_INNER_METHOD, password:params.shadowtlsInnerKey||'', network:'tcp', multiplex:{enabled:true,protocol:'h2mux',max_connections:4,padding:true}, detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       { type:'shadowtls', tag:`${tagBase}-shadowtls`, server:params.host, server_port:params.port, version:3, password:params.password, tls:{enabled:true, server_name:effectiveSni(params.sni||DEFAULT_REALITY_SNI), utls:{enabled:true,fingerprint:'chrome'}}, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       ...direct,
     ];
@@ -8495,6 +8533,9 @@ export interface DiagnosticInput {
   wireguard?: {
     installed: boolean;
     interfaceUp: boolean;
+    /** Last peer syncconf outcome (1.2.25); null = never attempted. */
+    syncOk?: boolean | null;
+    syncError?: string | null;
     port: number;
     subnet: string;
     peerCount: number;
@@ -8505,6 +8546,8 @@ export interface DiagnosticInput {
     installed: boolean;
     moduleLoaded: boolean;
     interfaceUp: boolean;
+    syncOk?: boolean | null;
+    syncError?: string | null;
     port: number;
     subnet: string;
     peerCount: number;
@@ -8664,12 +8707,12 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   );
   if (input.wireguard) {
     lines.push(
-      `WireGuard (${WG_INTERFACE}): installed=${input.wireguard.installed ? L.yes : L.no} up=${input.wireguard.interfaceUp ? L.yes : L.no} port=${input.wireguard.port}/udp subnet=${input.wireguard.subnet} peers=${input.wireguard.activePeerCount}/${input.wireguard.peerCount} counting=per-peer`,
+      `WireGuard (${WG_INTERFACE}): installed=${input.wireguard.installed ? L.yes : L.no} up=${input.wireguard.interfaceUp ? L.yes : L.no} sync=${input.wireguard.syncOk === true ? 'ok' : input.wireguard.syncOk === false ? 'FAILED' : 'never'}${input.wireguard.syncError ? ` syncError=${input.wireguard.syncError}` : ''} port=${input.wireguard.port}/udp subnet=${input.wireguard.subnet} peers=${input.wireguard.activePeerCount}/${input.wireguard.peerCount} counting=per-peer`,
     );
   }
   if (input.amneziawg) {
     lines.push(
-      `AmneziaWG (${AWG_INTERFACE}): awg=${input.amneziawg.installed ? L.yes : L.no} module=${input.amneziawg.moduleLoaded ? L.yes : L.no} up=${input.amneziawg.interfaceUp ? L.yes : L.no} port=${input.amneziawg.port}/udp subnet=${input.amneziawg.subnet} peers=${input.amneziawg.activePeerCount}/${input.amneziawg.peerCount} obfuscation=${input.amneziawg.hasObfuscation ? L.yes : L.no} counting=per-peer`,
+      `AmneziaWG (${AWG_INTERFACE}): awg=${input.amneziawg.installed ? L.yes : L.no} module=${input.amneziawg.moduleLoaded ? L.yes : L.no} up=${input.amneziawg.interfaceUp ? L.yes : L.no} sync=${input.amneziawg.syncOk === true ? 'ok' : input.amneziawg.syncOk === false ? 'FAILED' : 'never'}${input.amneziawg.syncError ? ` syncError=${input.amneziawg.syncError}` : ''} port=${input.amneziawg.port}/udp subnet=${input.amneziawg.subnet} peers=${input.amneziawg.activePeerCount}/${input.amneziawg.peerCount} obfuscation=${input.amneziawg.hasObfuscation ? L.yes : L.no} counting=per-peer`,
     );
     if (!input.amneziawg.installed || !input.amneziawg.moduleLoaded) {
       lines.push(
