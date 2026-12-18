@@ -13,6 +13,10 @@ Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go
 
 ---
 
+## Location rotation + All protocols (1.2.22)
+
+Create a user with **All** to build every protocol at once, and keep **location rotation** on so each location-capable protocol also gets a Tor/Psiphon twin beside its direct entry (e.g. `Trojan · Direct` + `Trojan · Tor DE`) in the same subscription.
+
 ## نصب سریع (اوبونتو) — Quick Install (Ubuntu 22.04 / 24.04)
 
 **دستور نصب تک‌خطی — روی هر دیتاسنتر، هر IP و هر دامنه‌ای:**

@@ -1123,15 +1123,29 @@ const HOSTNAME_RE = /^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])
 function ProtocolField({
   protocol,
   setProtocol,
+  allowAll = false,
 }: {
-  protocol: ConfigProtocol;
-  setProtocol: (p: ConfigProtocol) => void;
+  protocol: ConfigProtocol | 'all';
+  setProtocol: (p: ConfigProtocol | 'all') => void;
+  allowAll?: boolean;
 }) {
   const { t } = useUi();
   return (
     <div className="flex flex-col gap-2">
       <Field label={t('fieldProtocol')}>
         <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t('fieldProtocol')}>
+          {allowAll && (
+            <button
+              type="button"
+              role="radio"
+              aria-checked={protocol === 'all'}
+              className={`tab-btn flex-1 ${protocol === 'all' ? 'active' : ''}`}
+              style={{ gridColumn: 'span 2' }}
+              onClick={() => setProtocol('all')}
+            >
+              {t('protocolAll')}
+            </button>
+          )}
           <button
             type="button"
             role="radio"
@@ -1472,7 +1486,7 @@ function ConfigFormModal({
 }) {
   const { t, toast, lang } = useUi();
   const [remark, setRemark] = useState(editing?.remark ?? '');
-  const [protocol, setProtocol] = useState<ConfigProtocol>(editing?.protocol ?? 'anytls');
+  const [protocol, setProtocol] = useState<ConfigProtocol | 'all'>(editing?.protocol ?? 'anytls');
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
   const [password, setPassword] = useState(editing?.password ?? generateRandomPassword());
   const [sni, setSni] = useState(
@@ -1518,12 +1532,18 @@ function ConfigFormModal({
   const [outboundId, setOutboundId] = useState(editing?.outboundId ?? '');
   const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
   const [outboundDefaultId, setOutboundDefaultId] = useState('direct');
+  const [locationRotationId, setLocationRotationId] = useState('');
   useEffect(() => {
     let alive = true;
     void api.getOutbounds().then((view) => {
       if (!alive) return;
-      setOutboundOptions(view.outbounds.filter((o) => o.enabled));
+      const enabled = view.outbounds.filter((o) => o.enabled);
+      setOutboundOptions(enabled);
       setOutboundDefaultId(view.defaultOutboundId);
+      if (!editing) {
+        const firstLocation = enabled.find((o) => o.type === 'tor' || o.type === 'psiphon');
+        if (firstLocation) setLocationRotationId(firstLocation.id);
+      }
     }).catch(() => {});
     return () => { alive = false; };
   }, []);
@@ -1545,10 +1565,10 @@ function ConfigFormModal({
     const trafficNum = Number(trafficGB);
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
+    if (protocol !== 'all' && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) nextErrors.port = t('errPort');
     else if (protocol !== 'wireguard' && protocol !== 'amneziawg' && !joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic', 'wireguard', 'amneziawg'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic', 'wireguard', 'amneziawg'].includes(protocol)) && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
-    if (protocol !== 'wireguard' && protocol !== 'amneziawg' && !password) nextErrors.password = t('errPassword');
+    if (protocol !== 'all' && protocol !== 'wireguard' && protocol !== 'amneziawg' && !password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if ((protocol === 'anytls' || protocol === 'vless' || protocol === 'shadowtls') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
@@ -1616,6 +1636,7 @@ function ConfigFormModal({
         }),
       sharedInboundId: !editing && joinTarget ? joinTarget.id : undefined,
       outboundId: joinTarget ? joinTarget.outboundId || '' : outboundId,
+      locationRotationOutboundId: !editing && !joinTarget && locationRotationId ? locationRotationId : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1652,6 +1673,7 @@ function ConfigFormModal({
         </div>
 
         <ProtocolField
+          allowAll={!editing}
           protocol={protocol}
           setProtocol={(p) => {
             setProtocol(p);
@@ -1674,6 +1696,11 @@ function ConfigFormModal({
             }
           }}
         />
+        {protocol === 'all' && (
+          <p className="text-sm leading-7 rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+            {t('allProtocolsNote')}
+          </p>
+        )}
         {!editing && joinOptions.length > 0 && (
           <Field label={t('sharedJoin')}>
             <select
@@ -1894,6 +1921,24 @@ function ConfigFormModal({
           </select>
           <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('cfgOutboundHint')}</span>
         </Field>
+        {!editing && outboundOptions.some((o) => o.type === 'tor' || o.type === 'psiphon') && (
+          <Field label={t('locationRotation')}>
+            <select
+              className="input"
+              value={locationRotationId}
+              disabled={Boolean(joinTarget)}
+              onChange={(e) => setLocationRotationId(e.target.value)}
+            >
+              <option value="">{t('locationRotationOff')}</option>
+              {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.name}{o.country ? ` · ${countryLabel(o.country, lang)}` : ''} · {o.type === 'tor' ? 'Tor' : 'Psiphon'}
+                </option>
+              ))}
+            </select>
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('locationRotationHint')}</span>
+          </Field>
+        )}
         {protocol !== 'wireguard' && protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
 
         {serverError && (
@@ -2021,7 +2066,7 @@ function BulkCreateModal({
             {t('templateUnlimited')}
           </button>
         </div>
-        <ProtocolField protocol={protocol} setProtocol={(p) => { setProtocol(p); if (p === 'vless' && sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI); if (p === 'anytls' && sni === DEFAULT_REALITY_SNI) setSni(DEFAULT_SNI); }} />
+        <ProtocolField protocol={protocol} setProtocol={(p) => { if (p === 'all') return; setProtocol(p); if (p === 'vless' && sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI); if (p === 'anytls' && sni === DEFAULT_REALITY_SNI) setSni(DEFAULT_SNI); }} />
         <label className="flex items-start gap-2 cursor-pointer">
           <input type="checkbox" checked={sharedInboundBulk} onChange={(e) => setSharedInboundBulk(e.target.checked)} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)', marginTop: '0.25rem' }} />
           <span className="text-sm font-semibold leading-7">
@@ -4320,7 +4365,7 @@ interface ConfigActions {
   onLogs: (config: AnyTlsConfig) => void;
   onToggle: (config: AnyTlsConfig) => void;
   onDelete: (config: AnyTlsConfig) => void;
-  onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol) => void;
+  onAddProtocol: (config: AnyTlsConfig, protocol?: ConfigProtocol | 'all') => void;
   onUnshare: (config: AnyTlsConfig) => void;
   onRefreshExternal: (config: AnyTlsConfig) => void;
   onRenewProfile: (profile: Profile) => void;
@@ -4644,6 +4689,14 @@ function ProfileCard({
             {t('addProtocolToProfile')}
           </p>
           <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => actions.onAddProtocol(primary, 'all')}
+            >
+              <Plus size={15} />
+              {t('addAllProtocols')}
+            </button>
             {profile.missingProtocols.map((proto) => (
               <button
                 key={proto}

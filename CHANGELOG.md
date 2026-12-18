@@ -1,5 +1,22 @@
 # Changelog — تغییرات
 
+## 1.2.22 — 2026-12-18
+
+- **All protocols in one create**: the create form gains an
+  "All — every protocol" option that builds all 13 protocols for one
+  user at once (own free port + generated credential each, one
+  profile/subscription), and profile cards gain "All — missing
+  protocols + location" to complete an existing user in one tap.
+- **Location rotation (Direct + Tor/Psiphon)**: beside the direct
+  entry of every location-capable protocol (VLESS family, VMess,
+  Trojan, SS2022, TUIC, ShadowTLS, Hysteria2) a twin inbound egresses
+  via one chosen Tor/Psiphon location, so the subscription carries
+  e.g. "Trojan · Direct" and "Trojan · Tor DE" side by side for the
+  user to pick/rotate. Single AnyTLS, SSH and kernel WireGuard/
+  AmneziaWG cannot egress via a location and honestly stay direct.
+  Default on in the create form when a location outbound exists;
+  can be switched off per create.
+
 ## 1.2.21 — 2026-12-18
 
 - **Tor control port no longer steals config ports**: SOCKS 19000-19499,

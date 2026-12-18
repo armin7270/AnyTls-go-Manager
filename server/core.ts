@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.21';
+export const PANEL_VERSION = '1.2.22';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -767,6 +767,10 @@ export interface StoredConfig {
    *  config; absent = the global default outbound. Shared members use
    *  the primary's choice (one inbound process, one egress). */
   outboundId?: string;
+  /** Location-rotation twin (1.2.22): sibling of the direct config of
+   *  the same protocol/user, egressing via a Tor/Psiphon location so
+   *  the subscription carries Direct + location side by side. */
+  locationTwin?: boolean;
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -3828,6 +3832,22 @@ export function outboundEngineMatrix(): OutboundEngineSupport[] {
   ];
 }
 
+/** All protocols the All create mode builds for one user (1.2.22). */
+export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
+  'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
+  'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg',
+];
+/** Protocols whose engine can egress via Tor/Psiphon (location twin). */
+export function supportsLocationEgress(protocol: unknown): boolean {
+  const s = outboundEngineSupport(protocol, false);
+  return s.tor && s.psiphon;
+}
+/** Entry label for a location outbound, e.g. 'Tor DE' / 'Psiphon US'. */
+export function locationOutboundLabel(o: Pick<OutboundDef, 'type' | 'country' | 'name'>): string {
+  const kind = o.type === 'tor' ? 'Tor' : o.type === 'psiphon' ? 'Psiphon' : o.name;
+  return o.country ? `${kind} ${o.country}` : kind;
+}
+
 export interface OutboundViewEntry extends Omit<OutboundDef, 'password' | 'privateKey' | 'authKey'> {
   hasPassword: boolean;
   hasPrivateKey: boolean;
@@ -5804,6 +5824,9 @@ export interface LinkParams {
   /** Extra addresses for the same config (1.2.4); expanded by
    *  expandLinkParamsHosts into one entry per address. */
   extraHosts?: string[];
+  /** Subscription entry label for location rotation (1.2.22), e.g.
+   *  'Direct' or 'Tor DE' / 'Psiphon US'; appended to the entry tag. */
+  locationLabel?: string;
 }
 
 /** One params entry per address: main host first, then extraHosts
@@ -6762,21 +6785,34 @@ export function generateSingBoxFullMulti(
     // the client auto-picks the fastest healthy dest. Honest mechanics —
     // a single Reality inbound cannot rotate dests by itself.
     const realityMembers = list.filter((x) => normalizeProtocol(x.protocol) === 'vless');
-    const realityTags: string[] = [];
-    let realityGroupTag = '';
+    // Location rotation (1.2.22): Direct and Tor/Psiphon Reality twins
+    // must stay separately selectable — only same-location dests rotate.
+    const realityByLocation = new Map<string, LinkParams[]>();
+    for (const m of realityMembers) {
+      const key = m.locationLabel || '';
+      realityByLocation.set(key, [...(realityByLocation.get(key) || []), m]);
+    }
+    const rotatingLocations = new Set(
+      [...realityByLocation.entries()].filter(([, v]) => v.length > 1).map(([k]) => k),
+    );
+    const realityTagsByGroup = new Map<string, string[]>();
     for (const params of list) {
       const label = protocolLabel(params.protocol);
-      let tagBase =
-        normalizeProtocol(params.protocol) === 'vless' && realityMembers.length > 1
-          ? `${params.remark} · ${label} · ${effectiveSni(params.sni || DEFAULT_REALITY_SNI)}`
-          : `${params.remark} · ${label}`;
-      if (selectorTags.includes(tagBase) || realityTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
-      if (normalizeProtocol(params.protocol) === 'vless' && realityMembers.length > 1) {
-        if (!realityGroupTag) {
-          realityGroupTag = `${params.remark} · VLESS Reality (rotating)`;
-          selectorTags.push(realityGroupTag);
+      const rotating =
+        normalizeProtocol(params.protocol) === 'vless' && rotatingLocations.has(params.locationLabel || '');
+      let tagBase = rotating
+        ? `${params.remark} · ${label} · ${effectiveSni(params.sni || DEFAULT_REALITY_SNI)}`
+        : `${params.remark} · ${label}`;
+      if (params.locationLabel && !params.remark.endsWith(params.locationLabel)) tagBase = `${tagBase} · ${params.locationLabel}`;
+      const allRealityTags = [...realityTagsByGroup.values()].flat();
+      if (selectorTags.includes(tagBase) || allRealityTags.includes(tagBase)) tagBase = `${tagBase} · ${params.port}`;
+      if (rotating) {
+        const groupTag = `${params.remark} · VLESS Reality (rotating)`;
+        if (!realityTagsByGroup.has(groupTag)) {
+          realityTagsByGroup.set(groupTag, []);
+          selectorTags.push(groupTag);
         }
-        realityTags.push(tagBase);
+        realityTagsByGroup.get(groupTag)?.push(tagBase);
       } else {
         selectorTags.push(tagBase);
       }
@@ -6784,11 +6820,11 @@ export function generateSingBoxFullMulti(
         ...singBoxOutbounds(params, { ...options, tagBase, includeDirect: false }),
       );
     }
-    if (realityGroupTag) {
+    for (const [groupTag, tags] of realityTagsByGroup) {
       memberOutbounds.push({
         type: 'urltest',
-        tag: realityGroupTag,
-        outbounds: realityTags,
+        tag: groupTag,
+        outbounds: tags,
         url: 'https://www.gstatic.com/generate_204',
         interval: '3m',
         tolerance: 50,
@@ -6994,11 +7030,11 @@ export function generateClashMulti(
     const label = protocolLabel(item.protocol);
     const sniList = proto !== 'anytls' ? [item.sni || ''] : effectiveSniList(item);
     const realityCount = list.filter((x) => normalizeProtocol(x.protocol) === 'vless').length;
-    const baseName = !multi
+    const baseName = (!multi
       ? item.remark
       : isVless && realityCount > 1
         ? `${item.remark} · ${label} · ${effectiveSni(item.sni || DEFAULT_REALITY_SNI)}`
-        : `${item.remark} · ${label}`;
+        : `${item.remark} · ${label}`) + (item.locationLabel && !item.remark.endsWith(item.locationLabel) ? ` · ${item.locationLabel}` : '');
     const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
     for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
     if (isHy2) {
@@ -7913,6 +7949,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           : undefined,
       extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
       outboundId: v.outboundId,
+      locationTwin: raw.locationTwin === true ? true : undefined,
       deviceLimit: v.deviceLimit || undefined,
       seenIps: normalizeSeenIps(raw.seenIps).length ? normalizeSeenIps(raw.seenIps) : undefined,
       lastDeviceWarnAt: typeof raw.lastDeviceWarnAt === 'string' && Number.isFinite(new Date(raw.lastDeviceWarnAt).getTime()) ? raw.lastDeviceWarnAt : null,

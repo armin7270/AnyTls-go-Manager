@@ -163,6 +163,10 @@ import {
   isOutboundRoutingActive,
   outboundSettingsForConfig,
   isLocationOutboundType,
+  ALL_CONFIG_PROTOCOLS,
+  supportsLocationEgress,
+  locationOutboundLabel,
+  DIRECT_OUTBOUND_ID,
   validateExternalSubUrl,
   pickLatestPanelVersion,
   panelVersionCheckUrls,
@@ -5406,6 +5410,78 @@ async function startServer() {
     return created;
   };
 
+
+  // Location rotation + All protocols (1.2.22): beside the direct entry
+  // of every supported protocol, a twin inbound egresses via one chosen
+  // Tor/Psiphon location, so the subscription carries Direct + location
+  // side by side and the user picks/rotates in the client. Engines that
+  // cannot egress via a location (single AnyTLS, SSH, kernel WG/AWG)
+  // honestly stay direct-only.
+  const locationOutbounds = () =>
+    normalizeOutboundSettings(appData.outboundSettings).outbounds
+      .filter((o) => o.enabled && isLocationOutboundType(o.type));
+  const resolveLocationRotationId = (body: any): { id?: string; error?: string } => {
+    const wanted = typeof body?.locationRotationOutboundId === 'string' && body.locationRotationOutboundId
+      ? body.locationRotationOutboundId
+      : body?.locationRotation === true
+        ? locationOutbounds()[0]?.id
+        : undefined;
+    if (!wanted) return {};
+    const target = locationOutbounds().find((o) => o.id === wanted);
+    if (!target) return { error: 'Chosen location outbound does not exist, is disabled, or is not Tor/Psiphon' };
+    return { id: target.id };
+  };
+  const freePortForProtocol = (protocol: ConfigProtocol): number => {
+    let port = 20000;
+    while (port < 65436 && portConflict(port, undefined, protocol, protocol === 'hysteria2' ? port + 99 : undefined)) port += 100;
+    return port;
+  };
+  const defaultSniFor = (protocol: ConfigProtocol): string =>
+    protocol === 'anytls'
+      ? normalizeTlsCenter(appData.tlsCenter, appData.configs).anytlsSnis[0] || DEFAULT_SNI
+      : protocol === 'vless' || protocol === 'shadowtls'
+        ? normalizeTlsCenter(appData.tlsCenter, appData.configs).realityDests[0] || DEFAULT_REALITY_SNI
+        : '';
+  const createLocationTwin = async (base: StoredConfig, outboundId: string): Promise<StoredConfig | null> => {
+    const protocol = normalizeProtocol(base.protocol);
+    if (!supportsLocationEgress(protocol) || base.locationTwin) return null;
+    const members = groupMembers(appData.configs, base);
+    if (members.some((m) => normalizeProtocol(m.protocol) === protocol && m.locationTwin && m.outboundId === outboundId)) return null;
+    const port = freePortForProtocol(protocol);
+    const validated = validateConfigInput({
+      remark: base.remark, protocol, port,
+      password: base.password,
+      sni: base.sni || defaultSniFor(protocol),
+      sniList: base.sni ? [base.sni] : [],
+      tlsSource: base.tlsSource,
+      trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
+      notes: base.notes, tags: base.tags, insecure: base.insecure,
+      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse,
+      trafficResetDays: base.trafficResetDays, deviceLimit: base.deviceLimit,
+      outboundId,
+      obfsEnabled: protocol === 'hysteria2' ? Boolean(base.obfsPassword) : undefined,
+      obfsPassword: protocol === 'hysteria2' ? base.obfsPassword : undefined,
+      portHopping: protocol === 'hysteria2' ? Boolean(base.portRangeEnd) : undefined,
+      portRangeEnd: protocol === 'hysteria2' && base.portRangeEnd ? port + 99 : undefined,
+      hopIntervalSec: base.hopIntervalSec,
+      tuicCongestion: base.tuicCongestion,
+    });
+    if (!validated.ok) return null;
+    if (portConflict(validated.value.port, undefined, protocol, validated.value.portRangeEnd)) return null;
+    const groupId = base.groupId || base.id;
+    base.groupId = groupId;
+    const twin = createStoredConfig(validated, groupId);
+    twin.locationTwin = true;
+    twin.subToken = base.subToken;
+    twin.expireAt = base.expireAt;
+    appData.configs.unshift(twin);
+    addAudit(appData, 'config.location-twin', `${twin.remark} +${protocol} location twin port ${twin.port} via ${outboundId}`);
+    saveData(appData);
+    await nftAddConfigRules(twin.port, protocol, twin.portRangeEnd);
+    await startAnyTlsServer(twin, 'location rotation twin');
+    return twin;
+  };
+
   // Shared by the admin panel and the token API (1.2.6) so both paths
   // create users with identical validation, grouping and process start.
   // actorLabel is '' from the panel, ' via API token "name"' from the API.
@@ -5414,6 +5490,68 @@ async function startServer() {
     actorLabel: string,
   ): Promise<{ status: number; payload: any; config?: StoredConfig; siblings?: StoredConfig[] }> => {
     const body = rawBody || {};
+    // All protocols (1.2.22): build every protocol for one user in one
+    // go, each on its own free port with generated credentials, all in
+    // the same profile/subscription. With location rotation each
+    // supported protocol also gets its Tor/Psiphon twin beside direct.
+    if (body.protocol === 'all') {
+      const rotation = resolveLocationRotationId(body);
+      if (rotation.error) return { status: 400, payload: { error: rotation.error, field: 'locationRotationOutboundId' } };
+      const created: StoredConfig[] = [];
+      const skipped: Array<{ protocol: string; reason: string }> = [];
+      const existingDirect = new Set(
+        appData.configs
+          .filter((c) => c.remark.trim().toLowerCase() === String(body.remark || '').trim().toLowerCase() && !c.locationTwin)
+          .map((c) => normalizeProtocol(c.protocol)),
+      );
+      for (const protocol of ALL_CONFIG_PROTOCOLS) {
+        if (existingDirect.has(protocol)) {
+          // Still top up its location twin when rotation is on.
+          if (rotation.id) {
+            const base = appData.configs.find((c) => c.remark.trim().toLowerCase() === String(body.remark || '').trim().toLowerCase() && !c.locationTwin && normalizeProtocol(c.protocol) === protocol);
+            const twin = base ? await createLocationTwin(base, rotation.id) : null;
+            if (twin) created.push(twin);
+          }
+          continue;
+        }
+        const result = await createConfigFromBody({
+          ...body,
+          protocol,
+          port: kernelKindOf(protocol) ? 0 : freePortForProtocol(protocol),
+          password: '',
+          sni: defaultSniFor(protocol),
+          sniList: defaultSniFor(protocol) ? [defaultSniFor(protocol)] : [],
+          tlsSource: body.tlsSource,
+          obfsEnabled: protocol === 'hysteria2' ? true : undefined,
+          obfsPassword: undefined,
+          portHopping: protocol === 'hysteria2' ? true : undefined,
+          portRangeEnd: undefined,
+          wgAddress: undefined,
+          awgAddress: undefined,
+          sharedInboundId: undefined,
+          outboundId: rotation.id ? DIRECT_OUTBOUND_ID : body.outboundId,
+          locationRotationOutboundId: rotation.id,
+          locationRotation: undefined,
+        }, actorLabel);
+        if (result.config) created.push(result.config, ...(result.siblings || []));
+        else skipped.push({ protocol, reason: String(result.payload?.error || 'create failed') });
+      }
+      if (!created.length) {
+        return { status: 400, payload: { error: 'No protocol could be created', skipped } };
+      }
+      addAudit(appData, 'config.create-all', `${created[0].remark} all protocols x${created.length}${rotation.id ? ' +location twins' : ''}${actorLabel}`);
+      saveData(appData);
+      return {
+        status: 201,
+        payload: { success: true, config: toAdminConfig(created[0]), created: created.map(toAdminConfig), skipped },
+        config: created[0],
+        siblings: created.slice(1),
+      };
+    }
+    const rotation = resolveLocationRotationId(body);
+    if (rotation.error) return { status: 400, payload: { error: rotation.error, field: 'locationRotationOutboundId' } };
+    // Rotation means Direct beside location: the main entry is direct.
+    if (rotation.id) body.outboundId = DIRECT_OUTBOUND_ID;
     // Shared inbound join (1.2.4): protocol/port/server settings come
     // from the target inbound; the new user keeps own credential,
     // limit, expiry and subscription.
@@ -5523,6 +5661,10 @@ async function startServer() {
       siblings = await createRealitySiblings(config, (config.sniList as string[]).slice(1));
       config.sniList = [config.sni];
       saveData(appData);
+    }
+    if (rotation.id) {
+      const twin = await createLocationTwin(config, rotation.id);
+      if (twin) siblings = [...siblings, twin];
     }
     return {
       status: 201,
@@ -6088,7 +6230,49 @@ async function startServer() {
       return;
     }
     const body = req.body || {};
-    const existingProtocols = new Set(groupMembers(appData.configs, base).map((m) => normalizeProtocol(m.protocol)));
+    // All missing protocols + location twins (1.2.22): one tap completes
+    // the profile; every supported protocol gets Direct + location.
+    if (body.protocol === 'all') {
+      const rotation = resolveLocationRotationId(
+        body.locationRotation === false ? body : { ...body, locationRotation: true },
+      );
+      if (rotation.error) {
+        res.status(400).json({ error: rotation.error, field: 'locationRotationOutboundId' });
+        return;
+      }
+      const members = groupMembers(appData.configs, base);
+      const haveDirect = new Set(members.filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)));
+      const created: StoredConfig[] = [];
+      for (const protocol of ALL_CONFIG_PROTOCOLS) {
+        if (haveDirect.has(protocol)) continue;
+        const result = await createConfigFromBody({
+          remark: base.remark, protocol,
+          port: kernelKindOf(protocol) ? 0 : freePortForProtocol(protocol),
+          password: '', sni: defaultSniFor(protocol),
+          sniList: defaultSniFor(protocol) ? [defaultSniFor(protocol)] : [],
+          trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
+          notes: base.notes, tags: base.tags, insecure: true,
+          userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse,
+          trafficResetDays: base.trafficResetDays, deviceLimit: base.deviceLimit,
+          groupId: base.groupId || base.id,
+          outboundId: rotation.id ? DIRECT_OUTBOUND_ID : base.outboundId,
+          locationRotationOutboundId: rotation.id,
+          obfsEnabled: protocol === 'hysteria2' ? true : undefined,
+          portHopping: protocol === 'hysteria2' ? true : undefined,
+        }, '');
+        if (result.config) created.push(result.config, ...(result.siblings || []));
+      }
+      if (rotation.id) {
+        for (const member of groupMembers(appData.configs, base).filter((m) => !m.locationTwin)) {
+          const twin = await createLocationTwin(member, rotation.id);
+          if (twin) created.push(twin);
+        }
+      }
+      addAudit(appData, 'config.add-protocol', `${base.remark} +all x${created.length} (group)`);
+      res.json({ success: true, created: created.map(toAdminConfig), group: groupMembers(appData.configs, base).map(toAdminConfig) });
+      return;
+    }
+    const existingProtocols = new Set(groupMembers(appData.configs, base).filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)));
     const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'wireguard', 'amneziawg'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
       ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg'].includes(body.protocol) ? body.protocol : other;
@@ -6187,7 +6371,11 @@ async function startServer() {
     saveData(appData);
     await nftAddConfigRules(config.port, protocol, config.portRangeEnd);
     await startAnyTlsServer(config, 'second protocol added');
-    res.json({ success: true, config: toAdminConfig(config), group: groupMembers(appData.configs, config).map(toAdminConfig) });
+    const rotation = resolveLocationRotationId(
+      body.locationRotation === false ? body : { ...body, locationRotation: true },
+    );
+    const twin = rotation.id ? await createLocationTwin(config, rotation.id) : null;
+    res.json({ success: true, config: toAdminConfig(config), ...(twin ? { locationTwin: toAdminConfig(twin) } : {}), group: groupMembers(appData.configs, config).map(toAdminConfig) });
   });
 
   // Bulk create must be registered before /api/configs/:id routes.
@@ -7005,7 +7193,21 @@ async function startServer() {
       const tls = isTlsSourceProtocol(m.protocol)
         ? resolveTlsLinkParams(serverCfg, appData.ssl, host)
         : null;
+      // Location rotation labels (1.2.22): twin entries carry their
+      // Tor/Psiphon location; the direct sibling is labelled Direct so
+      // the user can tell/rotate them apart in the client.
+      const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds
+        .find((o) => o.id === (m.outboundId || ''));
+      const hasTwinSibling = emitMembers.some(
+        (x) => x.locationTwin && normalizeProtocol(x.protocol) === normalizeProtocol(m.protocol),
+      );
+      const locationLabel = outboundDef && isLocationOutboundType(outboundDef.type)
+        ? locationOutboundLabel(outboundDef)
+        : hasTwinSibling && !m.locationTwin
+          ? 'Direct'
+          : undefined;
       return {
+      locationLabel,
       host,
       extraHosts: m.extraHosts,
       protocol: normalizeProtocol(m.protocol),
@@ -7014,7 +7216,7 @@ async function startServer() {
       sni: tls ? tls.serverName : primary.sni,
       sniList: primary.sniList,
       insecure: tls ? tls.certMode === 'pinSHA256' : m.insecure,
-      remark: m.remark,
+      remark: locationLabel ? `${m.remark} · ${locationLabel}` : m.remark,
       tlsSource: tls ? tls.tlsSource : undefined,
       certPinSha256: tls ? tls.certPinSha256 : primary.certPinSha256,
       obfsPassword: primary.obfsPassword,

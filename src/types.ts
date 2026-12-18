@@ -239,6 +239,7 @@ export interface AnyTlsConfig {
   externalSubs?: ExternalSubInfo[];
   sharedInbound?: SharedInboundInfo | null;
   outboundId?: string;
+  locationTwin?: boolean;
   /** Device limit (1.2.14): 0 = unlimited, warning-only. */
   deviceLimit?: number;
   recentIpCount?: number;
@@ -449,7 +450,7 @@ export interface ConfigsResponse {
 
 export interface ConfigPayload {
   remark: string;
-  protocol: ConfigProtocol;
+  protocol: ConfigProtocol | 'all';
   port: number;
   password: string;
   sni: string;
@@ -478,6 +479,7 @@ export interface ConfigPayload {
   externalSubs?: Array<{ name: string; url: string; enabled: boolean }>;
   sharedInboundId?: string;
   outboundId?: string;
+  locationRotationOutboundId?: string;
   deviceLimit?: number;
 }
 
