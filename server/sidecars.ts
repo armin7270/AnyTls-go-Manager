@@ -332,14 +332,8 @@ export class LocationSidecars {
       };
       return;
     }
-    if (def.type === 'psiphon' && !settings.psiphonBaseConfig) {
-      st.status = {
-        state: 'down',
-        reason: 'Psiphon base config is required: paste a psiphon.config in the outbound settings first',
-        lastCheckAt: new Date().toISOString(),
-      };
-      return;
-    }
+    // Psiphon needs no pasted base config: buildPsiphonConfig
+    // supplies the built-in automatic one when none is stored.
     const localPort = def.localPort as number;
     const torIds = def.type === 'tor' && typeof process.getuid === 'function' && process.getuid() === 0
       ? debianTorIds() : null;
@@ -401,7 +395,7 @@ export class LocationSidecars {
         }
       } else {
         const cfg = buildPsiphonConfig(
-          settings.psiphonBaseConfig as string, def.country || 'US', localPort, dir,
+          settings.psiphonBaseConfig, def.country || 'US', localPort, dir,
         );
         if (!cfg) {
           st.status = { state: 'down', reason: 'Psiphon base config is not valid JSON', lastCheckAt: new Date().toISOString() };
