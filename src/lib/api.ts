@@ -18,6 +18,8 @@ import type {
   SslStatusResponse,
   TlsCenter,
   TlsCenterView,
+  OutboundView,
+  OutboundSettingsPayload,
   SettingsUpdatePayload,
   SettingsUpdateResponse,
   SubInfo,
@@ -292,6 +294,17 @@ export const api = {
 
   async updateTlsCenter(payload: TlsCenter): Promise<TlsCenterView> {
     return apiRequest<TlsCenterView>('/api/tls-center', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getOutbounds(): Promise<OutboundView> {
+    return apiRequest<OutboundView>('/api/outbounds');
+  },
+
+  async updateOutbounds(payload: OutboundSettingsPayload): Promise<OutboundView> {
+    return apiRequest<OutboundView>('/api/outbounds', {
       method: 'PUT',
       body: JSON.stringify(payload),
     });

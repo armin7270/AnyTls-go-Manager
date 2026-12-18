@@ -150,6 +150,14 @@ import {
   effectiveClientPassword,
   expandLinkParamsHosts,
   parseExternalSubscription,
+  normalizeOutboundSettings,
+  validateOutboundSettingsInput,
+  buildOutboundView,
+  defaultOutboundSettings,
+  outboundSecrets,
+  outboundSummary,
+  outboundEngineSupport,
+  isOutboundRoutingActive,
   validateExternalSubUrl,
   pickLatestPanelVersion,
   panelVersionCheckUrls,
@@ -315,8 +323,9 @@ function freshData(): AppData {
     settings: { firewallAuto: false, trafficAccounting: true },
     configs: [],
     tlsCenter: defaultTlsCenter(),
+    outboundSettings: defaultOutboundSettings(),
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds'],
   };
 }
 
@@ -569,6 +578,22 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.tls-center-migrated', 'TLS center seeded from presets and in-use SNI/destinations');
     }
   }
+  // 1.2.5 outbound/routing migration (safe, behaviour-preserving): data
+  // written before chained/WARP outbounds existed gets the direct-only
+  // default, so every existing profile keeps egressing exactly as before.
+  {
+    const normalized = normalizeOutboundSettings(d.outboundSettings);
+    if (JSON.stringify(d.outboundSettings || null) !== JSON.stringify(normalized)) {
+      d.outboundSettings = normalized;
+      changed = true;
+    }
+    if (!d.migrations.includes('1.2.5-outbounds')) {
+      d.migrations.push('1.2.5-outbounds');
+      changed = true;
+      console.warn('[Panel] Migration 1.2.5: outbound settings seeded (direct default, no routing rules).');
+      addAudit(data, 'panel.outbounds-migrated', 'Outbound settings seeded: direct default, no rules');
+    }
+  }
   return changed;
 }
 
@@ -655,6 +680,7 @@ function knownSecrets(): string[] {
     if (cfg.sharedServerKey) secrets.push(cfg.sharedServerKey);
     for (const sub of cfg.externalSubs || []) if (sub.url) secrets.push(sub.url);
   }
+  secrets.push(...outboundSecrets(appData.outboundSettings));
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   try {
     for (const token of sessions.keys()) secrets.push(token);
@@ -1363,6 +1389,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         yamlPath,
         buildHysteria2ServerYaml({
           port: config.port, password: config.password, certFile, keyFile, obfsPassword: config.obfsPassword,
+          outboundSettings: appData.outboundSettings,
           users: shared ? liveMembers.map((m) => ({ username: inboundUsernameOf(m), password: m.password })) : undefined,
         }),
         { mode: 0o600 },
@@ -1400,6 +1427,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         uuids: liveMembers.map((m) => m.password), sni: config.sni,
         privateKey: config.realityPrivateKey, shortId: config.realityShortId,
         wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
+        outboundSettings: appData.outboundSettings,
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
       addProcessLog(config.id, `Starting Xray ${protocol} on TCP ${config.port}${protocol === 'vless' ? ` dest=${config.sni}:443` : ''}`);
@@ -1469,6 +1497,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         users: liveMembers.map((m) => ({ name: m.id, password: m.password, uuid: m.tuicUuid })),
         serverKey: shared && protocol === 'ss2022' ? config.sharedServerKey : undefined,
         uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion), shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort, handshakeServer: config.sni,
+        outboundSettings: appData.outboundSettings,
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
       addProcessLog(config.id, `Starting sing-box ${protocol} on ${config.port}${protocol === 'trojan' ? ` sni=${serverName}` : protocol === 'tuic' ? `/udp sni=${serverName} alpn=h3 congestion=${normalizeTuicCongestion(config.tuicCongestion)}` : protocol === 'shadowtls' ? ` handshake=${config.sni} version=3` : ' tcp+udp'}`);
@@ -1491,6 +1520,16 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on ${isUdpProtocol(protocol) ? 'UDP' : '0.0.0.0'}:${config.port}`);
     setConfigProcessError(config.id, '');
 
+    if (isOutboundRoutingActive(appData.outboundSettings)) {
+      const support = outboundEngineSupport(protocol, shared);
+      addProcessLog(
+        config.id,
+        support.directOnly
+          ? `Outbound routing is configured (${outboundSummary(appData.outboundSettings)}), but ${protocol} on ${support.engine} has no outbound support and stays direct`
+          : `Outbound routing applied on ${support.engine}: ${outboundSummary(appData.outboundSettings)}${support.warp ? '' : ' (WARP/protocol rules do not apply on this engine)'}`,
+      );
+    }
+
     setTimeout(async () => {
       const check = await checkPortListening(config.port, protocol);
       if (check.isListening) {
@@ -1506,7 +1545,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     const ingestCoreOutput = (data: Buffer, fallback: LogLevel) => {
       for (const rawLine of data.toString().split(/\r?\n/)) {
         let msg = stripAnsi(rawLine).trim();
-        for (const secret of [config.password, config.obfsPassword || '', config.realityPrivateKey || '', config.tuicUuid || '', config.shadowtlsInnerKey || '', config.sharedServerKey || '', ...members.flatMap((m) => [m.password, m.tuicUuid || ''])]) {
+        for (const secret of [config.password, config.obfsPassword || '', config.realityPrivateKey || '', config.tuicUuid || '', config.shadowtlsInnerKey || '', config.sharedServerKey || '', ...outboundSecrets(appData.outboundSettings), ...members.flatMap((m) => [m.password, m.tuicUuid || ''])]) {
           msg = maskSecret(msg, secret);
         }
         if (!msg) continue;
@@ -2474,7 +2513,7 @@ function fetchExternalOnce(url: URL, pinned: { address: string; family: number }
         method: 'GET',
         headers: {
           Accept: 'text/plain, application/json, text/yaml, */*',
-          'User-Agent': 'TipsTopNetwork-TipUI/1.2.4',
+          'User-Agent': `TipsTopNetwork-TipUI/${PANEL_VERSION}`,
           'Cache-Control': 'no-cache',
         },
         // Pin to the validated address; hostname stays for Host/SNI.
@@ -3829,6 +3868,46 @@ async function startServer() {
         configs: appData.configs,
       }),
     );
+  });
+
+  // Outbounds + routing (1.2.5): chained SOCKS/HTTP, WARP/WireGuard and
+  // domain/IP/protocol rules. Secrets are write-only (masked view out,
+  // empty secret keeps the stored value). Saving restarts only the
+  // engines that actually apply outbound settings.
+  api.get('/outbounds', requireAuth, (_req: Request, res: Response) => {
+    res.json(buildOutboundView(appData.outboundSettings));
+  });
+
+  api.put('/outbounds', requireAuth, async (req: Request, res: Response) => {
+    const validated = validateOutboundSettingsInput(req.body || {}, appData.outboundSettings);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const before = JSON.stringify(normalizeOutboundSettings(appData.outboundSettings));
+    const after = JSON.stringify(validated.value);
+    appData.outboundSettings = validated.value;
+    addAudit(
+      appData,
+      'outbounds.update',
+      `${outboundSummary(validated.value)} outbounds=${validated.value.outbounds.length}`,
+    );
+    saveData(appData);
+    let restarted = 0;
+    if (before !== after) {
+      const primaries = new Map<string, StoredConfig>();
+      for (const cfg of appData.configs) {
+        const primary = inboundPrimary(cfg);
+        primaries.set(primary.id, primary);
+      }
+      for (const primary of primaries.values()) {
+        const support = outboundEngineSupport(primary.protocol, sharedInbound(primary));
+        if (support.directOnly) continue;
+        if (!activeProcesses.has(primary.id)) continue;
+        if (await startAnyTlsServer(primary, 'outbound settings changed')) restarted++;
+      }
+    }
+    res.json({ ...buildOutboundView(appData.outboundSettings), restarted });
   });
 
   api.get('/configs', requireAuth, async (_req: Request, res: Response) => {

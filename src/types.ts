@@ -48,6 +48,72 @@ export interface TlsCenterView {
   selections: TlsSelection[];
 }
 
+// Outbounds + routing (1.2.5). Secrets are write-only: the API returns
+// hasPassword/hasPrivateKey instead of values; sending an empty secret
+// keeps the stored one.
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp';
+export type RoutingProtocol =
+  | 'http' | 'tls' | 'quic' | 'dns' | 'bittorrent' | 'ssh' | 'rdp' | 'ntp' | 'stun';
+
+export interface OutboundEntry {
+  id: string;
+  name: string;
+  type: OutboundType;
+  enabled: boolean;
+  host?: string;
+  port?: number;
+  username?: string;
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  peerPublicKey?: string;
+  endpointHost?: string;
+  endpointPort?: number;
+  localAddress?: string;
+  localAddress6?: string;
+  reserved?: number[];
+  mtu?: number;
+}
+
+export interface RoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  outboundId: string;
+  domains: string[];
+  ips: string[];
+  protocols: RoutingProtocol[];
+  network: 'any' | 'tcp' | 'udp';
+}
+
+export interface OutboundEngineSupport {
+  protocol: ConfigProtocol;
+  shared: boolean;
+  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd';
+  chain: boolean;
+  warp: boolean;
+  domainRouting: boolean;
+  ipRouting: boolean;
+  protocolRouting: RoutingProtocol[];
+  networkRouting: boolean;
+  directOnly: boolean;
+}
+
+export interface OutboundView {
+  outbounds: OutboundEntry[];
+  defaultOutboundId: string;
+  rules: RoutingRule[];
+  engines: OutboundEngineSupport[];
+  routingActive: boolean;
+  restarted?: number;
+}
+
+/** Payload for PUT /api/outbounds (secrets optional/write-only). */
+export interface OutboundSettingsPayload {
+  outbounds: Array<Record<string, unknown>>;
+  defaultOutboundId: string;
+  rules: RoutingRule[];
+}
+
 export interface TrafficPoint {
   t: string;
   usedBytes: number;

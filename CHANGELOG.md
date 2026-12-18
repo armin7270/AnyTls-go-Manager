@@ -1,5 +1,42 @@
 # Changelog — تغییرات
 
+## 1.2.5 — 2026-12-18
+
+- **Outbounds + routing (roadmap step 2)**: a dedicated FA/EN panel
+  section (sidebar + mobile nav) manages server egress without touching
+  existing user profiles or subscriptions: direct, chained SOCKS5/HTTP
+  proxies, and WARP over WireGuard (private/peer keys, endpoint host and
+  port, local IPv4/IPv6 address, reserved bytes and MTU all editable;
+  bring keys from your own WARP account). Routing rules match ANY of
+  their domain suffixes, IPs/CIDRs or sniffed protocols
+  (http/tls/quic/dns/bittorrent/ssh/rdp/ntp/stun), optionally restricted
+  to TCP or UDP, tried in order, with a selectable default outbound.
+  Explicit rules are evaluated before the private-IP block; unmatched
+  private destinations stay blocked on sing-box/Xray. Secrets are
+  write-only: the API returns only hasPassword/hasPrivateKey, an empty
+  secret keeps the stored value, and logs/diagnostics mask them.
+  Saving restarts only engines that apply the settings.
+- **Honest per-engine application**, shown as a matrix in the panel:
+  sing-box (Trojan/SS2022/TUIC/ShadowTLS/shared AnyTLS) and Xray
+  (VLESS Reality/WS/gRPC/VMess) apply chain, WARP and all rules (Xray
+  sniffs http/tls/quic/bittorrent). Hysteria2 applies SOCKS/HTTP and
+  domain/IP/network ACL rules but has no WireGuard and no protocol
+  sniffing, so WARP targets fall back to direct there and the protocol
+  part of a rule does not apply. Single AnyTLS (anytls-go) and SSH
+  (sshd) have no outbound support and always stay direct. HTTP chains
+  reject UDP. With factory settings (direct default, no rules) every
+  generated core config is identical to 1.2.4; migration seeds exactly
+  that, and backups round-trip the new settings.
+- Verified locally: unit tests, lint, build, isolated panel smoke
+  (login, masked API, restart on save), and real pinned binaries
+  (sing-box 1.14.9, Xray 26.11.9, Hysteria2 v2.14.1): domain and
+  protocol rules carried real traffic through SOCKS/HTTP chains on
+  sing-box and Xray, Hysteria ACL selection was proven with
+  `hysteria acl test` and its server accepted the generated YAML, and
+  WARP/WireGuard configs (with reserved bytes) passed `sing-box check`
+  and `xray run -test`. WireGuard/QUIC traffic itself could not run in
+  the sandbox (seccomp blocks sendmsg); server/phone test still pending.
+
 ## 1.2.4 — 2026-12-18
 
 - **Shared multi-user inbound (roadmap step 1)**: join a new user to an

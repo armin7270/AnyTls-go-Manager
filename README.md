@@ -227,6 +227,46 @@ catalogs. Choices are stored in the config data and applied to the
 server config and every subscription output; migration is safe and
 leaves existing SSL and configs untouched.
 
+- **خروجی‌ها و مسیریابی (از 1.2.5):** بخش جدا در پنل (ناوبری کناری و
+  موبایل، فارسی/انگلیسی، تیره/روشن) برای خروج سرور بدون دست‌کاری
+  پروفایل و اشتراک فعلی کاربرها: خروجی مستقیم، زنجیره‌ای SOCKS5/HTTP
+  و WARP روی WireGuard با کلید خصوصی/عمومی مقصد، آدرس و پورت Endpoint
+  (پیش‌فرض `engage.cloudflareclient.com:2408`)، آدرس محلی IPv4/IPv6،
+  Reserved و MTU قابل تنظیم؛ کلیدها از حساب WARP خودت می‌آید و کلید
+  خصوصی و رمز پروکسی هیچ‌وقت به مرورگر برنمی‌گردد (خالی‌گذاشتن یعنی
+  همان قبلی بماند). قوانین مسیریابی با هرکدام از دامنه‌های پسوندی،
+  IP/CIDRها یا پروتکل‌های شناسایی‌شده
+  (http/tls/quic/dns/bittorrent/ssh/rdp/ntp/stun) می‌خورند، می‌توانند
+  به TCP یا UDP محدود شوند، به ترتیب بررسی می‌شوند و خروجی پیش‌فرض
+  قابل انتخاب است. مقصد خصوصی بدون قانون صریح بسته می‌ماند و ذخیره
+  فقط موتورهای پشتیبان را دوباره راه می‌اندازد. صادقانه در پنل:
+  sing-box (Trojan/SS2022/TUIC/ShadowTLS/AnyTLS مشترک) و Xray
+  (VLESS/WS/gRPC/VMess) همه‌چیز را اعمال می‌کنند؛ Hysteria2 زنجیره
+  SOCKS/HTTP و قانون دامنه/IP/شبکه را اعمال می‌کند ولی WireGuard و
+  شناسایی پروتکل ندارد (WARP روی آن مستقیم می‌شود)؛ AnyTLS تکی و SSH
+  همیشه مستقیم می‌مانند و زنجیره HTTP ترافیک UDP را رد می‌کند. با
+  تنظیم کارخانه (پیش‌فرض مستقیم، بدون قانون) کانفیگ هسته‌ها دقیقاً
+  مثل 1.2.4 است.
+
+**Outbounds & routing (since 1.2.5):** a dedicated FA/EN panel section
+(sidebar + mobile nav, dark/light) for server egress without touching
+existing profiles or subscriptions: direct, chained SOCKS5/HTTP, and
+WARP over WireGuard with editable private/peer keys, endpoint host and
+port (default `engage.cloudflareclient.com:2408`), local IPv4/IPv6
+address, reserved bytes and MTU; keys come from your own WARP account
+and secrets are write-only (empty keeps the stored value). Rules match
+ANY of their domain suffixes, IPs/CIDRs or sniffed protocols
+(http/tls/quic/dns/bittorrent/ssh/rdp/ntp/stun), can be restricted to
+TCP or UDP, are tried in order, and fall through to a selectable
+default outbound. Private destinations stay blocked unless a rule
+explicitly routes them; saving restarts only supporting engines.
+Honestly shown in the panel: sing-box (Trojan/SS2022/TUIC/ShadowTLS/
+shared AnyTLS) and Xray (VLESS/WS/gRPC/VMess) apply everything;
+Hysteria2 applies SOCKS/HTTP and domain/IP/network rules but has no
+WireGuard or protocol sniffing (WARP falls back to direct there);
+single AnyTLS and SSH always stay direct; HTTP chains reject UDP.
+With factory settings the generated core configs are identical to 1.2.4.
+
 In the panel (Settings → Domain & HTTPS) or the `tip-ui` menu (option 20),
 enter your domain to serve the panel x-ui style at
 `https://your-domain:panel-port/secret-path`; the bare domain never opens

@@ -14,6 +14,8 @@ import QRCode from 'qrcode';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CalendarClock,
   Check,
   Copy,
@@ -41,6 +43,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  Route,
   ScrollText,
   Search,
   Server,
@@ -70,6 +73,11 @@ import type {
   SslStatusResponse,
   TlsCenter,
   TlsCenterView,
+  OutboundEntry,
+  OutboundType,
+  OutboundView,
+  RoutingProtocol,
+  RoutingRule,
   TlsSource,
   TuicCongestion,
   SubInfo,
@@ -4350,6 +4358,525 @@ function TlsCenterSection({ onOpenSettings }: { onOpenSettings: () => void }) {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Outbounds + routing (1.2.5): chained SOCKS/HTTP, WARP/WireGuard,   */
+/* domain/IP/protocol rules, default outbound, honest engine matrix.  */
+/* Secrets are write-only: empty keeps the stored value.              */
+/* ------------------------------------------------------------------ */
+
+interface OutboundDraft extends OutboundEntry {
+  password: string;
+  privateKey: string;
+  reservedText: string;
+}
+interface RoutingRuleDraft extends RoutingRule {
+  domainsText: string;
+  ipsText: string;
+}
+
+const ROUTING_PROTOCOL_OPTIONS: RoutingProtocol[] = [
+  'http', 'tls', 'quic', 'dns', 'bittorrent', 'ssh', 'rdp', 'ntp', 'stun',
+];
+
+function OutboundsSection() {
+  const { t, lang, toast } = useUi();
+  const [view, setView] = useState<OutboundView | null>(null);
+  const [outbounds, setOutbounds] = useState<OutboundDraft[]>([]);
+  const [defaultId, setDefaultId] = useState('direct');
+  const [rules, setRules] = useState<RoutingRuleDraft[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const apply = useCallback((next: OutboundView) => {
+    setView(next);
+    setOutbounds(
+      next.outbounds.map((o) => ({
+        ...o,
+        password: '',
+        privateKey: '',
+        reservedText: o.reserved ? o.reserved.join(',') : '',
+      })),
+    );
+    setDefaultId(next.defaultOutboundId);
+    setRules(
+      next.rules.map((r) => ({
+        ...r,
+        domainsText: r.domains.join('\n'),
+        ipsText: r.ips.join('\n'),
+      })),
+    );
+  }, []);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      apply(await api.getOutbounds());
+      setError('');
+    } catch (err) {
+      setError(errorMessage(err, t) || t('obLoadFailed'));
+    } finally {
+      setBusy(false);
+    }
+  }, [apply, t]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const payload = useCallback(() => ({
+    outbounds: outbounds.map((o) => ({
+      id: o.id,
+      name: o.type === 'direct' ? 'Direct' : o.name,
+      type: o.type,
+      enabled: o.type === 'direct' ? true : o.enabled,
+      host: o.host || '',
+      port: o.port || '',
+      username: o.username || '',
+      password: o.password,
+      privateKey: o.privateKey,
+      peerPublicKey: o.peerPublicKey || '',
+      endpointHost: o.endpointHost || '',
+      endpointPort: o.endpointPort || '',
+      localAddress: o.localAddress || '',
+      localAddress6: o.localAddress6 || '',
+      reserved: o.reservedText.trim(),
+      mtu: o.mtu || '',
+    })),
+    defaultOutboundId: defaultId,
+    rules: rules.map((r) => ({
+      id: r.id,
+      name: r.name,
+      enabled: r.enabled,
+      outboundId: r.outboundId,
+      domains: r.domainsText.split(/[\n,]/).map((d) => d.trim()).filter(Boolean),
+      ips: r.ipsText.split(/[\n,]/).map((d) => d.trim()).filter(Boolean),
+      protocols: r.protocols,
+      network: r.network,
+    })),
+  }), [outbounds, defaultId, rules]);
+
+  const dirty = useMemo(() => {
+    if (!view) return false;
+    const current = JSON.stringify(payload());
+    const saved = JSON.stringify({
+      outbounds: view.outbounds.map((o) => ({
+        id: o.id, name: o.type === 'direct' ? 'Direct' : o.name, type: o.type,
+        enabled: o.type === 'direct' ? true : o.enabled,
+        host: o.host || '', port: o.port || '', username: o.username || '',
+        password: '', privateKey: '',
+        peerPublicKey: o.peerPublicKey || '', endpointHost: o.endpointHost || '',
+        endpointPort: o.endpointPort || '', localAddress: o.localAddress || '',
+        localAddress6: o.localAddress6 || '',
+        reserved: o.reserved ? o.reserved.join(',') : '', mtu: o.mtu || '',
+      })),
+      defaultOutboundId: view.defaultOutboundId,
+      rules: view.rules,
+    });
+    return current !== saved;
+  }, [view, payload]);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const next = await api.updateOutbounds(payload());
+      apply(next);
+      toast(t('obSaved', { count: formatNumber(next.restarted || 0, lang) }));
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const patchOutbound = (id: string, patch: Partial<OutboundDraft>) =>
+    setOutbounds((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  const patchRule = (id: string, patch: Partial<RoutingRuleDraft>) =>
+    setRules((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+
+  const addOutbound = (type: 'socks' | 'http' | 'warp') => {
+    const id = 'ob-' + Math.random().toString(36).slice(2, 10);
+    const base: OutboundDraft = {
+      id, name: '', type, enabled: true, hasPassword: false, hasPrivateKey: false,
+      password: '', privateKey: '', reservedText: '',
+    };
+    if (type === 'warp') {
+      Object.assign(base, {
+        name: 'WARP', endpointHost: 'engage.cloudflareclient.com', endpointPort: 2408,
+        localAddress: '172.16.0.2/32', mtu: 1280,
+      });
+    } else {
+      Object.assign(base, { name: type === 'socks' ? 'SOCKS' : 'HTTP', host: '', port: type === 'socks' ? 1080 : 8080 });
+    }
+    setOutbounds((prev) => [...prev, base]);
+  };
+
+  const removeOutbound = (id: string) => {
+    if (defaultId === id || rules.some((r) => r.outboundId === id)) {
+      toast(t('obDeleteInUse'), 'error');
+      return;
+    }
+    setOutbounds((prev) => prev.filter((o) => o.id !== id));
+  };
+
+  const addRule = () => {
+    setRules((prev) => [
+      ...prev,
+      {
+        id: 'rule-' + Math.random().toString(36).slice(2, 10),
+        name: '', enabled: true, outboundId: defaultId,
+        domains: [], ips: [], protocols: [], network: 'any',
+        domainsText: '', ipsText: '',
+      },
+    ]);
+  };
+
+  const moveRule = (index: number, delta: number) => {
+    setRules((prev) => {
+      const next = [...prev];
+      const target = index + delta;
+      if (target < 0 || target >= next.length) return prev;
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  const typeLabel = (type: OutboundType) =>
+    type === 'direct' ? t('obTypeDirect')
+      : type === 'socks' ? t('obTypeSocks')
+        : type === 'http' ? t('obTypeHttp')
+          : t('obTypeWarp');
+  const outboundName = (o: OutboundDraft) => (o.type === 'direct' ? t('obDirectName') : o.name || typeLabel(o.type));
+
+  return (
+    <div className="flex flex-col gap-4 min-w-0">
+      <section className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1>{t('obTitle')}</h1>
+          <p className="subtitle">{t('obSubtitle')}</p>
+        </div>
+        <button type="button" className="btn" onClick={() => void load()} disabled={busy}>
+          <RefreshCw size={16} className={busy ? 'spin' : ''} />
+          {t('refresh')}
+        </button>
+      </section>
+
+      {error && (
+        <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--error)' }} role="alert">
+          <AlertTriangle size={18} style={{ color: 'var(--error)' }} />
+          <p className="text-sm font-semibold flex-1 min-w-0">{error}</p>
+          <button type="button" className="btn btn-sm" onClick={() => void load()}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
+
+      {!view && !error && (
+        <section className="card p-6 flex items-center gap-3">
+          <Loader2 size={18} className="spin" />
+          <span className="text-sm font-semibold">{t('loading')}</span>
+        </section>
+      )}
+
+      {view && (
+        <>
+          <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('obHint')}</p>
+
+          <section className="card p-4 flex flex-col gap-3 min-w-0">
+            <h2 className="text-base font-bold flex flex-wrap items-center gap-2 min-w-0">
+              <Route size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+              <span>{t('obList')}</span>
+              <span className="badge badge-blue mono" dir="ltr">{formatNumber(outbounds.length, lang)}</span>
+            </h2>
+            <div className="grid md:grid-cols-2 gap-3 min-w-0">
+              <Field label={t('obDefault')}>
+                <select
+                  className="input"
+                  value={defaultId}
+                  onChange={(e) => setDefaultId(e.target.value)}
+                >
+                  {outbounds.filter((o) => o.enabled).map((o) => (
+                    <option key={o.id} value={o.id}>{outboundName(o)}</option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            {outbounds.map((o) => (
+              <div
+                key={o.id}
+                className="rounded-2xl p-3 flex flex-col gap-3 min-w-0"
+                style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="badge badge-blue">{typeLabel(o.type)}</span>
+                  {defaultId === o.id && <span className="badge badge-green">{t('obDefaultBadge')}</span>}
+                  <span className="font-bold text-sm break-all min-w-0">{outboundName(o)}</span>
+                  <span className="flex-1" />
+                  {o.type !== 'direct' && (
+                    <>
+                      <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={o.enabled}
+                          onChange={(e) => {
+                            if (!e.target.checked && defaultId === o.id) setDefaultId('direct');
+                            patchOutbound(o.id, { enabled: e.target.checked });
+                          }}
+                          style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                        />
+                        {t('obEnabled')}
+                      </label>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`${t('obDelete')}: ${outboundName(o)}`}
+                        title={t('obDelete')}
+                        onClick={() => removeOutbound(o.id)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
+                {o.type !== 'direct' && (
+                  <div className="grid sm:grid-cols-2 gap-3 min-w-0">
+                    <Field label={t('obName')}>
+                      <input className="input" value={o.name} onChange={(e) => patchOutbound(o.id, { name: e.target.value })} />
+                    </Field>
+                    {(o.type === 'socks' || o.type === 'http') && (
+                      <>
+                        <Field label={t('obHost')}>
+                          <input className="input mono" dir="ltr" value={o.host || ''} onChange={(e) => patchOutbound(o.id, { host: e.target.value })} placeholder="proxy.example.com" />
+                        </Field>
+                        <Field label={t('obPort')}>
+                          <input className="input mono" dir="ltr" inputMode="numeric" value={o.port || ''} onChange={(e) => patchOutbound(o.id, { port: Number(e.target.value) || undefined })} />
+                        </Field>
+                        <Field label={t('obUsername')}>
+                          <input className="input mono" dir="ltr" autoComplete="off" value={o.username || ''} onChange={(e) => patchOutbound(o.id, { username: e.target.value })} />
+                        </Field>
+                        <Field label={t('obPassword')}>
+                          <input
+                            className="input mono" dir="ltr" type="password" autoComplete="new-password"
+                            value={o.password}
+                            placeholder={o.hasPassword ? t('obSecretKeep') : ''}
+                            onChange={(e) => patchOutbound(o.id, { password: e.target.value })}
+                          />
+                        </Field>
+                        {o.type === 'http' && (
+                          <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obHttpUdpHint')}</p>
+                        )}
+                      </>
+                    )}
+                    {o.type === 'warp' && (
+                      <>
+                        <Field label={t('obWarpPrivateKey')}>
+                          <input
+                            className="input mono" dir="ltr" type="password" autoComplete="new-password"
+                            value={o.privateKey}
+                            placeholder={o.hasPrivateKey ? t('obSecretKeep') : ''}
+                            onChange={(e) => patchOutbound(o.id, { privateKey: e.target.value })}
+                          />
+                        </Field>
+                        <Field label={t('obWarpPeerKey')}>
+                          <input className="input mono" dir="ltr" autoComplete="off" value={o.peerPublicKey || ''} onChange={(e) => patchOutbound(o.id, { peerPublicKey: e.target.value })} />
+                        </Field>
+                        <Field label={t('obWarpEndpointHost')}>
+                          <input className="input mono" dir="ltr" value={o.endpointHost || ''} onChange={(e) => patchOutbound(o.id, { endpointHost: e.target.value })} />
+                        </Field>
+                        <Field label={t('obWarpEndpointPort')}>
+                          <input className="input mono" dir="ltr" inputMode="numeric" value={o.endpointPort || ''} onChange={(e) => patchOutbound(o.id, { endpointPort: Number(e.target.value) || undefined })} />
+                        </Field>
+                        <Field label={t('obWarpLocalAddress')}>
+                          <input className="input mono" dir="ltr" value={o.localAddress || ''} onChange={(e) => patchOutbound(o.id, { localAddress: e.target.value })} placeholder="172.16.0.2/32" />
+                        </Field>
+                        <Field label={t('obWarpLocalAddress6')}>
+                          <input className="input mono" dir="ltr" value={o.localAddress6 || ''} onChange={(e) => patchOutbound(o.id, { localAddress6: e.target.value })} placeholder="2606:4700:110::2/128" />
+                        </Field>
+                        <Field label={t('obWarpReserved')}>
+                          <input className="input mono" dir="ltr" value={o.reservedText} onChange={(e) => patchOutbound(o.id, { reservedText: e.target.value })} placeholder="1,2,3" />
+                        </Field>
+                        <Field label={t('obWarpMtu')}>
+                          <input className="input mono" dir="ltr" inputMode="numeric" value={o.mtu || ''} onChange={(e) => patchOutbound(o.id, { mtu: Number(e.target.value) || undefined })} />
+                        </Field>
+                        <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obWarpHint')}</p>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('socks')}>
+                <Plus size={15} />{t('obAddSocks')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('http')}>
+                <Plus size={15} />{t('obAddHttp')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('warp')}>
+                <Plus size={15} />{t('obAddWarp')}
+              </button>
+            </div>
+          </section>
+
+          <section className="card p-4 flex flex-col gap-3 min-w-0">
+            <h2 className="text-base font-bold flex flex-wrap items-center gap-2 min-w-0">
+              <List size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+              <span>{t('obRules')}</span>
+              <span className="badge badge-blue mono" dir="ltr">{formatNumber(rules.length, lang)}</span>
+            </h2>
+            {rules.length === 0 && (
+              <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('obRulesEmpty')}</p>
+            )}
+            {rules.map((r, index) => (
+              <div
+                key={r.id}
+                className="rounded-2xl p-3 flex flex-col gap-3 min-w-0"
+                style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="badge badge-blue mono" dir="ltr">{formatNumber(index + 1, lang)}</span>
+                  <span className="font-bold text-sm break-all min-w-0">{r.name || t('obRuleName')}</span>
+                  <span className="flex-1" />
+                  <button type="button" className="icon-btn" aria-label={t('obMoveUp')} title={t('obMoveUp')} disabled={index === 0} onClick={() => moveRule(index, -1)}>
+                    <ArrowUp size={15} />
+                  </button>
+                  <button type="button" className="icon-btn" aria-label={t('obMoveDown')} title={t('obMoveDown')} disabled={index === rules.length - 1} onClick={() => moveRule(index, 1)}>
+                    <ArrowDown size={15} />
+                  </button>
+                  <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold">
+                    <input
+                      type="checkbox" checked={r.enabled}
+                      onChange={(e) => patchRule(r.id, { enabled: e.target.checked })}
+                      style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                    />
+                    {t('obEnabled')}
+                  </label>
+                  <button
+                    type="button" className="icon-btn"
+                    aria-label={`${t('obDeleteRule')}: ${r.name}`}
+                    title={t('obDeleteRule')}
+                    onClick={() => setRules((prev) => prev.filter((x) => x.id !== r.id))}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+                <div className="grid sm:grid-cols-2 gap-3 min-w-0">
+                  <Field label={t('obRuleName')}>
+                    <input className="input" value={r.name} onChange={(e) => patchRule(r.id, { name: e.target.value })} />
+                  </Field>
+                  <Field label={t('obRuleTarget')}>
+                    <select className="input" value={r.outboundId} onChange={(e) => patchRule(r.id, { outboundId: e.target.value })}>
+                      {outbounds.map((o) => (
+                        <option key={o.id} value={o.id} disabled={!o.enabled}>{outboundName(o)}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label={t('obRuleDomains')}>
+                    <textarea
+                      className="input mono" dir="ltr" rows={3} value={r.domainsText}
+                      placeholder={'example.com\n*.video.example'}
+                      onChange={(e) => patchRule(r.id, { domainsText: e.target.value })}
+                    />
+                  </Field>
+                  <Field label={t('obRuleIps')}>
+                    <textarea
+                      className="input mono" dir="ltr" rows={3} value={r.ipsText}
+                      placeholder={'203.0.113.0/24\n2001:db8::/32'}
+                      onChange={(e) => patchRule(r.id, { ipsText: e.target.value })}
+                    />
+                  </Field>
+                  <Field label={t('obRuleNetwork')}>
+                    <select
+                      className="input" value={r.network}
+                      onChange={(e) => patchRule(r.id, { network: e.target.value as RoutingRule['network'] })}
+                    >
+                      <option value="any">{t('obNetworkAny')}</option>
+                      <option value="tcp">TCP</option>
+                      <option value="udp">UDP</option>
+                    </select>
+                  </Field>
+                  <div>
+                    <span className="field-label">{t('obRuleProtocols')}</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ROUTING_PROTOCOL_OPTIONS.map((p) => {
+                        const active = r.protocols.includes(p);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            className={`badge ${active ? 'badge-blue' : ''}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              patchRule(r.id, {
+                                protocols: active
+                                  ? r.protocols.filter((x) => x !== p)
+                                  : [...r.protocols, p],
+                              })
+                            }
+                          >
+                            <span className="mono" dir="ltr">{p}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+            <div>
+              <button type="button" className="btn btn-sm" onClick={addRule}>
+                <Plus size={15} />{t('obAddRule')}
+              </button>
+            </div>
+          </section>
+
+          {dirty && (
+            <button type="button" className="btn btn-primary w-full" onClick={() => void save()} disabled={saving}>
+              {saving && <Loader2 size={16} className="spin" />}
+              {t('obSave')}
+            </button>
+          )}
+
+          <section className="card p-4 flex flex-col gap-3 min-w-0">
+            <h2 className="text-base font-bold flex items-center gap-2 min-w-0">
+              <ShieldCheck size={18} style={{ color: 'var(--accent)', flex: 'none' }} />
+              <span className="min-w-0">{t('obEngines')}</span>
+            </h2>
+            <ul className="flex flex-col gap-1.5 min-w-0">
+              {view.engines.map((e) => (
+                <li
+                  key={`${e.protocol}-${e.shared ? 'shared' : 'single'}`}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl px-3 py-2 min-w-0"
+                  style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+                >
+                  <span className={`badge proto-badge proto-${e.protocol}`}>{PROTOCOL_LABEL[e.protocol]}</span>
+                  {e.shared && <span className="badge badge-blue">{t('obEngineShared')}</span>}
+                  <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>{e.engine}</span>
+                  <span className="flex flex-wrap gap-1.5" style={{ marginInlineStart: 'auto' }}>
+                    {e.directOnly ? (
+                      <span className="badge badge-red">{t('obEngineDirectOnly')}</span>
+                    ) : (
+                      <>
+                        <span className={`badge ${e.chain ? 'badge-green' : 'badge-red'}`}>{t('obEngineChain')}</span>
+                        <span className={`badge ${e.warp ? 'badge-green' : 'badge-red'}`}>{t('obEngineWarp')}</span>
+                        <span className={`badge ${e.domainRouting && e.ipRouting ? 'badge-green' : 'badge-red'}`}>{t('obEngineDomainIp')}</span>
+                        <span className={`badge ${e.protocolRouting.length ? 'badge-green' : 'badge-red'}`}>
+                          {t('obEngineProtocol')}{e.protocolRouting.length ? `: ${e.protocolRouting.join('/')}` : ''}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('obEngineNote')}</p>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
 function LiveLogsSection() {
   const { t, lang, toast, copyText } = useUi();
   const [entries, setEntries] = useState<LiveLogEntry[]>([]);
@@ -4606,10 +5133,10 @@ function Dashboard({
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds') => {
     setNavSection(id);
-    if (id === 'logs' || id === 'tls') {
+    if (id === 'logs' || id === 'tls' || id === 'outbounds') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -4625,7 +5152,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.4';
+    : 'v1.2.5';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -4845,6 +5372,10 @@ function Dashboard({
           <span className="nav-icon"><ShieldCheck size={18} /></span>
           {t('navTls')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'outbounds' ? 'active' : ''}`} onClick={() => goSection('outbounds')}>
+          <span className="nav-icon"><Route size={18} /></span>
+          {t('navOutbounds')}
+        </button>
         <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
@@ -4941,6 +5472,8 @@ function Dashboard({
           <LiveLogsSection />
         ) : navSection === 'tls' ? (
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
+        ) : navSection === 'outbounds' ? (
+          <OutboundsSection />
         ) : (
           <>
         <section className="card page-head">
@@ -5289,6 +5822,10 @@ function Dashboard({
         <button type="button" className={navSection === 'tls' ? 'active' : ''} onClick={() => goSection('tls')}>
           <ShieldCheck size={17} />
           {t('navTls')}
+        </button>
+        <button type="button" className={navSection === 'outbounds' ? 'active' : ''} onClick={() => goSection('outbounds')}>
+          <Route size={17} />
+          {t('navOutbounds')}
         </button>
         <button type="button" onClick={() => setModal({ kind: 'settings' })}>
           <Settings size={17} />

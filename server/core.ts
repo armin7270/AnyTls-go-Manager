@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.4';
+export const PANEL_VERSION = '1.2.5';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -766,6 +766,8 @@ export interface AppData {
   ssl?: SslState;
   /** TLS center catalogs (1.2.0); missing = seeded from presets + in-use. */
   tlsCenter?: TlsCenter;
+  /** Chained/WARP outbounds + routing rules (1.2.5); missing = direct. */
+  outboundSettings?: OutboundSettings;
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -776,6 +778,814 @@ export interface AppData {
   migrations?: string[];
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Outbounds + routing (1.2.5): chained egress (SOCKS/HTTP), WARP over
+// WireGuard, and domain/IP/protocol routing rules with a default outbound.
+//
+// Semantics (same on every engine): a rule matches when ANY of its listed
+// domains (suffix match), IPs/CIDRs or sniffed protocols matches; the
+// optional network (tcp/udp) restricts every condition. Rules are tried in
+// order; the first match wins; otherwise the default outbound is used.
+// Explicit rules are evaluated before the private-IP block, so an admin can
+// deliberately route a private range through a chain; unmatched private
+// destinations stay blocked on sing-box/Xray like Xray always did.
+//
+// Engine honesty: sing-box (Trojan/SS2022/TUIC/ShadowTLS/shared AnyTLS) and
+// Xray (VLESS/WS/gRPC/VMess) apply everything, WARP included. Hysteria2
+// applies direct/SOCKS/HTTP + domain/IP/network ACL rules, but has no
+// WireGuard outbound and no protocol sniffing, so WARP targets and the
+// protocol part of a rule do not apply there. Single AnyTLS (anytls-go)
+// and SSH (sshd) have no outbound support and always egress direct.
+// With the factory settings (direct default, no rules) every generated
+// core config is byte-identical to 1.2.4.
+// ---------------------------------------------------------------------------
+
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp';
+export const DIRECT_OUTBOUND_ID = 'direct';
+export const OUTBOUNDS_MAX = 16;
+export const ROUTING_RULES_MAX = 64;
+export const ROUTING_CONDITIONS_MAX = 64;
+export const WARP_DEFAULT_ENDPOINT_PORT = 2408;
+export const WARP_DEFAULT_LOCAL_ADDRESS = '172.16.0.2/32';
+export const WARP_DEFAULT_MTU = 1280;
+
+export interface OutboundDef {
+  id: string;
+  name: string;
+  type: OutboundType;
+  enabled: boolean;
+  /** SOCKS/HTTP chain proxy address. */
+  host?: string;
+  port?: number;
+  username?: string;
+  /** Chain proxy password. Stored server-side only; never sent to the UI. */
+  password?: string;
+  /** WARP/WireGuard client private key (base64, 32 bytes). Never sent to UI. */
+  privateKey?: string;
+  /** WARP/WireGuard peer (Cloudflare) public key (base64, 32 bytes). */
+  peerPublicKey?: string;
+  endpointHost?: string;
+  endpointPort?: number;
+  /** Local WireGuard address with prefix, e.g. 172.16.0.2/32. */
+  localAddress?: string;
+  localAddress6?: string;
+  /** WARP reserved bytes (3 values 0-255), when the account provides them. */
+  reserved?: number[];
+  mtu?: number;
+}
+
+/** Sniffed application protocols a routing rule can match. */
+export type RoutingProtocol =
+  | 'http' | 'tls' | 'quic' | 'dns' | 'bittorrent' | 'ssh' | 'rdp' | 'ntp' | 'stun';
+export const ROUTING_PROTOCOLS: RoutingProtocol[] = [
+  'http', 'tls', 'quic', 'dns', 'bittorrent', 'ssh', 'rdp', 'ntp', 'stun',
+];
+
+export interface RoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  outboundId: string;
+  /** Domain suffixes (example.com also matches www.example.com). */
+  domains: string[];
+  /** IPs or CIDRs (plain IPs are stored as /32 or /128). */
+  ips: string[];
+  protocols: RoutingProtocol[];
+  network: 'any' | 'tcp' | 'udp';
+}
+
+export interface OutboundSettings {
+  outbounds: OutboundDef[];
+  defaultOutboundId: string;
+  rules: RoutingRule[];
+}
+
+export function defaultOutboundSettings(): OutboundSettings {
+  return {
+    outbounds: [{ id: DIRECT_OUTBOUND_ID, name: 'Direct', type: 'direct', enabled: true }],
+    defaultOutboundId: DIRECT_OUTBOUND_ID,
+    rules: [],
+  };
+}
+
+/** WireGuard key check: base64 of exactly 32 bytes. */
+export function isValidWireGuardKey(v: unknown): v is string {
+  if (typeof v !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(v.trim())) return false;
+  try {
+    return Buffer.from(v.trim(), 'base64').length === 32;
+  } catch {
+    return false;
+  }
+}
+
+/** Normalizes an IP or CIDR rule entry; null when invalid. */
+export function normalizeIpRule(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!raw) return null;
+  const slash = raw.lastIndexOf('/');
+  const addr = slash >= 0 ? raw.slice(0, slash) : raw;
+  const prefixRaw = slash >= 0 ? raw.slice(slash + 1) : '';
+  if (isValidIpv4(addr)) {
+    const prefix = slash >= 0 ? Number(prefixRaw) : 32;
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32 || (slash >= 0 && !/^\d{1,2}$/.test(prefixRaw))) return null;
+    const parts = addr.split('.').map(Number);
+    const num = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const net = (num & mask) >>> 0;
+    return `${net >>> 24}.${(net >>> 16) & 0xff}.${(net >>> 8) & 0xff}.${net & 0xff}/${prefix}`;
+  }
+  if (isValidIpv6(addr)) {
+    const prefix = slash >= 0 ? Number(prefixRaw) : 128;
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128 || (slash >= 0 && !/^\d{1,3}$/.test(prefixRaw))) return null;
+    return `${addr}/${prefix}`;
+  }
+  return null;
+}
+
+/** Normalizes a domain-suffix rule entry; null when invalid. */
+export function normalizeDomainRule(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const d = value.trim().toLowerCase().replace(/^\*\./, '').replace(/\.$/, '');
+  return d && isValidHostname(d) ? d : null;
+}
+
+function cleanOutboundName(value: unknown): string {
+  return typeof value === 'string' ? value.trim().slice(0, 48) : '';
+}
+function hasControlChars(v: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(v);
+}
+function validOutboundId(v: unknown): v is string {
+  return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v);
+}
+function normalizeReserved(value: unknown): number[] | null {
+  const parts = Array.isArray(value)
+    ? value
+    : typeof value === 'string' && value.trim()
+      ? value.split(',').map((p) => Number(p.trim()))
+      : null;
+  if (!parts) return null;
+  if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts.map(Number);
+}
+
+/**
+ * Sanitizes one stored outbound; null when it cannot work at all (missing
+ * host/key). Used by migration so old/hand-edited data never breaks boot:
+ * unusable entries are dropped and references fall back to direct.
+ */
+function sanitizeOutbound(raw: unknown): OutboundDef | null {
+  if (!isPlainObject(raw) || !validOutboundId(raw.id)) return null;
+  const type = raw.type;
+  if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp') return null;
+  if (type === 'direct') {
+    return { id: DIRECT_OUTBOUND_ID, name: 'Direct', type, enabled: true };
+  }
+  const name = cleanOutboundName(raw.name);
+  if (!name || hasControlChars(name)) return null;
+  const enabled = raw.enabled !== false;
+  if (type === 'warp') {
+    const endpointHost = typeof raw.endpointHost === 'string' ? raw.endpointHost.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
+    const endpointPort = Number(raw.endpointPort ?? WARP_DEFAULT_ENDPOINT_PORT);
+    const localAddress = normalizeIpRule(raw.localAddress ?? WARP_DEFAULT_LOCAL_ADDRESS);
+    const localAddress6 = raw.localAddress6 ? normalizeIpRule(raw.localAddress6) : undefined;
+    if (!isValidWireGuardKey(raw.privateKey) || !isValidWireGuardKey(raw.peerPublicKey)) return null;
+    if (!isValidHost(endpointHost)) return null;
+    if (!Number.isInteger(endpointPort) || endpointPort < 1 || endpointPort > 65535) return null;
+    if (!localAddress || !isValidIpv4(localAddress.split('/')[0])) return null;
+    if (raw.localAddress6 && (!localAddress6 || !isValidIpv6(localAddress6.split('/')[0]))) return null;
+    const reserved = raw.reserved === undefined ? undefined : normalizeReserved(raw.reserved) || undefined;
+    const mtu = Number(raw.mtu ?? WARP_DEFAULT_MTU);
+    return {
+      id: raw.id, name, type, enabled,
+      privateKey: (raw.privateKey as string).trim(),
+      peerPublicKey: (raw.peerPublicKey as string).trim(),
+      endpointHost, endpointPort, localAddress,
+      ...(localAddress6 ? { localAddress6 } : {}),
+      ...(reserved ? { reserved } : {}),
+      mtu: Number.isInteger(mtu) && mtu >= 576 && mtu <= 1500 ? mtu : WARP_DEFAULT_MTU,
+    };
+  }
+  const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
+  const port = Number(raw.port);
+  if (!isValidHost(host)) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const username = typeof raw.username === 'string' ? raw.username.trim().slice(0, 128) : '';
+  const password = typeof raw.password === 'string' ? raw.password.slice(0, 256) : '';
+  if (hasControlChars(username) || hasControlChars(password)) return null;
+  return {
+    id: raw.id, name, type, enabled, host, port,
+    ...(username ? { username } : {}),
+    ...(password ? { password } : {}),
+  };
+}
+
+function sanitizeRoutingRule(raw: unknown, knownIds: Set<string>): RoutingRule | null {
+  if (!isPlainObject(raw) || !validOutboundId(raw.id)) return null;
+  const domains = Array.isArray(raw.domains)
+    ? [...new Set(raw.domains.map(normalizeDomainRule).filter((d): d is string => Boolean(d)))].slice(0, ROUTING_CONDITIONS_MAX)
+    : [];
+  const ips = Array.isArray(raw.ips)
+    ? [...new Set(raw.ips.map(normalizeIpRule).filter((d): d is string => Boolean(d)))].slice(0, ROUTING_CONDITIONS_MAX)
+    : [];
+  const protocols = Array.isArray(raw.protocols)
+    ? ROUTING_PROTOCOLS.filter((p) => (raw.protocols as unknown[]).includes(p))
+    : [];
+  const network = raw.network === 'tcp' || raw.network === 'udp' ? raw.network : 'any';
+  if (!domains.length && !ips.length && !protocols.length && network === 'any') return null;
+  const outboundId = typeof raw.outboundId === 'string' && knownIds.has(raw.outboundId)
+    ? raw.outboundId
+    : DIRECT_OUTBOUND_ID;
+  const name = cleanOutboundName(raw.name);
+  return {
+    id: raw.id,
+    name: name && !hasControlChars(name) ? name : 'Rule',
+    enabled: raw.enabled !== false,
+    outboundId, domains, ips, protocols, network,
+  };
+}
+
+/**
+ * Safe migration for stored outbound settings: missing data (every pre-1.2.5
+ * install and backup) becomes direct-only with no rules, which reproduces
+ * the previous egress exactly. Existing configs/profiles are untouched.
+ */
+export function normalizeOutboundSettings(raw: unknown): OutboundSettings {
+  const stored = isPlainObject(raw) ? raw : null;
+  const outbounds: OutboundDef[] = [defaultOutboundSettings().outbounds[0]];
+  const seen = new Set<string>([DIRECT_OUTBOUND_ID]);
+  const seenNames = new Set<string>(['direct']);
+  if (stored && Array.isArray(stored.outbounds)) {
+    for (const item of stored.outbounds) {
+      if (outbounds.length >= OUTBOUNDS_MAX) break;
+      const clean = sanitizeOutbound(item);
+      if (!clean || clean.type === 'direct' || seen.has(clean.id)) continue;
+      if (seenNames.has(clean.name.toLowerCase())) continue;
+      seen.add(clean.id);
+      seenNames.add(clean.name.toLowerCase());
+      outbounds.push(clean);
+    }
+  }
+  const enabledIds = new Set(outbounds.filter((o) => o.enabled).map((o) => o.id));
+  const rules: RoutingRule[] = [];
+  const seenRuleIds = new Set<string>();
+  if (stored && Array.isArray(stored.rules)) {
+    for (const item of stored.rules) {
+      if (rules.length >= ROUTING_RULES_MAX) break;
+      const clean = sanitizeRoutingRule(item, enabledIds);
+      if (!clean || seenRuleIds.has(clean.id)) continue;
+      seenRuleIds.add(clean.id);
+      rules.push(clean);
+    }
+  }
+  const defaultOutboundId =
+    stored && typeof stored.defaultOutboundId === 'string' && enabledIds.has(stored.defaultOutboundId)
+      ? stored.defaultOutboundId
+      : DIRECT_OUTBOUND_ID;
+  return { outbounds, defaultOutboundId, rules };
+}
+
+/**
+ * Strict validation for the panel API. Secrets are write-only: an empty
+ * password/privateKey keeps the stored value for the same outbound id+type,
+ * so the UI never has to receive or echo them.
+ */
+export function validateOutboundSettingsInput(
+  input: unknown,
+  existing?: OutboundSettings | null,
+): ValidationResult<OutboundSettings> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object', 'outbounds');
+  if (!Array.isArray(input.outbounds) || input.outbounds.length < 1 || input.outbounds.length > OUTBOUNDS_MAX) {
+    return fail(`outbounds must contain 1 to ${OUTBOUNDS_MAX} entries`, 'outbounds');
+  }
+  if (!Array.isArray(input.rules) || input.rules.length > ROUTING_RULES_MAX) {
+    return fail(`rules must contain at most ${ROUTING_RULES_MAX} entries`, 'rules');
+  }
+  const existingById = new Map((existing?.outbounds || []).map((o) => [o.id, o]));
+  const outbounds: OutboundDef[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  let directCount = 0;
+  for (const raw of input.outbounds as unknown[]) {
+    if (!isPlainObject(raw)) return fail('Each outbound must be an object', 'outbounds');
+    const type = raw.type;
+    if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp') {
+      return fail('Outbound type must be direct, socks, http or warp', 'outbounds');
+    }
+    let id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (type === 'direct') {
+      id = DIRECT_OUTBOUND_ID;
+      directCount++;
+    } else if (!validOutboundId(id) || id === DIRECT_OUTBOUND_ID) {
+      id = 'ob-' + crypto.randomBytes(6).toString('hex');
+    }
+    if (seenIds.has(id)) return fail(`Duplicate outbound id: ${id}`, 'outbounds');
+    seenIds.add(id);
+    if (type === 'direct') {
+      outbounds.push({ id, name: 'Direct', type, enabled: true });
+      seenNames.add('direct');
+      continue;
+    }
+    const name = cleanOutboundName(raw.name);
+    if (!name || hasControlChars(name)) return fail('Each outbound needs a name (1-48 characters)', 'outbounds');
+    if (seenNames.has(name.toLowerCase())) return fail(`Duplicate outbound name: ${name}`, 'outbounds');
+    seenNames.add(name.toLowerCase());
+    const prior = existingById.get(id);
+    const keepSecret = (value: unknown, priorValue?: string): string => {
+      if (typeof value === 'string' && value.length > 0) return value;
+      if (value === null) return '';
+      return prior && prior.type === type ? priorValue || '' : '';
+    };
+    if (type === 'warp') {
+      const privateKey = keepSecret(raw.privateKey, prior?.privateKey).trim();
+      const peerPublicKey = typeof raw.peerPublicKey === 'string' ? raw.peerPublicKey.trim() : '';
+      if (!isValidWireGuardKey(privateKey)) {
+        return fail(`WARP outbound "${name}": private key must be a base64 WireGuard key (44 characters)`, 'outbounds');
+      }
+      if (!isValidWireGuardKey(peerPublicKey)) {
+        return fail(`WARP outbound "${name}": peer public key must be a base64 WireGuard key (44 characters)`, 'outbounds');
+      }
+      const endpointHost = typeof raw.endpointHost === 'string' ? raw.endpointHost.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
+      if (!isValidHost(endpointHost)) return fail(`WARP outbound "${name}": endpoint host is not a valid hostname or IP`, 'outbounds');
+      const endpointPort = raw.endpointPort === undefined || raw.endpointPort === '' ? WARP_DEFAULT_ENDPOINT_PORT : Number(raw.endpointPort);
+      if (!Number.isInteger(endpointPort) || endpointPort < 1 || endpointPort > 65535) {
+        return fail(`WARP outbound "${name}": endpoint port must be 1-65535`, 'outbounds');
+      }
+      const localAddress = normalizeIpRule(
+        typeof raw.localAddress === 'string' && raw.localAddress.trim() ? raw.localAddress : WARP_DEFAULT_LOCAL_ADDRESS,
+      );
+      if (!localAddress || !isValidIpv4(localAddress.split('/')[0])) {
+        return fail(`WARP outbound "${name}": local address must be an IPv4 CIDR such as ${WARP_DEFAULT_LOCAL_ADDRESS}`, 'outbounds');
+      }
+      let localAddress6: string | undefined;
+      if (typeof raw.localAddress6 === 'string' && raw.localAddress6.trim()) {
+        const parsed = normalizeIpRule(raw.localAddress6);
+        if (!parsed || !isValidIpv6(parsed.split('/')[0])) {
+          return fail(`WARP outbound "${name}": local IPv6 address must be an IPv6 CIDR`, 'outbounds');
+        }
+        localAddress6 = parsed;
+      }
+      let reserved: number[] | undefined;
+      if (raw.reserved !== undefined && raw.reserved !== null && raw.reserved !== '') {
+        const parsed = normalizeReserved(raw.reserved);
+        if (!parsed) return fail(`WARP outbound "${name}": reserved must be three numbers 0-255, e.g. 1,2,3`, 'outbounds');
+        reserved = parsed;
+      }
+      const mtu = raw.mtu === undefined || raw.mtu === '' ? WARP_DEFAULT_MTU : Number(raw.mtu);
+      if (!Number.isInteger(mtu) || mtu < 576 || mtu > 1500) {
+        return fail(`WARP outbound "${name}": MTU must be 576-1500`, 'outbounds');
+      }
+      outbounds.push({
+        id, name, type, enabled: raw.enabled !== false,
+        privateKey, peerPublicKey, endpointHost, endpointPort, localAddress,
+        ...(localAddress6 ? { localAddress6 } : {}),
+        ...(reserved ? { reserved } : {}),
+        mtu,
+      });
+      continue;
+    }
+    const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
+    if (!isValidHost(host)) return fail(`Outbound "${name}": host is not a valid hostname or IP`, 'outbounds');
+    const port = Number(raw.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return fail(`Outbound "${name}": port must be 1-65535`, 'outbounds');
+    }
+    const username = typeof raw.username === 'string' ? raw.username.trim().slice(0, 128) : '';
+    const password = keepSecret(raw.password, prior?.password).slice(0, 256);
+    if (hasControlChars(username) || hasControlChars(password)) {
+      return fail(`Outbound "${name}": username/password must not contain control characters`, 'outbounds');
+    }
+    outbounds.push({
+      id, name, type, enabled: raw.enabled !== false, host, port,
+      ...(username ? { username } : {}),
+      ...(password ? { password } : {}),
+    });
+  }
+  if (directCount !== 1) return fail('Exactly one direct outbound is required', 'outbounds');
+  // Direct always first, like the stored order.
+  outbounds.sort((a, b) => (a.type === 'direct' ? -1 : b.type === 'direct' ? 1 : 0));
+  const byId = new Map(outbounds.map((o) => [o.id, o]));
+  const defaultOutboundId = typeof input.defaultOutboundId === 'string' ? input.defaultOutboundId : DIRECT_OUTBOUND_ID;
+  const defaultOutbound = byId.get(defaultOutboundId);
+  if (!defaultOutbound) return fail('Default outbound does not exist', 'defaultOutboundId');
+  if (!defaultOutbound.enabled) return fail('Default outbound is disabled; enable it or choose another default', 'defaultOutboundId');
+
+  const rules: RoutingRule[] = [];
+  const seenRuleIds = new Set<string>();
+  for (const raw of input.rules as unknown[]) {
+    if (!isPlainObject(raw)) return fail('Each routing rule must be an object', 'rules');
+    let id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!validOutboundId(id)) id = 'rule-' + crypto.randomBytes(6).toString('hex');
+    if (seenRuleIds.has(id)) return fail(`Duplicate routing rule id: ${id}`, 'rules');
+    seenRuleIds.add(id);
+    const name = cleanOutboundName(raw.name) || 'Rule';
+    if (hasControlChars(name)) return fail('Routing rule name must not contain control characters', 'rules');
+    const target = typeof raw.outboundId === 'string' ? byId.get(raw.outboundId) : undefined;
+    if (!target) return fail(`Routing rule "${name}": target outbound does not exist`, 'rules');
+    if (!target.enabled && raw.enabled !== false) {
+      return fail(`Routing rule "${name}": target outbound "${target.name}" is disabled`, 'rules');
+    }
+    const parseList = (value: unknown, parse: (v: unknown) => string | null, label: string): ValidationResult<string[]> => {
+      if (value === undefined || value === null) return { ok: true, value: [] };
+      if (!Array.isArray(value) || value.length > ROUTING_CONDITIONS_MAX) {
+        return fail(`Routing rule "${name}": ${label} must contain at most ${ROUTING_CONDITIONS_MAX} entries`, 'rules');
+      }
+      const out: string[] = [];
+      for (const item of value) {
+        const parsed = parse(item);
+        if (!parsed) return fail(`Routing rule "${name}": invalid ${label} entry: ${String(item).slice(0, 64)}`, 'rules');
+        if (!out.includes(parsed)) out.push(parsed);
+      }
+      return { ok: true, value: out };
+    };
+    const domains = parseList(raw.domains, normalizeDomainRule, 'domain');
+    if (!domains.ok) return fail(domains.error || 'Invalid domains', 'rules');
+    const ips = parseList(raw.ips, normalizeIpRule, 'IP/CIDR');
+    if (!ips.ok) return fail(ips.error || 'Invalid IPs', 'rules');
+    if (raw.protocols !== undefined && !Array.isArray(raw.protocols)) {
+      return fail(`Routing rule "${name}": protocols must be an array`, 'rules');
+    }
+    const protocolsRaw = Array.isArray(raw.protocols) ? raw.protocols : [];
+    for (const p of protocolsRaw) {
+      if (!ROUTING_PROTOCOLS.includes(p as RoutingProtocol)) {
+        return fail(`Routing rule "${name}": unknown protocol ${String(p).slice(0, 32)}`, 'rules');
+      }
+    }
+    const protocols = ROUTING_PROTOCOLS.filter((p) => protocolsRaw.includes(p));
+    const network = raw.network === 'tcp' || raw.network === 'udp' ? raw.network : 'any';
+    if (raw.network !== undefined && raw.network !== 'any' && network === 'any') {
+      return fail(`Routing rule "${name}": network must be any, tcp or udp`, 'rules');
+    }
+    if (!domains.value.length && !ips.value.length && !protocols.length && network === 'any') {
+      return fail(`Routing rule "${name}": add at least one domain, IP/CIDR, protocol or a tcp/udp network`, 'rules');
+    }
+    rules.push({
+      id, name, enabled: raw.enabled !== false, outboundId: target.id,
+      domains: domains.value, ips: ips.value, protocols, network,
+    });
+  }
+  return { ok: true, value: { outbounds, defaultOutboundId, rules } };
+}
+
+/** True when egress differs from the factory direct-only behaviour. */
+export function isOutboundRoutingActive(settings?: OutboundSettings | null): boolean {
+  if (!settings) return false;
+  const s = normalizeOutboundSettings(settings);
+  return s.defaultOutboundId !== DIRECT_OUTBOUND_ID || s.rules.some((r) => r.enabled);
+}
+
+/** Secrets that must be masked in logs/diagnostics. */
+export function outboundSecrets(settings?: OutboundSettings | null): string[] {
+  if (!settings) return [];
+  const out: string[] = [];
+  for (const o of settings.outbounds || []) {
+    if (o.password) out.push(o.password);
+    if (o.privateKey) out.push(o.privateKey);
+  }
+  return out;
+}
+
+/** One-line, secret-free summary for process logs. */
+export function outboundSummary(settings?: OutboundSettings | null): string {
+  const s = normalizeOutboundSettings(settings);
+  const def = s.outbounds.find((o) => o.id === s.defaultOutboundId);
+  const activeRules = s.rules.filter((r) => r.enabled).length;
+  return `default=${def ? `${def.name} (${def.type})` : 'Direct (direct)'} rules=${activeRules}`;
+}
+
+// --- Engine support matrix (honest per-core capabilities) ------------------
+
+export type OutboundEngine = 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd';
+export interface OutboundEngineSupport {
+  protocol: ConfigProtocol;
+  /** Shared-inbound variant (AnyTLS on sing-box instead of anytls-go). */
+  shared: boolean;
+  engine: OutboundEngine;
+  /** SOCKS/HTTP chained egress applies. */
+  chain: boolean;
+  /** WARP/WireGuard egress applies. */
+  warp: boolean;
+  domainRouting: boolean;
+  ipRouting: boolean;
+  /** Sniffed protocols this engine can route on. */
+  protocolRouting: RoutingProtocol[];
+  networkRouting: boolean;
+  /** No outbound support at all: always direct. */
+  directOnly: boolean;
+}
+
+export function outboundEngineSupport(protocol: unknown, shared = false): OutboundEngineSupport {
+  const p = normalizeProtocol(protocol);
+  if (isSingBoxProtocol(p) || (p === 'anytls' && shared)) {
+    return {
+      protocol: p, shared: p === 'anytls' ? shared : false, engine: 'sing-box',
+      chain: true, warp: true, domainRouting: true, ipRouting: true,
+      protocolRouting: [...ROUTING_PROTOCOLS], networkRouting: true, directOnly: false,
+    };
+  }
+  if (isXrayProtocol(p)) {
+    return {
+      protocol: p, shared: false, engine: 'xray',
+      chain: true, warp: true, domainRouting: true, ipRouting: true,
+      protocolRouting: ['http', 'tls', 'quic', 'bittorrent'], networkRouting: true, directOnly: false,
+    };
+  }
+  if (p === 'hysteria2') {
+    return {
+      protocol: p, shared: false, engine: 'hysteria2',
+      chain: true, warp: false, domainRouting: true, ipRouting: true,
+      protocolRouting: [], networkRouting: true, directOnly: false,
+    };
+  }
+  return {
+    protocol: p, shared: false, engine: p === 'ssh' ? 'sshd' : 'anytls-go',
+    chain: false, warp: false, domainRouting: false, ipRouting: false,
+    protocolRouting: [], networkRouting: false, directOnly: true,
+  };
+}
+
+/** Every protocol's support row for the panel (AnyTLS listed twice). */
+export function outboundEngineMatrix(): OutboundEngineSupport[] {
+  const protocols: ConfigProtocol[] = [
+    'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
+    'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh',
+  ];
+  return [
+    outboundEngineSupport('anytls', false),
+    outboundEngineSupport('anytls', true),
+    ...protocols.slice(1).map((p) => outboundEngineSupport(p, false)),
+  ];
+}
+
+export interface OutboundViewEntry extends Omit<OutboundDef, 'password' | 'privateKey'> {
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+}
+export interface OutboundView {
+  outbounds: OutboundViewEntry[];
+  defaultOutboundId: string;
+  rules: RoutingRule[];
+  engines: OutboundEngineSupport[];
+  routingActive: boolean;
+}
+
+/** Masked view for the panel API: secrets never leave the server. */
+export function buildOutboundView(settings?: OutboundSettings | null): OutboundView {
+  const s = normalizeOutboundSettings(settings);
+  return {
+    outbounds: s.outbounds.map((o) => {
+      const { password, privateKey, ...rest } = o;
+      return { ...rest, hasPassword: Boolean(password), hasPrivateKey: Boolean(privateKey) };
+    }),
+    defaultOutboundId: s.defaultOutboundId,
+    rules: s.rules,
+    engines: outboundEngineMatrix(),
+    routingActive: isOutboundRoutingActive(s),
+  };
+}
+
+// --- Per-engine effective settings + core config parts ---------------------
+
+interface EffectiveOutbounds {
+  list: OutboundDef[];
+  defaultId: string;
+  rules: RoutingRule[];
+  active: boolean;
+}
+
+function effectiveOutbounds(
+  settings: OutboundSettings | null | undefined,
+  engine: OutboundEngine,
+): EffectiveOutbounds {
+  const s = normalizeOutboundSettings(settings);
+  const support = engine === 'sing-box'
+    ? outboundEngineSupport('trojan')
+    : engine === 'xray'
+      ? outboundEngineSupport('vless')
+      : engine === 'hysteria2'
+        ? outboundEngineSupport('hysteria2')
+        : outboundEngineSupport('anytls');
+  const list = s.outbounds.filter(
+    (o) => o.enabled && (o.type !== 'warp' || support.warp) && (support.chain || o.type === 'direct'),
+  );
+  const ids = new Set(list.map((o) => o.id));
+  const defaultId = ids.has(s.defaultOutboundId) ? s.defaultOutboundId : DIRECT_OUTBOUND_ID;
+  const rules = s.rules
+    .filter((r) => r.enabled && ids.has(r.outboundId))
+    .map((r) => ({
+      ...r,
+      protocols: r.protocols.filter((p) => support.protocolRouting.includes(p)),
+    }))
+    .filter(
+      (r) => r.domains.length > 0 || r.ips.length > 0 || r.protocols.length > 0 || r.network !== 'any',
+    );
+  // Only emit outbounds that can actually be selected (default, rule
+  // targets, direct): an unused WARP endpoint would otherwise start
+  // handshaking on every core for no reason.
+  const usedIds = new Set([DIRECT_OUTBOUND_ID, defaultId, ...rules.map((r) => r.outboundId)]);
+  return {
+    list: list.filter((o) => usedIds.has(o.id)), defaultId, rules,
+    active: defaultId !== DIRECT_OUTBOUND_ID || rules.length > 0,
+  };
+}
+
+function outboundTag(id: string): string {
+  return id === DIRECT_OUTBOUND_ID ? 'direct' : id;
+}
+
+/** sing-box outbounds/endpoints/route for the server config. */
+export function buildSingBoxOutboundParts(settings?: OutboundSettings | null): {
+  outbounds: Array<Record<string, unknown>>;
+  endpoints?: Array<Record<string, unknown>>;
+  route: Record<string, unknown>;
+} {
+  const eff = effectiveOutbounds(settings, 'sing-box');
+  if (!eff.active) {
+    return {
+      outbounds: [{ type: 'direct', tag: 'direct' }],
+      route: { final: 'direct', auto_detect_interface: true },
+    };
+  }
+  const outbounds: Array<Record<string, unknown>> = [];
+  const endpoints: Array<Record<string, unknown>> = [];
+  for (const o of eff.list) {
+    if (o.type === 'direct') {
+      outbounds.push({ type: 'direct', tag: 'direct' });
+    } else if (o.type === 'socks' || o.type === 'http') {
+      outbounds.push({
+        type: o.type, tag: outboundTag(o.id), server: o.host, server_port: o.port,
+        ...(o.username ? { username: o.username } : {}),
+        ...(o.password ? { password: o.password } : {}),
+        ...(o.type === 'socks' ? { version: '5' } : {}),
+      });
+    } else {
+      endpoints.push({
+        type: 'wireguard', tag: outboundTag(o.id),
+        mtu: o.mtu || WARP_DEFAULT_MTU,
+        address: [o.localAddress || WARP_DEFAULT_LOCAL_ADDRESS, ...(o.localAddress6 ? [o.localAddress6] : [])],
+        private_key: o.privateKey,
+        peers: [{
+          address: o.endpointHost, port: o.endpointPort || WARP_DEFAULT_ENDPOINT_PORT,
+          public_key: o.peerPublicKey,
+          allowed_ips: ['0.0.0.0/0', '::/0'],
+          persistent_keepalive_interval: 25,
+          ...(o.reserved ? { reserved: o.reserved } : {}),
+        }],
+      });
+    }
+  }
+  const routeRules: Array<Record<string, unknown>> = [];
+  if (eff.rules.some((r) => r.domains.length > 0 || r.protocols.length > 0)) {
+    routeRules.push({ action: 'sniff', timeout: '1s' });
+  }
+  for (const rule of eff.rules) {
+    const tag = outboundTag(rule.outboundId);
+    const network = rule.network !== 'any' ? { network: rule.network } : {};
+    // OR semantics: one core rule per condition group.
+    if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, outbound: tag });
+    if (rule.ips.length) routeRules.push({ ip_cidr: rule.ips, ...network, outbound: tag });
+    if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, outbound: tag });
+    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
+      routeRules.push({ network: rule.network, outbound: tag });
+    }
+  }
+  routeRules.push({ ip_is_private: true, action: 'reject' });
+  return {
+    outbounds,
+    ...(endpoints.length ? { endpoints } : {}),
+    // No auto_detect_interface while routing: binding egress sockets to
+    // the default device breaks localhost/private chain proxies and the
+    // WireGuard endpoint to a local/private peer; kernel routing is used.
+    route: { rules: routeRules, final: outboundTag(eff.defaultId), auto_detect_interface: false },
+  };
+}
+
+/** Xray outbounds/routing for the server config (default outbound first). */
+export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
+  outbounds: Array<Record<string, unknown>>;
+  routing: Record<string, unknown>;
+} {
+  const eff = effectiveOutbounds(settings, 'xray');
+  const direct = { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } };
+  const block = { tag: 'block', protocol: 'blackhole' };
+  if (!eff.active) {
+    return {
+      outbounds: [direct, block],
+      routing: { domainStrategy: 'IPIfNonMatch', rules: [{ type: 'field', ip: ['geoip:private'], outboundTag: 'block' }] },
+    };
+  }
+  const built = new Map<string, Record<string, unknown>>();
+  for (const o of eff.list) {
+    if (o.type === 'direct') {
+      built.set(o.id, direct);
+    } else if (o.type === 'socks' || o.type === 'http') {
+      built.set(o.id, {
+        tag: outboundTag(o.id), protocol: o.type,
+        settings: {
+          servers: [{
+            address: o.host, port: o.port,
+            ...(o.username ? { users: [{ user: o.username, pass: o.password || '' }] } : {}),
+          }],
+        },
+      });
+    } else {
+      const endpointHost = o.endpointHost || '';
+      const endpoint = isValidIpv6(endpointHost)
+        ? `[${endpointHost}]:${o.endpointPort || WARP_DEFAULT_ENDPOINT_PORT}`
+        : `${endpointHost}:${o.endpointPort || WARP_DEFAULT_ENDPOINT_PORT}`;
+      built.set(o.id, {
+        tag: outboundTag(o.id), protocol: 'wireguard',
+        settings: {
+          secretKey: o.privateKey,
+          address: [o.localAddress || WARP_DEFAULT_LOCAL_ADDRESS, ...(o.localAddress6 ? [o.localAddress6] : [])],
+          peers: [{
+            publicKey: o.peerPublicKey, endpoint,
+            allowedIPs: ['0.0.0.0/0', '::/0'], keepAlive: 25,
+          }],
+          mtu: o.mtu || WARP_DEFAULT_MTU,
+          ...(o.reserved ? { reserved: o.reserved } : {}),
+        },
+      });
+    }
+  }
+  const ordered = [
+    built.get(eff.defaultId) as Record<string, unknown>,
+    ...eff.list.filter((o) => o.id !== eff.defaultId).map((o) => built.get(o.id) as Record<string, unknown>),
+    block,
+  ];
+  const rules: Array<Record<string, unknown>> = [];
+  for (const rule of eff.rules) {
+    const tag = outboundTag(rule.outboundId);
+    const network = rule.network !== 'any' ? { network: rule.network } : {};
+    if (rule.domains.length) {
+      rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, outboundTag: tag });
+    }
+    if (rule.ips.length) rules.push({ type: 'field', ip: rule.ips, ...network, outboundTag: tag });
+    if (rule.protocols.length) rules.push({ type: 'field', protocol: rule.protocols, ...network, outboundTag: tag });
+    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
+      rules.push({ type: 'field', network: rule.network, outboundTag: tag });
+    }
+  }
+  rules.push({ type: 'field', ip: ['geoip:private'], outboundTag: 'block' });
+  return { outbounds: ordered, routing: { domainStrategy: 'IPIfNonMatch', rules } };
+}
+
+function hysteriaOutboundName(id: string): string {
+  return 'tip_' + id.replace(/[^A-Za-z0-9_]/g, '_');
+}
+
+/**
+ * Hysteria2 YAML lines for outbounds + ACL. Empty when egress is plain
+ * direct (the 1.2.4 YAML stays identical). WARP and protocol conditions
+ * cannot apply here and are honestly dropped for this engine only.
+ */
+export function buildHysteriaOutboundYamlLines(settings?: OutboundSettings | null): string[] {
+  const eff = effectiveOutbounds(settings, 'hysteria2');
+  if (!eff.active) return [];
+  const lines: string[] = ['outbounds:'];
+  const ordered = [
+    ...eff.list.filter((o) => o.id === eff.defaultId),
+    ...eff.list.filter((o) => o.id !== eff.defaultId),
+  ];
+  for (const o of ordered) {
+    lines.push(`  - name: ${JSON.stringify(hysteriaOutboundName(o.id))}`);
+    if (o.type === 'direct') {
+      lines.push('    type: direct');
+    } else if (o.type === 'socks') {
+      const addr = isValidIpv6(o.host || '') ? `[${o.host}]:${o.port}` : `${o.host}:${o.port}`;
+      lines.push('    type: socks5', '    socks5:', `      addr: ${JSON.stringify(addr)}`);
+      if (o.username) lines.push(`      username: ${JSON.stringify(o.username)}`);
+      if (o.password) lines.push(`      password: ${JSON.stringify(o.password)}`);
+    } else if (o.type === 'http') {
+      const auth = o.username
+        ? `${encodeURIComponent(o.username)}${o.password ? `:${encodeURIComponent(o.password)}` : ''}@`
+        : '';
+      const host = isValidIpv6(o.host || '') ? `[${o.host}]` : o.host;
+      lines.push(
+        '    type: http', '    http:',
+        `      url: ${JSON.stringify(`http://${auth}${host}:${o.port}`)}`,
+        '      insecure: false',
+      );
+    }
+  }
+  const acl: string[] = [];
+  for (const rule of eff.rules) {
+    const name = hysteriaOutboundName(rule.outboundId);
+    const qualifier = rule.network !== 'any' ? `, ${rule.network}` : '';
+    for (const d of rule.domains) acl.push(`${name}(suffix:${d}${qualifier})`);
+    for (const ip of rule.ips) acl.push(`${name}(${ip}${qualifier})`);
+    if (!rule.domains.length && !rule.ips.length && rule.network !== 'any') {
+      acl.push(`${name}(all${qualifier})`);
+    }
+  }
+  acl.push(`${hysteriaOutboundName(eff.defaultId)}(all)`);
+  lines.push('acl:', '  inline:');
+  for (const line of acl) lines.push(`    - ${JSON.stringify(line)}`);
+  return lines;
+}
 
 export type SslProvider = 'caddy' | 'cloudflare' | 'certbot' | 'acme-ip';
 export type SslStatus = 'none' | 'pending' | 'active' | 'error';
@@ -2485,6 +3295,7 @@ export function generateVlessRealityLink(params: LinkParams): string {
  *  a separate client UUID per user. */
 export function buildXrayRealityServerConfig(opts: {
   port: number; uuid: string; uuids?: string[]; sni: string; privateKey: string; shortId: string;
+  outboundSettings?: OutboundSettings | null;
 }): Record<string, unknown> {
   const dest = effectiveSni(opts.sni || DEFAULT_REALITY_SNI);
   const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
@@ -2502,11 +3313,7 @@ export function buildXrayRealityServerConfig(opts: {
       },
       sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
     }],
-    outbounds: [
-      { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } },
-      { tag: 'block', protocol: 'blackhole' },
-    ],
-    routing: { domainStrategy: 'IPIfNonMatch', rules: [{ type: 'field', ip: ['geoip:private'], outboundTag: 'block' }] },
+    ...buildXrayOutboundParts(opts.outboundSettings),
   };
 }
 
@@ -2560,12 +3367,14 @@ export function buildXrayServerConfig(opts: {
   protocol: ConfigProtocol; port: number; uuid: string; uuids?: string[];
   sni?: string; privateKey?: string; shortId?: string;
   wsPath?: string; grpcServiceName?: string;
+  outboundSettings?: OutboundSettings | null;
 }): Record<string, unknown> {
   const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
   if (opts.protocol === 'vless') {
     return buildXrayRealityServerConfig({
       port: opts.port, uuid: opts.uuid, uuids, sni: opts.sni || DEFAULT_REALITY_SNI,
       privateKey: opts.privateKey || '', shortId: opts.shortId || '',
+      outboundSettings: opts.outboundSettings,
     });
   }
   const inbound: Record<string, unknown> =
@@ -2596,11 +3405,7 @@ export function buildXrayServerConfig(opts: {
   return {
     log: { loglevel: 'warning' },
     inbounds: [inbound],
-    outbounds: [
-      { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } },
-      { tag: 'block', protocol: 'blackhole' },
-    ],
-    routing: { domainStrategy: 'IPIfNonMatch', rules: [{ type: 'field', ip: ['geoip:private'], outboundTag: 'block' }] },
+    ...buildXrayOutboundParts(opts.outboundSettings),
   };
 }
 
@@ -2653,6 +3458,7 @@ export function buildSingBoxServerConfig(opts: {
   serverKey?: string;
   certFile?: string; keyFile?: string; serverName?: string;
   uuid?: string; congestionControl?: TuicCongestion; shadowtlsInnerKey?: string; shadowtlsInnerPort?: number; handshakeServer?: string;
+  outboundSettings?: OutboundSettings | null;
 }): Record<string, unknown> {
   const users = opts.users?.length
     ? opts.users
@@ -2662,7 +3468,7 @@ export function buildSingBoxServerConfig(opts: {
     return { log:{level:'warn',timestamp:true}, inbounds:[
       { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
       { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
-    ], outbounds:[{type:'direct',tag:'direct'}], route:{final:'direct',auto_detect_interface:true} };
+    ], ...buildSingBoxOutboundParts(opts.outboundSettings) };
   }
   const inbound: Record<string, unknown> =
     opts.protocol === 'tuic'
@@ -2715,8 +3521,7 @@ export function buildSingBoxServerConfig(opts: {
   return {
     log: { level: 'warn', timestamp: true },
     inbounds: [inbound],
-    outbounds: [{ type: 'direct', tag: 'direct' }],
-    route: { final: 'direct', auto_detect_interface: true },
+    ...buildSingBoxOutboundParts(opts.outboundSettings),
   };
 }
 
@@ -2757,6 +3562,7 @@ export function buildHysteria2ServerYaml(opts: {
   keyFile: string;
   masqueradeUrl?: string;
   obfsPassword?: string;
+  outboundSettings?: OutboundSettings | null;
 }): string {
   const authLines = opts.users?.length
     ? [
@@ -2785,6 +3591,7 @@ export function buildHysteria2ServerYaml(opts: {
     'quic:',
     '  maxIdleTimeout: 60s',
     '  maxIncomingStreams: 1024',
+    ...buildHysteriaOutboundYamlLines(opts.outboundSettings),
     '',
   ];
   return lines.join('\n');
@@ -4297,6 +5104,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
           : undefined,
       ssl: normalizeSslState((data as any).ssl),
       tlsCenter: normalizeTlsCenter((data as any).tlsCenter, configs),
+      outboundSettings: normalizeOutboundSettings((data as any).outboundSettings),
       settings,
       configs,
       auditLog,
@@ -4346,7 +5154,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
     '$1$2******',
   );
   out = out.replace(/(obfs[-_]?password\s*[:=]\s*)[^\s,;&"']+/gi, '$1******');
-  out = out.replace(/((?:privateKey|realityPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_-]+/gi, '$1******');
+  out = out.replace(/((?:privateKey|private_key|secretKey|realityPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_+/=-]+/gi, '$1******');
   out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
 
   out = out.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (m, a, b) => {
