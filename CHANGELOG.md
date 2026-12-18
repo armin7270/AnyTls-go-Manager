@@ -1,5 +1,17 @@
 # Changelog — تغییرات
 
+## 1.2.23 — 2026-12-18
+
+- **Collapsible profile configs**: configs/engines under each user
+  profile are collapsed by default behind a show/hide button, so the
+  page stays short; one click expands them.
+- **All locations at once, no count limit**: location rotation now
+  takes every Tor/Psiphon location the admin added (checkboxes, all
+  selected by default) and twins every supported protocol per
+  location beside Direct — e.g. 4 Tor + 4 Psiphon = 8 location
+  entries per protocol. `locationRotation: true` / add-protocol All
+  use all locations; legacy single-id field still works.
+
 ## 1.2.22 — 2026-12-18
 
 - **All protocols in one create**: the create form gains an
