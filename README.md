@@ -15,9 +15,30 @@ Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go
 
 ## نصب سریع (اوبونتو) — Quick Install (Ubuntu 22.04 / 24.04)
 
+**دستور نصب تک‌خطی — روی هر دیتاسنتر، هر IP و هر دامنه‌ای:**
+**One-line install — any datacenter, any IP, any domain:**
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/armin7270/AnyTls-go-Manager/main/install.sh | bash
 ```
+
+پنل به هیچ دیتاسنتر، کشور، IP یا دامنه خاصی وابسته نیست: نصب تازه روی
+سرور مقصد (اوبونتو 22.04/24.04، ‏x64 یا arm64) خودش IP عمومی همان سرور
+را پیدا می‌کند، بدون دامنه و SSL شروع می‌شود و بعداً از تنظیمات یا منوی
+`tip-ui` برای هر دامنه‌ای که DNS آن روی همین سرور باشد SSL می‌گیرد.
+اگر سرور را عوض کردید، بکاپ را روی سرور تازه ری‌استور کنید، DNS دامنه
+را روی IP تازه بگذارید و در تنظیمات «بررسی وضعیت» یا صدور دوباره SSL را
+بزنید؛ گواهی داخل بکاپ سفر نمی‌کند و پنل این را صادقانه «در انتظار»
+نشان می‌دهد.
+
+The panel is not tied to any datacenter, country, IP or domain: a fresh
+install on the target server (Ubuntu 22.04/24.04, x64 or arm64) detects
+that server's own public IP, starts with no domain/SSL, and later takes
+SSL for any domain whose DNS points at it (Settings or the `tip-ui`
+menu). Moving servers: restore the backup on the new box, point the
+domain DNS at the new IP, then Check status or re-issue SSL — the
+certificate does not travel inside the backup and the panel honestly
+shows SSL as pending until then.
 
 یا با کلون تازه (همان دستور آپدیت): / Or with a fresh clone (same as update):
 
