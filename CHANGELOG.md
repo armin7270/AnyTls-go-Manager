@@ -1,5 +1,15 @@
 # Changelog — تغییرات
 
+## 1.2.24 — 2026-12-18
+
+- **TipPro branding**: the panel client is now TipPro, so every
+  customer-facing text, button and guide in the panel, subscription
+  page, diagnostic report and `tip-ui` menu says **TipPro**
+  («افزودن به TipPro» / "Add to TipPro"). Technical compatibility is
+  preserved: the deep-link scheme and the legacy `tipclient`/`hiddify`
+  subscription paths keep working, and a `tippro` format alias (plus
+  `tipPro` link field) was added alongside.
+
 ## 1.2.23 — 2026-12-18
 
 - **Collapsible profile configs**: configs/engines under each user
