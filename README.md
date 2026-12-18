@@ -390,9 +390,7 @@ user. Real server/phone testing is still pending.
 - **صادقانه:** این خروجی‌ها فقط TCP هستند و سرعتشان کمتر است؛ UDP رد
   نمی‌شود و هرگز پنهانی مستقیم نمی‌رود (قانون UDP به آن‌ها هشدار
   می‌گیرد). کشور Tor تضمینی نیست؛ وضعیت زنده، IP و کشور واقعی خروجی و
-  دکمه تست در همان بخش نشان داده می‌شود. برای Psiphon اول کانفیگ پایه
-  (`psiphon.config`) را در تنظیمات خروجی بچسبانید؛ فقط نوشتنی است و
-  برنمی‌گردد. نصب‌کننده Tor را از ریپوی رسمی Tor Project و Psiphon
+  دکمه تست در همان بخش نشان داده می‌شود. کانفیگ پایه Psiphon از 1.2.18 خودکار توسط پنل تأمین می‌شود و کاربر چیزی نمی‌چسباند (ربطی به VLESS ندارد)؛ چسباندن کانفیگ مخصوص فقط اختیاری و پیشرفته است. نصب‌کننده Tor را از ریپوی رسمی Tor Project و Psiphon
   رسمی پین‌شده با SHA256 را غیرکشنده نصب می‌کند؛ اگر نشد پنل بالا
   می‌آید و وضعیت «باینری نصب نیست» را صادقانه نشان می‌دهد.
 
@@ -405,8 +403,7 @@ Applies on sing-box/Xray/Hysteria2; single AnyTLS, SSH and kernel
 WireGuard/AmneziaWG stay direct. Honestly TCP-only and slower; UDP
 never passes and is never silently sent direct, and the Tor country is
 not guaranteed — live status, real exit IP/country and a test button
-are shown in the Outbounds section. Psiphon needs a write-only base
-`psiphon.config` pasted in the outbound settings. The installer
+are shown in the Outbounds section. Since 1.2.18 the Psiphon base config is supplied automatically by the panel (nothing to paste, unrelated to VLESS); a custom base config is optional/advanced. The installer
 best-effort installs Tor from the official Tor Project repo and the
 official pinned Psiphon core (SHA-256 verified); failures warn loudly
 and never block the panel.
