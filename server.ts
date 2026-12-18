@@ -159,6 +159,8 @@ import {
   outboundSummary,
   outboundEngineSupport,
   isOutboundRoutingActive,
+  outboundSettingsForConfig,
+  isLocationOutboundType,
   validateExternalSubUrl,
   pickLatestPanelVersion,
   panelVersionCheckUrls,
@@ -210,6 +212,7 @@ import {
   isKernelProtocol,
   type AmneziaWgSettings,
 } from './server/core';
+import { LocationSidecars } from './server/sidecars';
 
 function createZipArchive(options?: any) {
   const mod: any = archiverModule;
@@ -1006,6 +1009,83 @@ function getSingBoxBinaryPath(): string | null {
     try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
   }
   return null;
+}
+
+function getTorBinaryPath(): string | null {
+  const candidates = [
+    process.env.TIPUI_TOR_BINARY || process.env.TOR_BINARY || '',
+    '/usr/bin/tor', '/usr/local/bin/tor',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return p; } catch {}
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'tor');
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
+  }
+  return null;
+}
+function getPsiphonBinaryPath(): string | null {
+  const candidates = [
+    process.env.TIPUI_PSIPHON_BINARY || process.env.PSIPHON_BINARY || '',
+    '/usr/local/bin/psiphon-tunnel-core', '/usr/bin/psiphon-tunnel-core',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return p; } catch {}
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'psiphon-tunnel-core');
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
+  }
+  return null;
+}
+
+// Location sidecars (1.2.13): Tor/Psiphon local SOCKS5 processes.
+const locationSidecars = new LocationSidecars({
+  dataDir: DATA_DIR,
+  torBinary: getTorBinaryPath,
+  psiphonBinary: getPsiphonBinaryPath,
+  log: (level, message) => pushLog(level, 'panel', 'Panel', message),
+  mask: (text) => redactLogText(text, knownSecrets()),
+  exitCheck: process.env.TIPUI_EXIT_CHECK_HOST
+    ? {
+        host: process.env.TIPUI_EXIT_CHECK_HOST,
+        port: Number(process.env.TIPUI_EXIT_CHECK_PORT || 80),
+        path: process.env.TIPUI_EXIT_CHECK_PATH || '/json/?fields=status,countryCode,query',
+      }
+    : undefined,
+});
+
+/** Reconcile Tor/Psiphon sidecars with settings + real usage. Only
+ *  used instances run: global default, enabled rule targets, and
+ *  outbound picks of active primaries on engines that apply egress. */
+function reconcileLocationSidecars(): void {
+  const settings = normalizeOutboundSettings(appData.outboundSettings);
+  const primaries = new Map<string, StoredConfig>();
+  for (const cfg of appData.configs) {
+    const primary = inboundPrimary(cfg);
+    primaries.set(primary.id, primary);
+  }
+  const configPicks: Array<string | undefined> = [];
+  for (const primary of primaries.values()) {
+    if (!primary.outboundId) continue;
+    if (activeInboundMembers(primary).length === 0) continue;
+    const support = outboundEngineSupport(primary.protocol, sharedInbound(primary));
+    if (!support.directOnly) configPicks.push(primary.outboundId);
+  }
+  locationSidecars.reconcile(
+    settings,
+    LocationSidecars.usedOutboundIds(settings, configPicks),
+  );
+}
+function outboundViewWithRuntime() {
+  reconcileLocationSidecars();
+  return buildOutboundView(appData.outboundSettings, {
+    runtime: locationSidecars.runtime(),
+    binaries: locationSidecars.binaries(),
+  });
 }
 
 // --- Kernel interfaces: WireGuard (1.2.7) + AmneziaWG (1.2.12) -----------
@@ -1843,6 +1923,7 @@ function copyInboundServerSettings(from: StoredConfig, to: StoredConfig): void {
   to.shadowtlsInnerKey = from.shadowtlsInnerKey;
   to.shadowtlsInnerPort = from.shadowtlsInnerPort;
   to.sharedServerKey = from.sharedServerKey;
+  to.outboundId = from.outboundId;
   to.inboundTrafficUsedBytes = from.inboundTrafficUsedBytes;
   to.lastCounterBytes = from.lastCounterBytes;
   if (from.sshHostKey && !to.sshHostKey) to.sshHostKey = from.sshHostKey;
@@ -1888,6 +1969,9 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
   if (shared ? liveMembers.length === 0 : config.status !== 'active') {
     return false;
   }
+  // Tor/Psiphon sidecars for this inbound's egress must be up (or
+  // honestly down) before the core points at their local SOCKS.
+  reconcileLocationSidecars();
 
   const protocol = normalizeProtocol(config.protocol);
   const kernelKind = kernelKindOf(protocol);
@@ -2011,7 +2095,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         yamlPath,
         buildHysteria2ServerYaml({
           port: config.port, password: config.password, certFile, keyFile, obfsPassword: config.obfsPassword,
-          outboundSettings: appData.outboundSettings,
+          outboundSettings: outboundSettingsForConfig(appData.outboundSettings, config.outboundId),
           users: shared ? liveMembers.map((m) => ({ username: inboundUsernameOf(m), password: m.password })) : undefined,
         }),
         { mode: 0o600 },
@@ -2049,7 +2133,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         uuids: liveMembers.map((m) => m.password), sni: config.sni,
         privateKey: config.realityPrivateKey, shortId: config.realityShortId,
         wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
-        outboundSettings: appData.outboundSettings,
+        outboundSettings: outboundSettingsForConfig(appData.outboundSettings, config.outboundId),
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
       addProcessLog(config.id, `Starting Xray ${protocol} on TCP ${config.port}${protocol === 'vless' ? ` dest=${config.sni}:443` : ''}`);
@@ -2125,7 +2209,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
         users: liveMembers.map((m) => ({ name: m.id, password: m.password, uuid: m.tuicUuid })),
         serverKey: shared && protocol === 'ss2022' ? config.sharedServerKey : undefined,
         uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion), shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort, handshakeServer: config.sni,
-        outboundSettings: appData.outboundSettings,
+        outboundSettings: outboundSettingsForConfig(appData.outboundSettings, config.outboundId),
         tailscaleStateRoot: path.join(DATA_DIR, 'tailscale', config.id),
       }), null, 2), { mode: 0o600 });
       try { fs.chmodSync(cfgPath, 0o600); } catch {}
@@ -2149,13 +2233,13 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     addProcessLog(config.id, `Process started (PID: ${child.pid}) listening on ${isUdpProtocol(protocol) ? 'UDP' : '0.0.0.0'}:${config.port}`);
     setConfigProcessError(config.id, '');
 
-    if (isOutboundRoutingActive(appData.outboundSettings)) {
+    if (isOutboundRoutingActive(outboundSettingsForConfig(appData.outboundSettings, config.outboundId))) {
       const support = outboundEngineSupport(protocol, shared);
       addProcessLog(
         config.id,
         support.directOnly
-          ? `Outbound routing is configured (${outboundSummary(appData.outboundSettings)}), but ${protocol} on ${support.engine} has no outbound support and stays direct`
-          : `Outbound routing applied on ${support.engine}: ${outboundSummary(appData.outboundSettings)}${support.warp ? '' : ' (WARP/protocol rules do not apply on this engine)'}`,
+          ? `Outbound routing is configured (${outboundSummary(outboundSettingsForConfig(appData.outboundSettings, config.outboundId))}), but ${protocol} on ${support.engine} has no outbound support and stays direct`
+          : `Outbound routing applied on ${support.engine}: ${outboundSummary(outboundSettingsForConfig(appData.outboundSettings, config.outboundId))}${support.warp ? '' : ' (WARP/protocol rules do not apply on this engine)'}${config.outboundId ? ` (config outbound ${config.outboundId})` : ''}`,
       );
     }
 
@@ -2255,6 +2339,7 @@ function toAdminConfig(cfg: StoredConfig) {
         obfsPassword: primary.obfsPassword,
         portRangeEnd: primary.portRangeEnd,
         hopIntervalSec: primary.hopIntervalSec,
+        outboundId: primary.outboundId,
         realityPublicKey: primary.realityPublicKey,
         realityShortId: primary.realityShortId,
         wsPath: primary.wsPath,
@@ -2699,10 +2784,12 @@ function startWatchdog(): void {
 }
 
 process.on('SIGTERM', async () => {
+  locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
 });
 process.on('SIGINT', async () => {
+  locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
 });
@@ -2902,6 +2989,7 @@ function createStoredConfig(
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
+    outboundId: v.outboundId,
     externalSubs: v.externalSubs.length
       ? v.externalSubs.map((s) => ({
           id: s.id || 'ext-' + crypto.randomBytes(6).toString('hex'),
@@ -4604,7 +4692,23 @@ async function startServer() {
   // empty secret keeps the stored value). Saving restarts only the
   // engines that actually apply outbound settings.
   api.get('/outbounds', requireAuth, (_req: Request, res: Response) => {
-    res.json(buildOutboundView(appData.outboundSettings));
+    res.json(outboundViewWithRuntime());
+  });
+
+  // Test one Tor/Psiphon outbound: real exit probe through its local
+  // SOCKS (starts transiently when unused, stops again afterwards).
+  api.post('/outbounds/:id/test', requireAuth, async (req: Request, res: Response) => {
+    const settings = normalizeOutboundSettings(appData.outboundSettings);
+    const def = settings.outbounds.find((o) => o.id === req.params.id);
+    if (!def || !isLocationOutboundType(def.type)) {
+      res.status(404).json({ error: 'Tor/Psiphon outbound not found' });
+      return;
+    }
+    reconcileLocationSidecars();
+    const runtime = await locationSidecars.test(def.id);
+    addAudit(appData, 'outbounds.test', `${def.name} (${def.type} ${def.country}) -> ${runtime?.state || 'unknown'}${runtime?.exitCountry ? ` exit=${runtime.exitCountry}` : ''}`);
+    saveData(appData);
+    res.json({ ...outboundViewWithRuntime(), tested: def.id, runtime: runtime || null });
   });
 
   api.put('/outbounds', requireAuth, async (req: Request, res: Response) => {
@@ -4622,6 +4726,7 @@ async function startServer() {
       `${outboundSummary(validated.value)} outbounds=${validated.value.outbounds.length}`,
     );
     saveData(appData);
+    reconcileLocationSidecars();
     let restarted = 0;
     if (before !== after) {
       const primaries = new Map<string, StoredConfig>();
@@ -4636,7 +4741,8 @@ async function startServer() {
         if (await startAnyTlsServer(primary, 'outbound settings changed')) restarted++;
       }
     }
-    res.json({ ...buildOutboundView(appData.outboundSettings), restarted });
+    reconcileLocationSidecars();
+    res.json({ ...outboundViewWithRuntime(), restarted });
   });
 
   // Kernel server settings (1.2.7 WireGuard, 1.2.12 AmneziaWG): one
@@ -4847,7 +4953,7 @@ async function startServer() {
         sni: dest, sniList: [dest],
         trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
         notes: base.notes, tags: base.tags, insecure: true,
-      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays,
+      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays, outboundId: base.outboundId,
       });
       if (!validated.ok) continue;
       const sibling = createStoredConfig(validated, groupId);
@@ -4897,6 +5003,7 @@ async function startServer() {
       body.portRangeEnd = joinTarget.portRangeEnd;
       body.hopIntervalSec = joinTarget.hopIntervalSec;
       body.tuicCongestion = joinTarget.tuicCongestion;
+      body.outboundId = inboundPrimary(joinTarget).outboundId;
     }
     // Kernel protocols always join their one interface: the settings
     // port is authoritative, whatever port the client suggested.
@@ -4909,6 +5016,13 @@ async function startServer() {
     const validated = validateConfigInput(body);
     if (!validated.ok) {
       return { status: 400, payload: { error: validated.error, field: validated.field } };
+    }
+    if (validated.value.outboundId) {
+      const target = normalizeOutboundSettings(appData.outboundSettings).outbounds
+        .find((o) => o.id === validated.value.outboundId);
+      if (!target || !target.enabled) {
+        return { status: 400, payload: { error: 'Chosen outbound does not exist or is disabled', field: 'outboundId' } };
+      }
     }
     const joinInboundId = joinTarget
       ? joinTarget.inboundId || joinTarget.id
@@ -5248,6 +5362,7 @@ async function startServer() {
     }
     const label = `${cfg.remark} port ${cfg.port}${apiActorLabel(req)}`;
     await deleteConfig(cfg);
+    reconcileLocationSidecars();
     addAudit(appData, 'config.delete', label);
     saveData(appData);
     res.json({ success: true });
@@ -5394,6 +5509,7 @@ async function startServer() {
       expireDays: base.expireDays,
       notes: base.notes,
       userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays,
+      outboundId: typeof body.outboundId === 'string' ? body.outboundId : base.outboundId,
       tags: base.tags,
       insecure: true,
       obfsEnabled: protocol === 'hysteria2',
@@ -5475,7 +5591,7 @@ async function startServer() {
       hopIntervalSec: body.hopIntervalSec,
       tlsSource: body.tlsSource,
       tuicCongestion: body.tuicCongestion,
-      userGroup: body.userGroup, expireOnFirstUse: body.expireOnFirstUse, trafficResetDays: body.trafficResetDays,
+      userGroup: body.userGroup, expireOnFirstUse: body.expireOnFirstUse, trafficResetDays: body.trafficResetDays, outboundId: body.outboundId,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -5649,6 +5765,7 @@ async function startServer() {
       externalSubs: body.externalSubs !== undefined ? body.externalSubs : cfg.externalSubs,
       wgAddress: body.wgAddress !== undefined ? body.wgAddress : cfg.wgAddress,
       awgAddress: body.awgAddress !== undefined ? body.awgAddress : cfg.awgAddress,
+      outboundId: body.outboundId !== undefined ? body.outboundId : cfg.outboundId,
     };
     const mergedKernelKind = kernelKindOf(merged.protocol);
     if (mergedKernelKind) {
@@ -5683,6 +5800,7 @@ async function startServer() {
       merged.portRangeEnd = primary.portRangeEnd;
       merged.hopIntervalSec = primary.hopIntervalSec;
       merged.tuicCongestion = primary.tuicCongestion;
+      merged.outboundId = primary.outboundId;
     }
     if (isUuidProtocol(merged.protocol) && !isValidUuid(merged.password)) merged.password = crypto.randomUUID();
     if (merged.protocol === 'ss2022' && !isValidSs2022Key(merged.password)) merged.password = generateSs2022Key();
@@ -5690,6 +5808,14 @@ async function startServer() {
     if (!validated.ok) {
       res.status(400).json({ error: validated.error, field: validated.field });
       return;
+    }
+    if (validated.value.outboundId) {
+      const target = normalizeOutboundSettings(appData.outboundSettings).outbounds
+        .find((o) => o.id === validated.value.outboundId);
+      if (!target || !target.enabled) {
+        res.status(400).json({ error: 'Chosen outbound does not exist or is disabled', field: 'outboundId' });
+        return;
+      }
     }
     const v = validated.value;
     const conflict = portConflict(
@@ -5725,6 +5851,7 @@ async function startServer() {
         return;
       }
     }
+    const oldOutboundId = cfg.outboundId;
     const oldWgAddress = cfg.wgAddress;
     const oldAwgAddress = cfg.awgAddress;
     const oldPort = cfg.port;
@@ -5783,6 +5910,7 @@ async function startServer() {
     cfg.expireOnFirstUse = v.expireOnFirstUse || undefined;
     cfg.trafficResetDays = v.trafficResetDays || undefined;
     cfg.extraHosts = v.extraHosts.length ? v.extraHosts : undefined;
+    cfg.outboundId = v.outboundId;
     cfg.externalSubs = v.externalSubs.length
       ? v.externalSubs.map((s) => {
           const existing = (cfg.externalSubs || []).find((x) => x.url === s.url);
@@ -5861,7 +5989,7 @@ async function startServer() {
     if (activeInboundMembers(cfg).length > 0) {
       if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || cfg.wgAddress !== oldWgAddress || cfg.awgAddress !== oldAwgAddress || v.sni !== oldSniForConvert || processStatusFor(cfg) !== 'running' || isSharedMember) {
+      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || cfg.wgAddress !== oldWgAddress || cfg.awgAddress !== oldAwgAddress || v.sni !== oldSniForConvert || cfg.outboundId !== oldOutboundId || processStatusFor(cfg) !== 'running' || isSharedMember) {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
@@ -6804,6 +6932,9 @@ async function startServer() {
       tailscaleOutbounds: normalizeOutboundSettings(appData.outboundSettings).outbounds
         .filter((o) => o.type === 'tailscale')
         .map((o) => o.name),
+      locationOutbounds: normalizeOutboundSettings(appData.outboundSettings).outbounds
+        .filter((o) => isLocationOutboundType(o.type))
+        .map((o) => `${o.name} (${o.type} ${o.country}, ${locationSidecars.runtime()[o.id]?.state || 'down'})`),
       processes: appData.configs.map((c, i) => ({
         remark: c.remark,
         protocol: normalizeProtocol(c.protocol),
@@ -7353,6 +7484,7 @@ async function startServer() {
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
     try {
       await expireOverdueConfigs();
+      reconcileLocationSidecars();
       await syncAllAnyTlsProcesses();
       startWatchdog();
       syncTrafficCounters().catch(() => {});

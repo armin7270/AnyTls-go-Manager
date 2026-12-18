@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.12';
+export const PANEL_VERSION = '1.2.13';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -754,6 +754,10 @@ export interface StoredConfig {
   awgLastRxBytes?: number | null;
   awgLastTxBytes?: number | null;
   awgLastHandshakeAt?: string | null;
+  /** Per-inbound egress (1.2.13): outbound id chosen on the PRIMARY
+   *  config; absent = the global default outbound. Shared members use
+   *  the primary's choice (one inbound process, one egress). */
+  outboundId?: string;
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -1199,14 +1203,19 @@ export function buildApiStats(configs: StoredConfig[], now: Date = new Date()): 
 // core config is byte-identical to 1.2.4.
 // ---------------------------------------------------------------------------
 
-export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale';
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale' | 'tor' | 'psiphon';
 export const DIRECT_OUTBOUND_ID = 'direct';
-export const OUTBOUNDS_MAX = 16;
+export const OUTBOUNDS_MAX = 24;
 export const ROUTING_RULES_MAX = 64;
 export const ROUTING_CONDITIONS_MAX = 64;
 export const WARP_DEFAULT_ENDPOINT_PORT = 2408;
 export const WARP_DEFAULT_LOCAL_ADDRESS = '172.16.0.2/32';
 export const WARP_DEFAULT_MTU = 1280;
+/** Location outbounds (1.2.13): Tor/Psiphon sidecars, one local SOCKS5
+ *  each on 127.0.0.1. Ports are server-allocated, unique, in this range. */
+export const LOCATION_OUTBOUND_PORT_MIN = 19000;
+export const LOCATION_OUTBOUND_PORT_MAX = 19999;
+export const LOCATION_OUTBOUND_MAX_EACH = 8;
 
 export interface OutboundDef {
   id: string;
@@ -1244,6 +1253,10 @@ export interface OutboundDef {
   advertiseExitNode?: boolean;
   /** CIDRs advertised into the tailnet as reachable via this node. */
   advertiseRoutes?: string[];
+  /** Tor/Psiphon (1.2.13) exit country, ISO 3166-1 alpha-2 uppercase. */
+  country?: string;
+  /** Tor/Psiphon sidecar SOCKS5 port on 127.0.0.1 (server-allocated). */
+  localPort?: number;
 }
 
 /** Sniffed application protocols a routing rule can match. */
@@ -1270,6 +1283,11 @@ export interface OutboundSettings {
   outbounds: OutboundDef[];
   defaultOutboundId: string;
   rules: RoutingRule[];
+  /** Psiphon base config JSON pasted by the admin (1.2.13). Write-only:
+   *  stored server-side, never returned; the panel only overwrites
+   *  EgressRegion/LocalSocksProxyPort/ListenInterface/DataRootDirectory
+   *  per instance. Absent = Psiphon outbounds cannot start. */
+  psiphonBaseConfig?: string;
 }
 
 export function defaultOutboundSettings(): OutboundSettings {
@@ -1375,6 +1393,128 @@ function cleanAdvertiseRoutes(raw: unknown): string[] | null {
   return out;
 }
 
+
+/** ISO 3166-1 alpha-2 country for Tor/Psiphon exits; null when invalid. */
+export function normalizeCountryCode(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const cc = v.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc) || cc === 'XX' || cc === 'ZZ') return null;
+  try {
+    const regions = (Intl as any).supportedValuesOf?.('region') as string[] | undefined;
+    if (Array.isArray(regions) && regions.length && !regions.includes(cc)) return null;
+  } catch { /* older ICU: shape check above is the floor */ }
+  return cc;
+}
+export function isLocationOutboundType(t: unknown): t is 'tor' | 'psiphon' {
+  return t === 'tor' || t === 'psiphon';
+}
+/** Assigns unique localPort values (19000-19999) to Tor/Psiphon entries,
+ *  keeping an existing valid unique port so restarts keep the same SOCKS
+ *  address the cores already point at. Mutates and returns the list. */
+export function allocateLocationPorts(outbounds: OutboundDef[]): OutboundDef[] {
+  const used = new Set<number>();
+  for (const o of outbounds) {
+    if (!isLocationOutboundType(o.type)) continue;
+    const port = Number(o.localPort);
+    if (Number.isInteger(port) && port >= LOCATION_OUTBOUND_PORT_MIN &&
+        port <= LOCATION_OUTBOUND_PORT_MAX && !used.has(port)) {
+      o.localPort = port; used.add(port);
+    } else {
+      o.localPort = undefined;
+    }
+  }
+  for (const o of outbounds) {
+    if (!isLocationOutboundType(o.type) || o.localPort) continue;
+    for (let port = LOCATION_OUTBOUND_PORT_MIN; port <= LOCATION_OUTBOUND_PORT_MAX; port++) {
+      if (!used.has(port)) { o.localPort = port; used.add(port); break; }
+    }
+  }
+  return outbounds;
+}
+/** Psiphon base config must be a JSON object; returns normalized text. */
+export function validatePsiphonBaseConfig(v: unknown): string | null {
+  if (typeof v !== 'string' || !v.trim() || v.length > 262144) return null;
+  try {
+    const parsed = JSON.parse(v);
+    if (!isPlainObject(parsed)) return null;
+    return JSON.stringify(parsed);
+  } catch { return null; }
+}
+/** Per-instance Psiphon config: admin base + only the fields we own. */
+export function buildPsiphonConfig(
+  baseConfig: string, country: string, localPort: number, dataDir: string,
+): Record<string, unknown> | null {
+  const clean = validatePsiphonBaseConfig(baseConfig);
+  const cc = normalizeCountryCode(country);
+  if (!clean || !cc) return null;
+  const cfg = JSON.parse(clean) as Record<string, unknown>;
+  cfg.EgressRegion = cc;
+  cfg.LocalSocksProxyPort = localPort;
+  cfg.ListenInterface = '127.0.0.1';
+  cfg.DataRootDirectory = dataDir;
+  // Notices on stdout are how the panel learns region/egress honestly.
+  cfg.EmitDiagnosticNotices = true;
+  cfg.EmitBytesTransferred = false;
+  return cfg;
+}
+/** Per-instance torrc: local-only SOCKS, pinned exit country. */
+export function buildTorrc(opts: {
+  country: string; localPort: number; controlPort: number;
+  dataDir: string; cookieAuthFile: string;
+}): string {
+  const cc = normalizeCountryCode(opts.country) || 'US';
+  return [
+    'ClientOnly 1',
+    `SocksPort 127.0.0.1:${opts.localPort}`,
+    'SocksPolicy accept 127.0.0.1',
+    'SocksPolicy reject *',
+    `ControlPort 127.0.0.1:${opts.controlPort}`,
+    'CookieAuthentication 1',
+    `CookieAuthFile ${opts.cookieAuthFile}`,
+    `DataDirectory ${opts.dataDir}`,
+    `ExitNodes {${cc}}`,
+    'StrictNodes 1',
+    'GeoIPExcludeUnknown 1',
+    'Log notice stdout',
+    'SafeLogging 1',
+    '',
+  ].join('\n');
+}
+/** Tor bootstrap percent from a log/control line; null when absent. */
+export function parseTorBootstrap(line: string): number | null {
+  const m = /Bootstrapped\s+(\d{1,3})%/.exec(line) ||
+    /PROGRESS=(\d{1,3})/.exec(line);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
+}
+export interface PsiphonNotice {
+  type: string;
+  region?: string;
+  regions?: string[];
+}
+/** One Psiphon stdout notice line (JSON) -> typed facts; null otherwise.
+ *  Never echoes the raw line: notices can carry server details. */
+export function parsePsiphonNotice(line: string): PsiphonNotice | null {
+  const text = line.trim();
+  if (!text.startsWith('{')) return null;
+  try {
+    const obj = JSON.parse(text);
+    if (!isPlainObject(obj) || typeof obj.noticeType !== 'string') return null;
+    const data = isPlainObject(obj.data) ? obj.data : {};
+    const out: PsiphonNotice = { type: obj.noticeType };
+    const region = normalizeCountryCode(
+      (data as any).region ?? (data as any).Region ?? (data as any).egressRegion,
+    );
+    if (region) out.region = region;
+    const regionsRaw = (data as any).regions ?? (data as any).Regions;
+    if (Array.isArray(regionsRaw)) {
+      out.regions = [...new Set(regionsRaw.map(normalizeCountryCode).filter(Boolean) as string[])].sort();
+    }
+    return out;
+  } catch { return null; }
+}
+
 /**
  * Sanitizes one stored outbound; null when it cannot work at all (missing
  * host/key). Used by migration so old/hand-edited data never breaks boot:
@@ -1383,7 +1523,7 @@ function cleanAdvertiseRoutes(raw: unknown): string[] | null {
 function sanitizeOutbound(raw: unknown): OutboundDef | null {
   if (!isPlainObject(raw) || !validOutboundId(raw.id)) return null;
   const type = raw.type;
-  if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale') return null;
+  if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale' && type !== 'tor' && type !== 'psiphon') return null;
   if (type === 'direct') {
     return { id: DIRECT_OUTBOUND_ID, name: 'Direct', type, enabled: true };
   }
@@ -1432,6 +1572,15 @@ function sanitizeOutbound(raw: unknown): OutboundDef | null {
       acceptRoutes: raw.acceptRoutes === true,
       advertiseExitNode: raw.advertiseExitNode === true,
       ...(advertiseRoutes.length ? { advertiseRoutes } : {}),
+    };
+  }
+  if (type === 'tor' || type === 'psiphon') {
+    const country = normalizeCountryCode(raw.country);
+    if (!country) return null;
+    const localPort = Number(raw.localPort);
+    return {
+      id: raw.id, name, type, enabled, country,
+      ...(Number.isInteger(localPort) ? { localPort } : {}),
     };
   }
   const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
@@ -1506,11 +1655,24 @@ export function normalizeOutboundSettings(raw: unknown): OutboundSettings {
       rules.push(clean);
     }
   }
+  // Location sidecars (1.2.13): cap active instances, allocate ports.
+  for (const kind of ['tor', 'psiphon'] as const) {
+    let active = 0;
+    for (const o of outbounds) {
+      if (o.type === kind && o.enabled && ++active > LOCATION_OUTBOUND_MAX_EACH) o.enabled = false;
+    }
+  }
+  allocateLocationPorts(outbounds);
+  const enabledAfterCap = new Set(outbounds.filter((o) => o.enabled).map((o) => o.id));
   const defaultOutboundId =
-    stored && typeof stored.defaultOutboundId === 'string' && enabledIds.has(stored.defaultOutboundId)
+    stored && typeof stored.defaultOutboundId === 'string' && enabledAfterCap.has(stored.defaultOutboundId)
       ? stored.defaultOutboundId
       : DIRECT_OUTBOUND_ID;
-  return { outbounds, defaultOutboundId, rules };
+  const psiphonBaseConfig = stored ? validatePsiphonBaseConfig(stored.psiphonBaseConfig) : null;
+  return {
+    outbounds, defaultOutboundId, rules,
+    ...(psiphonBaseConfig ? { psiphonBaseConfig } : {}),
+  };
 }
 
 /**
@@ -1537,8 +1699,8 @@ export function validateOutboundSettingsInput(
   for (const raw of input.outbounds as unknown[]) {
     if (!isPlainObject(raw)) return fail('Each outbound must be an object', 'outbounds');
     const type = raw.type;
-    if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale') {
-      return fail('Outbound type must be direct, socks, http, warp or tailscale', 'outbounds');
+    if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale' && type !== 'tor' && type !== 'psiphon') {
+      return fail('Outbound type must be direct, socks, http, warp, tailscale, tor or psiphon', 'outbounds');
     }
     let id = typeof raw.id === 'string' ? raw.id.trim() : '';
     if (type === 'direct') {
@@ -1650,6 +1812,19 @@ export function validateOutboundSettingsInput(
       });
       continue;
     }
+    if (type === 'tor' || type === 'psiphon') {
+      const country = normalizeCountryCode(raw.country);
+      if (!country) {
+        return fail(`${type === 'tor' ? 'Tor' : 'Psiphon'} outbound "${name}": country must be an ISO alpha-2 code such as NL or US`, 'outbounds');
+      }
+      outbounds.push({
+        id, name, type, enabled: raw.enabled !== false, country,
+        // Keep the previously allocated SOCKS port for the same id+type;
+        // the client never chooses it (server-allocated, 19000-19999).
+        ...(prior && prior.type === type && prior.localPort ? { localPort: prior.localPort } : {}),
+      });
+      continue;
+    }
     const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
     if (!isValidHost(host)) return fail(`Outbound "${name}": host is not a valid hostname or IP`, 'outbounds');
     const port = Number(raw.port);
@@ -1730,7 +1905,36 @@ export function validateOutboundSettingsInput(
       domains: domains.value, ips: ips.value, protocols, network,
     });
   }
-  return { ok: true, value: { outbounds, defaultOutboundId, rules } };
+  for (const kind of ['tor', 'psiphon'] as const) {
+    const active = outbounds.filter((o) => o.type === kind && o.enabled).length;
+    if (active > LOCATION_OUTBOUND_MAX_EACH) {
+      return fail(`At most ${LOCATION_OUTBOUND_MAX_EACH} active ${kind === 'tor' ? 'Tor' : 'Psiphon'} outbounds are allowed`, 'outbounds');
+    }
+  }
+  allocateLocationPorts(outbounds);
+  // Psiphon base config is write-only like other secrets: absent/empty
+  // keeps the stored one, explicit null clears it.
+  let psiphonBaseConfig: string | undefined;
+  if (input.psiphonBaseConfig === null) {
+    psiphonBaseConfig = undefined;
+  } else if (typeof input.psiphonBaseConfig === 'string' && input.psiphonBaseConfig.trim()) {
+    const clean = validatePsiphonBaseConfig(input.psiphonBaseConfig);
+    if (!clean) return fail('Psiphon base config must be a JSON object (paste the full psiphon.config)', 'psiphonBaseConfig');
+    psiphonBaseConfig = clean;
+  } else if (input.psiphonBaseConfig !== undefined && typeof input.psiphonBaseConfig !== 'string') {
+    return fail('Psiphon base config must be a JSON object (paste the full psiphon.config)', 'psiphonBaseConfig');
+  } else {
+    psiphonBaseConfig = existing?.psiphonBaseConfig
+      ? validatePsiphonBaseConfig(existing.psiphonBaseConfig) || undefined
+      : undefined;
+  }
+  return {
+    ok: true,
+    value: {
+      outbounds, defaultOutboundId, rules,
+      ...(psiphonBaseConfig ? { psiphonBaseConfig } : {}),
+    },
+  };
 }
 
 /** True when egress differs from the factory direct-only behaviour. */
@@ -1740,7 +1944,8 @@ export function isOutboundRoutingActive(settings?: OutboundSettings | null): boo
   return (
     s.defaultOutboundId !== DIRECT_OUTBOUND_ID ||
     s.rules.some((r) => r.enabled) ||
-    s.outbounds.some((o) => o.type === 'tailscale' && o.enabled)
+    s.outbounds.some((o) => o.type === 'tailscale' && o.enabled) ||
+    s.outbounds.some((o) => isLocationOutboundType(o.type) && o.enabled)
   );
 }
 
@@ -1748,6 +1953,7 @@ export function isOutboundRoutingActive(settings?: OutboundSettings | null): boo
 export function outboundSecrets(settings?: OutboundSettings | null): string[] {
   if (!settings) return [];
   const out: string[] = [];
+  if (settings.psiphonBaseConfig) out.push(settings.psiphonBaseConfig);
   for (const o of settings.outbounds || []) {
     if (o.password) out.push(o.password);
     if (o.privateKey) out.push(o.privateKey);
@@ -2452,6 +2658,9 @@ export interface OutboundEngineSupport {
   warp: boolean;
   /** Tailscale endpoint egress applies (sing-box only, 1.2.7). */
   tailscale: boolean;
+  /** Tor/Psiphon location egress applies (local SOCKS5, TCP only, 1.2.13). */
+  tor: boolean;
+  psiphon: boolean;
   domainRouting: boolean;
   ipRouting: boolean;
   /** Sniffed protocols this engine can route on. */
@@ -2466,28 +2675,28 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
   if (isSingBoxProtocol(p) || (p === 'anytls' && shared)) {
     return {
       protocol: p, shared: p === 'anytls' ? shared : false, engine: 'sing-box',
-      chain: true, warp: true, tailscale: true, domainRouting: true, ipRouting: true,
+      chain: true, warp: true, tailscale: true, tor: true, psiphon: true, domainRouting: true, ipRouting: true,
       protocolRouting: [...ROUTING_PROTOCOLS], networkRouting: true, directOnly: false,
     };
   }
   if (isXrayProtocol(p)) {
     return {
       protocol: p, shared: false, engine: 'xray',
-      chain: true, warp: true, tailscale: false, domainRouting: true, ipRouting: true,
+      chain: true, warp: true, tailscale: false, tor: true, psiphon: true, domainRouting: true, ipRouting: true,
       protocolRouting: ['http', 'tls', 'quic', 'bittorrent'], networkRouting: true, directOnly: false,
     };
   }
   if (p === 'hysteria2') {
     return {
       protocol: p, shared: false, engine: 'hysteria2',
-      chain: true, warp: false, tailscale: false, domainRouting: true, ipRouting: true,
+      chain: true, warp: false, tailscale: false, tor: true, psiphon: true, domainRouting: true, ipRouting: true,
       protocolRouting: [], networkRouting: true, directOnly: false,
     };
   }
   return {
     protocol: p, shared: false,
     engine: p === 'ssh' ? 'sshd' : p === 'wireguard' ? 'wireguard-kernel' : p === 'amneziawg' ? 'amneziawg-kernel' : 'anytls-go',
-    chain: false, warp: false, tailscale: false, domainRouting: false, ipRouting: false,
+    chain: false, warp: false, tailscale: false, tor: false, psiphon: false, domainRouting: false, ipRouting: false,
     protocolRouting: [], networkRouting: false, directOnly: true,
   };
 }
@@ -2510,17 +2719,55 @@ export interface OutboundViewEntry extends Omit<OutboundDef, 'password' | 'priva
   hasPrivateKey: boolean;
   hasAuthKey: boolean;
 }
+export type OutboundRuntimeState = 'starting' | 'ready' | 'degraded' | 'down';
+export interface OutboundRuntimeStatus {
+  state: OutboundRuntimeState;
+  /** Why, when not ready (secret-free, honest). */
+  reason?: string;
+  exitIp?: string | null;
+  exitCountry?: string | null;
+  latencyMs?: number | null;
+  lastCheckAt?: string | null;
+  bootstrapPercent?: number | null;
+  availableRegions?: string[];
+  /** Masked tail of the sidecar log (ring buffer). */
+  logTail?: string[];
+}
 export interface OutboundView {
   outbounds: OutboundViewEntry[];
   defaultOutboundId: string;
   rules: RoutingRule[];
   engines: OutboundEngineSupport[];
   routingActive: boolean;
+  /** Psiphon base config present? (value itself never leaves, 1.2.13) */
+  hasPsiphonBaseConfig: boolean;
+  /** Sidecar binaries installed on this server. */
+  binaries: { tor: boolean; psiphon: boolean };
+  /** Live sidecar status per outbound id (Tor/Psiphon only). */
+  runtime: Record<string, OutboundRuntimeStatus>;
+  /** Honest warnings, e.g. UDP rules aimed at TCP-only exits. */
+  warnings: string[];
 }
 
 /** Masked view for the panel API: secrets never leave the server. */
-export function buildOutboundView(settings?: OutboundSettings | null): OutboundView {
+export function buildOutboundView(
+  settings?: OutboundSettings | null,
+  extra: {
+    runtime?: Record<string, OutboundRuntimeStatus>;
+    binaries?: { tor: boolean; psiphon: boolean };
+  } = {},
+): OutboundView {
   const s = normalizeOutboundSettings(settings);
+  const warnings: string[] = [];
+  for (const rule of s.rules) {
+    if (!rule.enabled) continue;
+    const target = s.outbounds.find((o) => o.id === rule.outboundId);
+    if (target && isLocationOutboundType(target.type) && rule.network === 'udp') {
+      warnings.push(
+        `Routing rule "${rule.name}" sends UDP to ${target.name} (${target.type === 'tor' ? 'Tor' : 'Psiphon'}), which is TCP-only: UDP traffic to that exit will fail, it is never silently sent direct.`,
+      );
+    }
+  }
   return {
     outbounds: s.outbounds.map((o) => {
       const { password, privateKey, authKey, ...rest } = o;
@@ -2530,7 +2777,25 @@ export function buildOutboundView(settings?: OutboundSettings | null): OutboundV
     rules: s.rules,
     engines: outboundEngineMatrix(),
     routingActive: isOutboundRoutingActive(s),
+    hasPsiphonBaseConfig: Boolean(s.psiphonBaseConfig),
+    binaries: extra.binaries || { tor: false, psiphon: false },
+    runtime: extra.runtime || {},
+    warnings,
   };
+}
+
+/** Settings as one inbound sees them (1.2.13): the primary config's
+ *  outboundId becomes that inbound's default; rules still win first.
+ *  Unknown/disabled ids fall back to the global default. */
+export function outboundSettingsForConfig(
+  settings: OutboundSettings | null | undefined,
+  outboundId: string | null | undefined,
+): OutboundSettings {
+  const s = normalizeOutboundSettings(settings);
+  if (!outboundId) return s;
+  const target = s.outbounds.find((o) => o.id === outboundId && o.enabled);
+  if (!target) return s;
+  return { ...s, defaultOutboundId: target.id };
 }
 
 // --- Per-engine effective settings + core config parts ---------------------
@@ -2615,12 +2880,17 @@ export function buildSingBoxOutboundParts(
   for (const o of eff.list) {
     if (o.type === 'direct') {
       outbounds.push({ type: 'direct', tag: 'direct' });
-    } else if (o.type === 'socks' || o.type === 'http') {
+    } else if (o.type === 'socks' || o.type === 'http' || isLocationOutboundType(o.type)) {
+      // Tor/Psiphon (1.2.13) are local SOCKS5 sidecars, TCP only.
+      const location = isLocationOutboundType(o.type);
       outbounds.push({
-        type: o.type, tag: outboundTag(o.id), server: o.host, server_port: o.port,
-        ...(o.username ? { username: o.username } : {}),
-        ...(o.password ? { password: o.password } : {}),
-        ...(o.type === 'socks' ? { version: '5' } : {}),
+        type: location ? 'socks' : o.type, tag: outboundTag(o.id),
+        server: location ? '127.0.0.1' : o.host,
+        server_port: location ? o.localPort : o.port,
+        ...(o.username && !location ? { username: o.username } : {}),
+        ...(o.password && !location ? { password: o.password } : {}),
+        ...(o.type === 'socks' || location ? { version: '5' } : {}),
+        ...(location ? { network: 'tcp' } : {}),
       });
     } else if (o.type === 'tailscale') {
       const root = (opts.tailscaleStateRoot || 'tailscale-state').replace(/\/+$/, '');
@@ -2702,13 +2972,15 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
   for (const o of eff.list) {
     if (o.type === 'direct') {
       built.set(o.id, direct);
-    } else if (o.type === 'socks' || o.type === 'http') {
+    } else if (o.type === 'socks' || o.type === 'http' || isLocationOutboundType(o.type)) {
+      const location = isLocationOutboundType(o.type);
       built.set(o.id, {
-        tag: outboundTag(o.id), protocol: o.type,
+        tag: outboundTag(o.id), protocol: location ? 'socks' : o.type,
         settings: {
           servers: [{
-            address: o.host, port: o.port,
-            ...(o.username ? { users: [{ user: o.username, pass: o.password || '' }] } : {}),
+            address: location ? '127.0.0.1' : o.host,
+            port: location ? o.localPort : o.port,
+            ...(o.username && !location ? { users: [{ user: o.username, pass: o.password || '' }] } : {}),
           }],
         },
       });
@@ -2775,11 +3047,14 @@ export function buildHysteriaOutboundYamlLines(settings?: OutboundSettings | nul
     lines.push(`  - name: ${JSON.stringify(hysteriaOutboundName(o.id))}`);
     if (o.type === 'direct') {
       lines.push('    type: direct');
-    } else if (o.type === 'socks') {
-      const addr = isValidIpv6(o.host || '') ? `[${o.host}]:${o.port}` : `${o.host}:${o.port}`;
+    } else if (o.type === 'socks' || isLocationOutboundType(o.type)) {
+      const location = isLocationOutboundType(o.type);
+      const addr = location
+        ? `127.0.0.1:${o.localPort}`
+        : isValidIpv6(o.host || '') ? `[${o.host}]:${o.port}` : `${o.host}:${o.port}`;
       lines.push('    type: socks5', '    socks5:', `      addr: ${JSON.stringify(addr)}`);
-      if (o.username) lines.push(`      username: ${JSON.stringify(o.username)}`);
-      if (o.password) lines.push(`      password: ${JSON.stringify(o.password)}`);
+      if (o.username && !location) lines.push(`      username: ${JSON.stringify(o.username)}`);
+      if (o.password && !location) lines.push(`      password: ${JSON.stringify(o.password)}`);
     } else if (o.type === 'http') {
       const auth = o.username
         ? `${encodeURIComponent(o.username)}${o.password ? `:${encodeURIComponent(o.password)}` : ''}@`
@@ -3842,6 +4117,8 @@ export interface NormalizedConfigInput {
   wgAddress?: string;
   /** AmneziaWG (1.2.12) requested tunnel address /32; undefined = auto. */
   awgAddress?: string;
+  /** Per-inbound egress outbound id (1.2.13); undefined = global default. */
+  outboundId?: string;
 }
 
 export function validateConfigInput(
@@ -4103,12 +4380,19 @@ export function validateConfigInput(
     }
     awgAddress = input.awgAddress.trim();
   }
+  let outboundId: string | undefined;
+  if (input.outboundId !== undefined && input.outboundId !== null && input.outboundId !== '') {
+    if (!validOutboundId(input.outboundId)) {
+      return fail('outboundId must be an existing outbound id (leave empty for the global default)', 'outboundId');
+    }
+    outboundId = input.outboundId;
+  }
   const extraHostsChecked = validateExtraHosts(input.extraHosts);
   if (!extraHostsChecked.ok) return fail(extraHostsChecked.error || 'invalid extraHosts', 'extraHosts');
   const externalSubsChecked = validateExternalSubs(input.externalSubs);
   if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress, awgAddress } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress, awgAddress, outboundId } };
 }
 
 // ---------------------------------------------------------------------------
@@ -6354,6 +6638,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       expireOnFirstUse: raw.expireOnFirstUse,
       trafficResetDays: raw.trafficResetDays,
       extraHosts: raw.extraHosts,
+      outboundId: raw.outboundId,
       wgAddress: raw.wgAddress,
       awgAddress: raw.awgAddress,
       externalSubs: Array.isArray(raw.externalSubs)
@@ -6469,6 +6754,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           ? raw.inboundTrafficUsedBytes
           : undefined,
       extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
+      outboundId: v.outboundId,
       wgPrivateKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey) ? (raw.wgPrivateKey as string).trim() : undefined,
       wgPublicKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey)
         ? wireGuardPublicKeyFromPrivate(raw.wgPrivateKey) || undefined
@@ -6987,6 +7273,8 @@ export interface DiagnosticInput {
   } | null;
   /** Tailscale outbound names only (auth keys never leave). */
   tailscaleOutbounds?: string[];
+  /** Tor/Psiphon location outbounds: name/type/country/state only. */
+  locationOutbounds?: string[];
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
 }
@@ -7145,6 +7433,9 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   }
   if (input.tailscaleOutbounds?.length) {
     lines.push(`Tailscale outbounds: ${input.tailscaleOutbounds.join(', ')} (auth key masked)`);
+  }
+  if (input.locationOutbounds?.length) {
+    lines.push(`Location outbounds (Tor/Psiphon, TCP only): ${input.locationOutbounds.join(', ')}`);
   }
   lines.push('');
   lines.push(`-- ${L.processes} --`);

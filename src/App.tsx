@@ -1439,7 +1439,7 @@ function ConfigFormModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { t, toast } = useUi();
+  const { t, toast, lang } = useUi();
   const [remark, setRemark] = useState(editing?.remark ?? '');
   const [protocol, setProtocol] = useState<ConfigProtocol>(editing?.protocol ?? 'anytls');
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
@@ -1483,6 +1483,18 @@ function ConfigFormModal({
   const [externalSubsText, setExternalSubsText] = useState(
     (editing?.externalSubs ?? []).map((x) => (x.name && x.name !== 'External' ? `${x.name}|${x.url}` : x.url)).join('\n'),
   );
+  const [outboundId, setOutboundId] = useState(editing?.outboundId ?? '');
+  const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
+  const [outboundDefaultId, setOutboundDefaultId] = useState('direct');
+  useEffect(() => {
+    let alive = true;
+    void api.getOutbounds().then((view) => {
+      if (!alive) return;
+      setOutboundOptions(view.outbounds.filter((o) => o.enabled));
+      setOutboundDefaultId(view.defaultOutboundId);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
   const editingShared = Boolean(editing?.sharedInbound);
   const joinTarget = sharedJoinId ? configs.find((c) => c.id === sharedJoinId) : undefined;
   const joinOptions = configs.filter(
@@ -1570,6 +1582,7 @@ function ConfigFormModal({
             : { name: 'External', url: line, enabled: true };
         }),
       sharedInboundId: !editing && joinTarget ? joinTarget.id : undefined,
+      outboundId: joinTarget ? joinTarget.outboundId || '' : outboundId,
     };
     setBusy(true);
     setServerError('');
@@ -1812,6 +1825,30 @@ function ConfigFormModal({
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('externalSubsNote')}</span>
           </Field>
         </div>
+        <Field label={t('cfgOutbound')}>
+          <select
+            className="input"
+            value={joinTarget ? joinTarget.outboundId || '' : outboundId}
+            disabled={Boolean(joinTarget)}
+            onChange={(e) => setOutboundId(e.target.value)}
+          >
+            <option value="">
+              {t('cfgOutboundDefault')}
+              {(() => {
+                const def = outboundOptions.find((o) => o.id === outboundDefaultId);
+                return def ? ` — ${def.type === 'direct' ? t('obDirectName') : def.name}${def.country ? ` · ${countryLabel(def.country, lang)}` : ''}` : '';
+              })()}
+            </option>
+            {outboundOptions.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.type === 'direct' ? t('obDirectName') : o.name}
+                {o.country ? ` · ${countryLabel(o.country, lang)}` : ''}
+                {o.type === 'tor' ? ' · Tor' : o.type === 'psiphon' ? ' · Psiphon' : ''}
+              </option>
+            ))}
+          </select>
+          <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('cfgOutboundHint')}</span>
+        </Field>
         {protocol !== 'wireguard' && protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
 
         {serverError && (
@@ -4688,6 +4725,27 @@ const ROUTING_PROTOCOL_OPTIONS: RoutingProtocol[] = [
   'http', 'tls', 'quic', 'dns', 'bittorrent', 'ssh', 'rdp', 'ntp', 'stun',
 ];
 
+function countryOptions(lang: string): Array<{ code: string; label: string }> {
+  let codes: string[] = [];
+  try {
+    codes = ((Intl as any).supportedValuesOf?.('region') as string[] | undefined) || [];
+  } catch { codes = []; }
+  if (!codes.length) codes = ['NL', 'DE', 'US', 'GB', 'FR', 'SE', 'CH', 'CA', 'JP', 'SG', 'AU', 'FI', 'NO', 'AT', 'ES', 'IT'];
+  let names: Intl.DisplayNames | null = null;
+  try { names = new Intl.DisplayNames([lang === 'fa' ? 'fa' : 'en'], { type: 'region' }); } catch { names = null; }
+  return codes
+    .filter((c) => /^[A-Z]{2}$/.test(c))
+    .map((code) => ({ code, label: `${names?.of(code) || code} (${code})` }))
+    .sort((a, b) => a.label.localeCompare(b.label, lang === 'fa' ? 'fa' : 'en'));
+}
+function countryLabel(code: string | undefined, lang: string): string {
+  if (!code) return '';
+  try {
+    const names = new Intl.DisplayNames([lang === 'fa' ? 'fa' : 'en'], { type: 'region' });
+    return `${names.of(code) || code} (${code})`;
+  } catch { return code; }
+}
+
 function OutboundsSection() {
   const { t, lang, toast } = useUi();
   const [view, setView] = useState<OutboundView | null>(null);
@@ -4697,9 +4755,13 @@ function OutboundsSection() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [psiphonBase, setPsiphonBase] = useState('');
+  const [testingId, setTestingId] = useState('');
+  const countries = useMemo(() => countryOptions(lang), [lang]);
 
   const apply = useCallback((next: OutboundView) => {
     setView(next);
+    setPsiphonBase('');
     setOutbounds(
       next.outbounds.map((o) => ({
         ...o,
@@ -4736,6 +4798,14 @@ function OutboundsSection() {
     void load();
   }, [load]);
 
+  // Live sidecar status refresh without clobbering drafts.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void api.getOutbounds().then((next) => setView(next)).catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, []);
+
   const payload = useCallback(() => ({
     outbounds: outbounds.map((o) => ({
       id: o.id,
@@ -4761,8 +4831,10 @@ function OutboundsSection() {
       acceptRoutes: Boolean(o.acceptRoutes),
       advertiseExitNode: Boolean(o.advertiseExitNode),
       advertiseRoutes: o.advertiseRoutesText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
+      country: o.country || '',
     })),
     defaultOutboundId: defaultId,
+    psiphonBaseConfig: psiphonBase,
     rules: rules.map((r) => ({
       id: r.id,
       name: r.name,
@@ -4773,7 +4845,7 @@ function OutboundsSection() {
       protocols: r.protocols,
       network: r.network,
     })),
-  }), [outbounds, defaultId, rules]);
+  }), [outbounds, defaultId, rules, psiphonBase]);
 
   const dirty = useMemo(() => {
     if (!view) return false;
@@ -4792,8 +4864,10 @@ function OutboundsSection() {
         exitNode: o.exitNode || '', acceptRoutes: Boolean(o.acceptRoutes),
         advertiseExitNode: Boolean(o.advertiseExitNode),
         advertiseRoutes: o.advertiseRoutes || [],
+        country: o.country || '',
       })),
       defaultOutboundId: view.defaultOutboundId,
+      psiphonBaseConfig: '',
       rules: view.rules,
     });
     return current !== saved;
@@ -4812,12 +4886,24 @@ function OutboundsSection() {
     }
   };
 
+  const testOutbound = async (id: string) => {
+    setTestingId(id);
+    try {
+      const next = await api.testOutbound(id);
+      setView(next);
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setTestingId('');
+    }
+  };
+
   const patchOutbound = (id: string, patch: Partial<OutboundDraft>) =>
     setOutbounds((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
   const patchRule = (id: string, patch: Partial<RoutingRuleDraft>) =>
     setRules((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
 
-  const addOutbound = (type: 'socks' | 'http' | 'warp' | 'tailscale') => {
+  const addOutbound = (type: 'socks' | 'http' | 'warp' | 'tailscale' | 'tor' | 'psiphon') => {
     const id = 'ob-' + Math.random().toString(36).slice(2, 10);
     const base: OutboundDraft = {
       id, name: '', type, enabled: true, hasPassword: false, hasPrivateKey: false, hasAuthKey: false,
@@ -4825,7 +4911,9 @@ function OutboundsSection() {
       hostname: '', controlUrl: '', exitNode: '', acceptRoutes: true,
       advertiseExitNode: false, advertiseRoutes: [],
     };
-    if (type === 'tailscale') {
+    if (type === 'tor' || type === 'psiphon') {
+      Object.assign(base, { name: type === 'tor' ? 'Tor NL' : 'Psiphon NL', country: 'NL' });
+    } else if (type === 'tailscale') {
       Object.assign(base, { name: 'Tailscale' });
     } else if (type === 'warp') {
       Object.assign(base, {
@@ -4873,7 +4961,9 @@ function OutboundsSection() {
       : type === 'socks' ? t('obTypeSocks')
         : type === 'http' ? t('obTypeHttp')
           : type === 'tailscale' ? t('obTypeTailscale')
-            : t('obTypeWarp');
+            : type === 'tor' ? t('obTypeTor')
+              : type === 'psiphon' ? t('obTypePsiphon')
+                : t('obTypeWarp');
   const outboundName = (o: OutboundDraft) => (o.type === 'direct' ? t('obDirectName') : o.name || typeLabel(o.type));
 
   return (
@@ -4909,6 +4999,11 @@ function OutboundsSection() {
       {view && (
         <>
           <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('obHint')}</p>
+          {(view.warnings || []).map((w) => (
+            <p key={w} className="text-sm font-semibold rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--connecting)' }} role="alert">
+              {t('obUdpWarning')}
+            </p>
+          ))}
 
           <section className="card p-4 flex flex-col gap-3 min-w-0">
             <h2 className="text-base font-bold flex flex-wrap items-center gap-2 min-w-0">
@@ -4938,6 +5033,16 @@ function OutboundsSection() {
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <span className="badge badge-blue">{typeLabel(o.type)}</span>
                   {defaultId === o.id && <span className="badge badge-green">{t('obDefaultBadge')}</span>}
+                  {(o.type === 'tor' || o.type === 'psiphon') && (() => {
+                    const rt = view.runtime?.[o.id];
+                    const state = rt?.state || 'down';
+                    const label = state === 'ready' ? t('obStateReady') : state === 'starting' ? t('obStateStarting') : state === 'degraded' ? t('obStateDegraded') : t('obStateDown');
+                    return (
+                      <span className={`badge ${state === 'ready' ? 'badge-green' : state === 'down' ? 'badge-red' : 'badge-blue'}`}>
+                        {label}{o.type === 'tor' && rt?.bootstrapPercent != null && state === 'starting' ? ` ${formatNumber(rt.bootstrapPercent, lang)}%` : ''}
+                      </span>
+                    );
+                  })()}
                   <span className="font-bold text-sm break-all min-w-0">{outboundName(o)}</span>
                   <span className="flex-1" />
                   {o.type !== 'direct' && (
@@ -5065,6 +5170,47 @@ function OutboundsSection() {
                         <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obTsHint')}</p>
                       </>
                     )}
+                    {(o.type === 'tor' || o.type === 'psiphon') && (
+                      <>
+                        <Field label={t('obCountry')}>
+                          <select className="input" value={o.country || 'NL'} onChange={(e) => patchOutbound(o.id, { country: e.target.value })}>
+                            {countries.map((c) => (
+                              <option key={c.code} value={c.code}>{c.label}</option>
+                            ))}
+                          </select>
+                        </Field>
+                        <div className="flex flex-col gap-2 min-w-0">
+                          <span className="field-label">{t('obExitReal')}</span>
+                          {(() => {
+                            const rt = view.runtime?.[o.id];
+                            const binaryOk = o.type === 'tor' ? view.binaries?.tor : view.binaries?.psiphon;
+                            return (
+                              <>
+                                <span className="text-sm font-semibold break-all" dir="auto">
+                                  {rt?.exitIp
+                                    ? <><span className="mono" dir="ltr">{rt.exitIp}</span>{rt.exitCountry ? ` · ${countryLabel(rt.exitCountry, lang)}` : ''}{rt.latencyMs != null ? ` · ${formatNumber(rt.latencyMs, lang)}ms` : ''}</>
+                                    : (rt?.reason || t('obStateDown'))}
+                                </span>
+                                {rt?.exitIp && rt.reason && (
+                                  <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{rt.reason}</span>
+                                )}
+                                {!binaryOk && (
+                                  <span className="text-xs leading-6 font-semibold" style={{ color: 'var(--error)' }}>{t('obBinaryMissing')}</span>
+                                )}
+                                {o.type === 'psiphon' && !view.hasPsiphonBaseConfig && !psiphonBase && (
+                                  <span className="text-xs leading-6 font-semibold" style={{ color: 'var(--error)' }}>{t('obPsiphonBaseMissing')}</span>
+                                )}
+                                <button type="button" className="btn btn-sm w-fit" disabled={testingId === o.id || dirty} onClick={() => void testOutbound(o.id)}>
+                                  {testingId === o.id && <Loader2 size={15} className="spin" />}
+                                  {testingId === o.id ? t('obTesting') : t('obTest')}
+                                </button>
+                              </>
+                            );
+                          })()}
+                        </div>
+                        <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obLocationHint')}</p>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -5082,7 +5228,24 @@ function OutboundsSection() {
               <button type="button" className="btn btn-sm" onClick={() => addOutbound('tailscale')}>
                 <Plus size={15} />{t('obAddTailscale')}
               </button>
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('tor')}>
+                <Plus size={15} />{t('obAddTor')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('psiphon')}>
+                <Plus size={15} />{t('obAddPsiphon')}
+              </button>
             </div>
+            {outbounds.some((o) => o.type === 'psiphon') && (
+              <Field label={t('obPsiphonBase')}>
+                <textarea
+                  className="input mono" dir="ltr" rows={4} autoComplete="off"
+                  value={psiphonBase}
+                  placeholder={view.hasPsiphonBaseConfig ? `${t('obPsiphonBaseSaved')} — ${t('obSecretKeep')}` : '{"PropagationChannelId":"…"}'}
+                  onChange={(e) => setPsiphonBase(e.target.value)}
+                />
+                <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('obPsiphonBaseHint')}</span>
+              </Field>
+            )}
           </section>
 
           <section className="card p-4 flex flex-col gap-3 min-w-0">
@@ -5227,6 +5390,7 @@ function OutboundsSection() {
                         <span className={`badge ${e.chain ? 'badge-green' : 'badge-red'}`}>{t('obEngineChain')}</span>
                         <span className={`badge ${e.warp ? 'badge-green' : 'badge-red'}`}>{t('obEngineWarp')}</span>
                         <span className={`badge ${e.tailscale ? 'badge-green' : 'badge-red'}`}>{t('obEngineTailscale')}</span>
+                        <span className={`badge ${e.tor && e.psiphon ? 'badge-green' : 'badge-red'}`}>{t('obEngineTorPsiphon')}</span>
                         <span className={`badge ${e.domainRouting && e.ipRouting ? 'badge-green' : 'badge-red'}`}>{t('obEngineDomainIp')}</span>
                         <span className={`badge ${e.protocolRouting.length ? 'badge-green' : 'badge-red'}`}>
                           {t('obEngineProtocol')}{e.protocolRouting.length ? `: ${e.protocolRouting.join('/')}` : ''}
@@ -5709,7 +5873,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.12';
+    : 'v1.2.13';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

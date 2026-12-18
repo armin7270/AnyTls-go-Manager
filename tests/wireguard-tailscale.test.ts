@@ -98,8 +98,8 @@ function wgParams(overrides: Partial<LinkParams> = {}): LinkParams {
   };
 }
 
-test('1.2.12 version, defaults carry no server key (migration is inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.12');
+test('1.2.13 version, defaults carry no server key (migration is inert)', () => {
+  assert.equal(PANEL_VERSION, '1.2.13');
   assert.equal(WG_INTERFACE, 'tipwg0');
   const d = defaultWireGuardSettings();
   assert.equal(d.port, 51820);

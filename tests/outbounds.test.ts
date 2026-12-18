@@ -71,8 +71,8 @@ function settings(): OutboundSettings {
   return checked.value;
 }
 
-test('panel version 1.2.12; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.12');
+test('panel version 1.2.13; factory default is direct-only, routing inactive', () => {
+  assert.equal(PANEL_VERSION, '1.2.13');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -299,4 +299,357 @@ test('backup: outbound settings round-trip; old backup gets direct default', () 
   const old = validateBackup({ version: '1.2.4', data: { ...data, outboundSettings: undefined } });
   assert.equal(old.ok, true, old.error);
   assert.equal(old.value.outboundSettings?.defaultOutboundId, 'direct');
+});
+
+// --- Location outbounds: Tor + Psiphon (1.2.13) ---------------------------
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  normalizeCountryCode,
+  allocateLocationPorts,
+  buildTorrc,
+  buildPsiphonConfig,
+  parseTorBootstrap,
+  parsePsiphonNotice,
+  outboundSettingsForConfig,
+  validateConfigInput,
+  LOCATION_OUTBOUND_PORT_MIN,
+  LOCATION_OUTBOUND_PORT_MAX,
+} from '../server/core.ts';
+import { LocationSidecars, socks5HttpGet, debianTorIds } from '../server/sidecars.ts';
+
+const PSIPHON_BASE = JSON.stringify({
+  PropagationChannelId: 'test-channel',
+  SponsorId: 'test-sponsor',
+  EgressRegion: 'US',
+  LocalSocksProxyPort: 1,
+});
+
+function locationSettings(): OutboundSettings {
+  const checked = validateOutboundSettingsInput({
+    outbounds: [
+      { id: 'direct', name: 'Direct', type: 'direct', enabled: true },
+      { id: 'ob-tor-nl', name: 'Tor NL', type: 'tor', enabled: true, country: 'nl' },
+      { id: 'ob-psi-de', name: 'Psiphon DE', type: 'psiphon', enabled: true, country: 'DE' },
+    ],
+    defaultOutboundId: 'ob-tor-nl',
+    psiphonBaseConfig: PSIPHON_BASE,
+    rules: [
+      { id: 'r-udp', name: 'UDP via Tor', enabled: true, outboundId: 'ob-tor-nl', domains: [], ips: [], protocols: [], network: 'udp' },
+    ],
+  });
+  assert.equal(checked.ok, true, checked.error);
+  return checked.value;
+}
+
+test('tor/psiphon: country validation, unique server ports, cap of 8 active each', () => {
+  assert.equal(normalizeCountryCode('nl'), 'NL');
+  assert.equal(normalizeCountryCode('NLD'), null);
+  assert.equal(normalizeCountryCode('XX'), null);
+  assert.equal(normalizeCountryCode(''), null);
+  const s = locationSettings();
+  const ports = s.outbounds.filter((o) => o.localPort).map((o) => o.localPort as number);
+  assert.equal(new Set(ports).size, 2);
+  for (const port of ports) {
+    assert.ok(port >= LOCATION_OUTBOUND_PORT_MIN && port <= LOCATION_OUTBOUND_PORT_MAX);
+  }
+  // Ports survive a re-save (cores keep pointing at the same SOCKS).
+  const again = validateOutboundSettingsInput({
+    outbounds: s.outbounds, defaultOutboundId: s.defaultOutboundId, rules: s.rules,
+  }, s);
+  assert.equal(again.ok, true, again.error);
+  assert.deepEqual(
+    again.value.outbounds.filter((o) => o.localPort).map((o) => o.localPort).sort(),
+    [...ports].sort(),
+  );
+  // Client-supplied localPort is ignored (server allocates).
+  const spoof = validateOutboundSettingsInput({
+    outbounds: [
+      { id: 'direct', type: 'direct' },
+      { id: 'ob-t', name: 'T', type: 'tor', country: 'US', localPort: 1080 },
+    ],
+    defaultOutboundId: 'direct', rules: [],
+  });
+  assert.equal(spoof.ok, true, spoof.error);
+  assert.ok((spoof.value.outbounds[1].localPort as number) >= LOCATION_OUTBOUND_PORT_MIN);
+  // Bad country + cap.
+  assert.equal(validateOutboundSettingsInput({
+    outbounds: [{ id: 'direct', type: 'direct' }, { id: 'ob-t', name: 'T', type: 'tor', country: 'ZZZ' }],
+    defaultOutboundId: 'direct', rules: [],
+  }).ok, false);
+  const many = validateOutboundSettingsInput({
+    outbounds: [
+      { id: 'direct', type: 'direct' },
+      ...Array.from({ length: 9 }, (_, i) => ({ id: `ob-tor-${i}`, name: `Tor ${i}`, type: 'tor', country: 'NL', enabled: true })),
+    ],
+    defaultOutboundId: 'direct', rules: [],
+  });
+  assert.equal(many.ok, false);
+  assert.match(many.error || '', /At most 8 active Tor/);
+  // Disabled extras are fine.
+  const manyOff = validateOutboundSettingsInput({
+    outbounds: [
+      { id: 'direct', type: 'direct' },
+      ...Array.from({ length: 9 }, (_, i) => ({ id: `ob-tor-${i}`, name: `Tor ${i}`, type: 'tor', country: 'NL', enabled: i < 8 })),
+    ],
+    defaultOutboundId: 'direct', rules: [],
+  });
+  assert.equal(manyOff.ok, true, manyOff.error);
+  const allocated = allocateLocationPorts([
+    { id: 'a', name: 'A', type: 'tor', enabled: true, country: 'NL', localPort: 19000 },
+    { id: 'b', name: 'B', type: 'psiphon', enabled: true, country: 'DE', localPort: 19000 },
+  ]);
+  assert.notEqual(allocated[0].localPort, allocated[1].localPort);
+});
+
+test('psiphon base config is write-only; view shows only hasPsiphonBaseConfig', () => {
+  const s = locationSettings();
+  const view = buildOutboundView(s);
+  assert.equal(view.hasPsiphonBaseConfig, true);
+  assert.equal(JSON.stringify(view).includes('test-channel'), false);
+  assert.equal(outboundSecrets(s).includes(s.psiphonBaseConfig as string), true);
+  // Empty keeps, null clears, garbage rejected.
+  const kept = validateOutboundSettingsInput(
+    { outbounds: s.outbounds, defaultOutboundId: s.defaultOutboundId, rules: [], psiphonBaseConfig: '' }, s,
+  );
+  assert.equal(kept.ok, true, kept.error);
+  assert.equal(kept.value.psiphonBaseConfig, s.psiphonBaseConfig);
+  const cleared = validateOutboundSettingsInput(
+    { outbounds: s.outbounds, defaultOutboundId: s.defaultOutboundId, rules: [], psiphonBaseConfig: null }, s,
+  );
+  assert.equal(cleared.ok, true, cleared.error);
+  assert.equal(cleared.value.psiphonBaseConfig, undefined);
+  assert.equal(validateOutboundSettingsInput(
+    { outbounds: s.outbounds, defaultOutboundId: 'direct', rules: [], psiphonBaseConfig: 'not json' }, s,
+  ).ok, false);
+  // UDP rule to a TCP-only exit warns honestly.
+  assert.equal(view.warnings.length, 1);
+  assert.match(view.warnings[0], /TCP-only/);
+});
+
+test('torrc + psiphon config generation and notice parsing', () => {
+  const torrc = buildTorrc({
+    country: 'NL', localPort: 19001, controlPort: 20001,
+    dataDir: '/data/tor/ob-tor-nl', cookieAuthFile: '/data/tor/ob-tor-nl/cookie',
+  });
+  assert.match(torrc, /SocksPort 127\.0\.0\.1:19001/);
+  assert.match(torrc, /SocksPolicy accept 127\.0\.0\.1/);
+  assert.match(torrc, /ExitNodes \{NL\}/);
+  assert.match(torrc, /GeoIPExcludeUnknown 1/);
+  assert.match(torrc, /ClientOnly 1/);
+  assert.match(torrc, /DataDirectory \/data\/tor\/ob-tor-nl/);
+  const cfg = buildPsiphonConfig(PSIPHON_BASE, 'DE', 19002, '/data/psiphon/ob-psi-de');
+  assert.equal(cfg?.EgressRegion, 'DE');
+  assert.equal(cfg?.LocalSocksProxyPort, 19002);
+  assert.equal(cfg?.ListenInterface, '127.0.0.1');
+  assert.equal(cfg?.DataRootDirectory, '/data/psiphon/ob-psi-de');
+  assert.equal(cfg?.PropagationChannelId, 'test-channel');
+  assert.equal(buildPsiphonConfig('nope', 'DE', 1, '/x'), null);
+  assert.equal(parseTorBootstrap('[notice] Bootstrapped 85% (conn_pt): Connecting'), 85);
+  assert.equal(parseTorBootstrap('250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done'), 100);
+  assert.equal(parseTorBootstrap('nothing'), null);
+  assert.deepEqual(
+    parsePsiphonNotice('{"noticeType":"ConnectedServerRegion","data":{"region":"DE"}}'),
+    { type: 'ConnectedServerRegion', region: 'DE' },
+  );
+  assert.deepEqual(
+    parsePsiphonNotice('{"noticeType":"AvailableEgressRegions","data":{"regions":["US","DE","US"]}}')?.regions,
+    ['DE', 'US'],
+  );
+  assert.equal(parsePsiphonNotice('plain log line'), null);
+  assert.equal(debianTorIds('root:x:0:0::/root:/bin/bash\ndebian-tor:x:111:112::/var/lib/tor:/bin/false\n')?.uid, 111);
+  assert.equal(debianTorIds('root:x:0:0::/root:/bin/bash\n'), null);
+});
+
+test('builders: tor/psiphon become local SOCKS (tcp) on sing-box/xray/hysteria', () => {
+  const s = locationSettings();
+  const torPort = s.outbounds.find((o) => o.id === 'ob-tor-nl')?.localPort;
+  const ss: any = buildSingBoxServerConfig({
+    protocol: 'trojan', port: 26001, password: 'x', certFile: '/c.pem', keyFile: '/k.pem',
+    serverName: 'api.example.com', outboundSettings: s,
+  });
+  const torOb = ss.outbounds.find((o: any) => o.tag === 'ob-tor-nl');
+  assert.deepEqual(
+    { type: torOb.type, server: torOb.server, port: torOb.server_port, network: torOb.network, version: torOb.version },
+    { type: 'socks', server: '127.0.0.1', port: torPort, network: 'tcp', version: '5' },
+  );
+  assert.equal(ss.route.final, 'ob-tor-nl');
+  const xray: any = buildXrayServerConfig({
+    protocol: 'vless', port: 25002, uuid: '11111111-2222-4333-8444-555555555555',
+    sni: 'www.microsoft.com', privateKey: 'k', shortId: 'abcd', outboundSettings: s,
+  });
+  assert.equal(xray.outbounds[0].tag, 'ob-tor-nl');
+  assert.equal(xray.outbounds[0].protocol, 'socks');
+  assert.equal(xray.outbounds[0].settings.servers[0].address, '127.0.0.1');
+  assert.equal(xray.outbounds[0].settings.servers[0].port, torPort);
+  const yaml = buildHysteria2ServerYaml({
+    port: 46437, password: 'x', certFile: 'c', keyFile: 'k', outboundSettings: s,
+  });
+  assert.equal(yaml.includes(`addr: "127.0.0.1:${torPort}"`), true);
+  assert.equal(yaml.includes('"tip_ob_tor_nl(all)"'), true);
+  // Engine matrix honesty.
+  assert.equal(outboundEngineSupport('trojan').tor, true);
+  assert.equal(outboundEngineSupport('vless').psiphon, true);
+  assert.equal(outboundEngineSupport('hysteria2').tor, true);
+  assert.equal(outboundEngineSupport('anytls', false).tor, false);
+  assert.equal(outboundEngineSupport('anytls', true).psiphon, true);
+  assert.equal(outboundEngineSupport('ssh').psiphon, false);
+  assert.equal(outboundEngineSupport('wireguard').tor, false);
+  assert.equal(outboundEngineSupport('amneziawg').psiphon, false);
+  // Per-config pick overrides the global default for that inbound.
+  const perConfig = outboundSettingsForConfig(s, 'ob-psi-de');
+  assert.equal(perConfig.defaultOutboundId, 'ob-psi-de');
+  assert.equal(outboundSettingsForConfig(s, 'missing').defaultOutboundId, 'ob-tor-nl');
+  assert.equal(outboundSettingsForConfig(s, undefined).defaultOutboundId, 'ob-tor-nl');
+  const ss2: any = buildSingBoxServerConfig({
+    protocol: 'trojan', port: 26001, password: 'x', certFile: '/c.pem', keyFile: '/k.pem',
+    serverName: 'api.example.com', outboundSettings: perConfig,
+  });
+  assert.equal(ss2.route.final, 'ob-psi-de');
+  // Config input carries outboundId.
+  const cfgIn = validateConfigInput({
+    remark: 'x', protocol: 'trojan', port: 26001, outboundId: 'ob-psi-de',
+  });
+  assert.equal(cfgIn.ok, true, cfgIn.error);
+  assert.equal(cfgIn.value.outboundId, 'ob-psi-de');
+});
+
+test('backup: location settings + config outboundId round-trip', () => {
+  const s = locationSettings();
+  const data: any = {
+    admin: { username: 'admin', passwordHash: 'h'.repeat(64), salt: 's', passwordAlgo: 'scrypt', mustChangePassword: false },
+    panelPort: 3000,
+    configs: [{
+      id: 'cfg-1', remark: 'u1', protocol: 'trojan', port: 26001, password: 'secret123',
+      sni: '', trafficLimitGB: 0, trafficUsedBytes: 0, expireDays: 0, expireAt: null,
+      createdAt: new Date().toISOString(), status: 'active', insecure: true,
+      notes: '', tags: [], subToken: 'x'.repeat(24), outboundId: 'ob-psi-de',
+    }],
+    outboundSettings: s,
+  };
+  const ok = validateBackup({ version: '1.2.13', data });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.value.configs[0].outboundId, 'ob-psi-de');
+  assert.equal(ok.value.outboundSettings?.psiphonBaseConfig, s.psiphonBaseConfig);
+  assert.equal(
+    ok.value.outboundSettings?.outbounds.find((o) => o.id === 'ob-tor-nl')?.country, 'NL',
+  );
+});
+
+// Stub sidecar: a tiny SOCKS5 server speaking just enough for the exit
+// probe, printing Tor bootstrap / Psiphon notices like the real cores.
+function writeStubSidecar(dir: string): string {
+  const file = path.join(dir, 'stub-sidecar.cjs');
+  fs.writeFileSync(file, `
+const fs = require('fs');
+const net = require('net');
+const args = process.argv.slice(2);
+let port = 0; let country = 'NL';
+if (args[0] === '-f') {
+  const torrc = fs.readFileSync(args[1], 'utf8');
+  port = Number(/SocksPort 127\\.0\\.0\\.1:(\\d+)/.exec(torrc)[1]);
+  country = /ExitNodes \\{([A-Z]{2})\\}/.exec(torrc)[1];
+  console.log('[notice] Bootstrapped 100% (done): Done');
+} else {
+  const cfg = JSON.parse(fs.readFileSync(args[1], 'utf8'));
+  port = cfg.LocalSocksProxyPort;
+  country = cfg.EgressRegion;
+  console.log(JSON.stringify({ noticeType: 'AvailableEgressRegions', data: { regions: ['DE', 'NL', 'US'] } }));
+  console.log(JSON.stringify({ noticeType: 'ConnectedServerRegion', data: { region: country } }));
+}
+const server = net.createServer((socket) => {
+  let stage = 0; let buf = Buffer.alloc(0);
+  socket.on('data', (data) => {
+    if (stage === 2) {
+      const body = JSON.stringify({ status: 'success', countryCode: country, query: '203.0.113.77' });
+      socket.end('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + body.length + '\\r\\nConnection: close\\r\\n\\r\\n' + body);
+      return;
+    }
+    buf = Buffer.concat([buf, data]);
+    if (stage === 0 && buf.length >= 3) {
+      socket.write(Buffer.from([0x05, 0x00]));
+      buf = buf.subarray(3); stage = 1;
+    }
+    if (stage === 1 && buf.length >= 5) {
+      const atyp = buf[3];
+      const addrLen = atyp === 1 ? 4 : atyp === 4 ? 16 : 1 + buf[4];
+      if (buf.length < 4 + addrLen + 2) return;
+      socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+      stage = 2;
+    }
+  });
+});
+server.listen(port, '127.0.0.1');
+`);
+  return file;
+}
+
+test('sidecar smoke: stub tor/psiphon reach ready with real exit; unused stops', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-'));
+  const stub = writeStubSidecar(dir);
+  const manager = new LocationSidecars({
+    dataDir: dir,
+    torBinary: () => process.execPath,
+    psiphonBinary: () => process.execPath,
+    log: () => {},
+    mask: (t) => t,
+    exitCheck: { host: 'example.com', port: 80, path: '/json' },
+  });
+  // Point the stub through node: wrap via env-independent shim script.
+  const shim = path.join(dir, 'shim.sh');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, { mode: 0o755 });
+  const mgr = new LocationSidecars({
+    dataDir: dir,
+    torBinary: () => shim,
+    psiphonBinary: () => shim,
+    log: () => {},
+    mask: (t) => t,
+    exitCheck: { host: 'example.com', port: 80, path: '/json' },
+  });
+  void manager;
+  const s = locationSettings();
+  // Tor is the default (used), Psiphon unused: only Tor runs.
+  mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
+  const torTest = await mgr.test('ob-tor-nl', 8000);
+  assert.equal(torTest?.state, 'ready');
+  assert.equal(torTest?.exitIp, '203.0.113.77');
+  assert.equal(torTest?.exitCountry, 'NL');
+  assert.ok((torTest?.latencyMs ?? -1) >= 0);
+  // Psiphon transient test: ready, then stopped because unused.
+  const psiTest = await mgr.test('ob-psi-de', 8000);
+  assert.equal(psiTest?.exitCountry, 'DE');
+  assert.deepEqual(psiTest?.availableRegions, ['DE', 'NL', 'US']);
+  assert.match(psiTest?.reason || '', /not used yet/);
+  // Direct SOCKS probe helper against the running Tor stub.
+  const torPort = s.outbounds.find((o) => o.id === 'ob-tor-nl')?.localPort as number;
+  const probe = await socks5HttpGet(torPort, 'example.com', 80, '/json');
+  assert.equal(probe.status, 200);
+  assert.match(probe.body, /203\.0\.113\.77/);
+  mgr.stopAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('sidecar honesty: missing binary / missing psiphon base config = down', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-'));
+  const s = locationSettings();
+  const noBinary = new LocationSidecars({
+    dataDir: dir, torBinary: () => null, psiphonBinary: () => null,
+    log: () => {}, mask: (t) => t,
+  });
+  noBinary.reconcile(s, LocationSidecars.usedOutboundIds(s, ['ob-psi-de']));
+  assert.equal(noBinary.runtime()['ob-tor-nl']?.state, 'down');
+  assert.match(noBinary.runtime()['ob-tor-nl']?.reason || '', /not installed/);
+  assert.deepEqual(noBinary.binaries(), { tor: false, psiphon: false });
+  const noBase = { ...s, psiphonBaseConfig: undefined };
+  const mgr = new LocationSidecars({
+    dataDir: dir, torBinary: () => '/bin/true', psiphonBinary: () => '/bin/true',
+    log: () => {}, mask: (t) => t,
+  });
+  mgr.reconcile(noBase, LocationSidecars.usedOutboundIds(noBase, ['ob-psi-de']));
+  assert.equal(mgr.runtime()['ob-psi-de']?.state, 'down');
+  assert.match(mgr.runtime()['ob-psi-de']?.reason || '', /base config is required/i);
+  mgr.stopAll();
+  noBinary.stopAll();
+  fs.rmSync(dir, { recursive: true, force: true });
 });

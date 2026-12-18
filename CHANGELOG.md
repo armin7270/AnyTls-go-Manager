@@ -1,5 +1,47 @@
 # Changelog — تغییرات
 
+## 1.2.13 — 2026-12-18
+
+- **Tor/Psiphon location outbounds**: new `tor` and `psiphon` outbound
+  types beside direct/SOCKS/HTTP/WARP/Tailscale, each with an ISO
+  alpha-2 exit country and a server-allocated unique local SOCKS5 port
+  (19000-19999); at most 8 active instances of each. The panel spawns
+  and supervises one local-only (127.0.0.1) sidecar per used instance
+  (reconcile on boot, outbound save and config start; backoff restart;
+  masked ring-buffer logs; orphan cleanup via pid file; unused
+  instances do not run). Tor gets its own torrc/DataDirectory under
+  `DATA_DIR/tor/<id>` (`ExitNodes {cc}`, `StrictNodes 1`,
+  `GeoIPExcludeUnknown 1`, `ClientOnly 1`, local SocksPolicy, cookie
+  control port, runs as `debian-tor` when present). Psiphon gets its
+  own config/DataRootDirectory under `DATA_DIR/psiphon/<id>` built from
+  a write-only global base config the admin pastes (only
+  EgressRegion/LocalSocksProxyPort/ListenInterface/DataRootDirectory
+  are overwritten; without it the status honestly says a base config
+  is required). sing-box/Xray/Hysteria2 see them as local SOCKS
+  (sing-box `network: tcp`); single AnyTLS/SSH/kernel
+  WireGuard/AmneziaWG honestly stay direct. Routing rules work as
+  before, with an explicit warning for UDP rules aimed at these
+  TCP-only exits. Per-config egress: `StoredConfig.outboundId` on the
+  primary inbound (config form picker, global default otherwise), so
+  each config can carry its own country. Health is real:
+  `GET /api/outbounds` carries runtime state
+  (starting/ready/degraded/down), exit IP/country, latency, last check,
+  binary presence and Tor bootstrap/Psiphon regions, probed through
+  the sidecar SOCKS (Tor bootstrap also via control port, Psiphon via
+  JSON notices); `POST /api/outbounds/:id/test` probes on demand.
+  There is never a silent fallback to direct. UI (FA/EN) adds
+  Tor/Psiphon creation, country picker (`Intl.DisplayNames`), live
+  status chip, real exit IP/country, test button and honest TCP-only /
+  slower / Tor-country-not-guaranteed warnings. `install.sh`
+  best-effort installs Tor from the official Tor Project apt repo
+  (disabling `tor@default`) and the official pinned Psiphon tunnel
+  core with SHA-256 (amd64 prebuilt at a pinned commit; arm64 built
+  from the official pinned v2.0.44 source since no official arm64
+  ConsoleClient exists); either failure warns loudly and never blocks
+  the panel. Local unit tests (195), isolated stub-sidecar smoke and
+  mobile FA dark/light screenshots (overflow 0) pass; real
+  server/phone/Iran-network testing is still pending.
+
 ## 1.2.12 — 2026-12-18
 
 - **AmneziaWG engine**: obfuscated WireGuard on its own shared kernel

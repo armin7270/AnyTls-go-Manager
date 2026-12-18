@@ -472,6 +472,108 @@ else
     fi
 fi
 
+# Location outbounds (1.2.13): Tor + Psiphon sidecars. Both installs are
+# best-effort and NON-FATAL: a failure warns loudly, the panel still
+# installs/starts, and the outbound status reports the binary as missing.
+# Tor comes from the OFFICIAL Tor Project apt repository; the packaged
+# tor@default instance is disabled because the panel spawns its own
+# per-country instances (local SOCKS5 only, ExitNodes pinned).
+TOR_OK=false
+echo -e "${CYAN}Installing Tor (official Tor Project repository, best effort)...${NC}"
+TOR_CODENAME=""
+if [ -r /etc/os-release ]; then
+    TOR_CODENAME="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+fi
+if [ -n "$TOR_CODENAME" ]; then
+    apt-get install -y -q apt-transport-https gpg >/dev/null 2>&1 || true
+    if wget -qO- https://deb.torproject.org/torproject.org/A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc 2>/dev/null | gpg --dearmor > /usr/share/keyrings/tor-archive-keyring.gpg 2>/dev/null; then
+        printf 'deb [signed-by=/usr/share/keyrings/tor-archive-keyring.gpg] https://deb.torproject.org/torproject.org %s main\n' "$TOR_CODENAME" > /etc/apt/sources.list.d/tor.list
+        apt-get update -y -q >/dev/null 2>&1 || true
+        if apt-get install -y -q tor deb.torproject.org-keyring; then
+            TOR_OK=true
+        else
+            echo -e "${RED}[Warning] Tor install from deb.torproject.org failed (codename '${TOR_CODENAME}'). The panel will start and report Tor as not installed; Tor outbounds stay down until Tor is installed.${NC}"
+        fi
+    else
+        echo -e "${RED}[Warning] Could not fetch the Tor Project signing key; skipping Tor install. The panel will report Tor as not installed.${NC}"
+    fi
+else
+    echo -e "${RED}[Warning] Could not detect the distro codename; skipping Tor install from deb.torproject.org. The panel will report Tor as not installed.${NC}"
+fi
+if command -v tor >/dev/null 2>&1; then
+    TOR_OK=true
+    # The panel manages its own instances; never run the packaged one.
+    systemctl disable --now tor@default.service >/dev/null 2>&1 || true
+    systemctl stop tor@default.service >/dev/null 2>&1 || true
+    echo -e "${GREEN}Tor ready: $(tor --version 2>/dev/null | head -n 1) (tor@default disabled; panel spawns per-country instances)${NC}"
+else
+    echo -e "${RED}[Warning] Tor is NOT installed. The panel starts normally; Tor location outbounds report 'binary not installed' until Tor is installed from deb.torproject.org.${NC}"
+fi
+
+# Psiphon (1.2.13): official psiphon-tunnel-core, pinned + SHA-256.
+# amd64 uses the official prebuilt ConsoleClient from
+# Psiphon-Labs/psiphon-tunnel-core-binaries at a pinned commit.
+# arm64 has no official prebuilt ConsoleClient, so it is built from the
+# official source at the pinned v2.0.44 tag (commit verified) with a
+# pinned, checksum-verified Go toolchain in a temp dir. Any failure is
+# non-fatal with a loud warning; an existing binary is kept.
+PSIPHON_OK=false
+PSIPHON_BIN="/usr/local/bin/psiphon-tunnel-core"
+echo -e "${CYAN}Installing Psiphon tunnel core (official, pinned, best effort)...${NC}"
+if [ "$ARCH" = "amd64" ]; then
+    PSIPHON_COMMIT="5ef8dc79dc7cb19b0db998bbe6c595e856f49439"
+    PSIPHON_URL="https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/${PSIPHON_COMMIT}/linux/psiphon-tunnel-core-x86_64"
+    # SHA-256 of linux/psiphon-tunnel-core-x86_64 at that commit (verified 2026-12-18).
+    PSIPHON_SHA256="1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb"
+    if curl -fsSL "$PSIPHON_URL" -o /tmp/psiphon-prebuilt; then
+        if echo "${PSIPHON_SHA256}  /tmp/psiphon-prebuilt" | sha256sum -c - >/dev/null 2>&1; then
+            if [ -f "$PSIPHON_BIN" ]; then cp -a "$PSIPHON_BIN" "${PSIPHON_BIN}.bak-$(date +%Y%m%d%H%M%S)"; fi
+            mv -f /tmp/psiphon-prebuilt "$PSIPHON_BIN"
+            chmod +x "$PSIPHON_BIN"
+            PSIPHON_OK=true
+            echo -e "${GREEN}Official Psiphon tunnel core (amd64, pinned ${PSIPHON_COMMIT}) installed to ${PSIPHON_BIN}${NC}"
+        else
+            rm -f /tmp/psiphon-prebuilt
+            echo -e "${RED}[Warning] Psiphon SHA-256 checksum mismatch; refusing the download. The panel will report Psiphon as not installed (existing binary kept).${NC}"
+        fi
+    else
+        rm -f /tmp/psiphon-prebuilt
+        echo -e "${RED}[Warning] Psiphon download failed. The panel will start and report Psiphon as not installed (existing binary kept).${NC}"
+    fi
+else
+    PSIPHON_TAG="v2.0.44"
+    PSIPHON_SRC_COMMIT="97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21"
+    GO_TARBALL="go1.27.5.linux-arm64.tar.gz"
+    GO_SHA256="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+    PSIPHON_BUILD_DIR="$(mktemp -d /tmp/psiphon-build.XXXXXX)"
+    if curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "${PSIPHON_BUILD_DIR}/${GO_TARBALL}" \
+        && echo "${GO_SHA256}  ${PSIPHON_BUILD_DIR}/${GO_TARBALL}" | sha256sum -c - >/dev/null 2>&1 \
+        && tar -xzf "${PSIPHON_BUILD_DIR}/${GO_TARBALL}" -C "$PSIPHON_BUILD_DIR" \
+        && git clone --depth 1 --branch "$PSIPHON_TAG" https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "${PSIPHON_BUILD_DIR}/src" >/dev/null 2>&1 \
+        && [ "$(git -C "${PSIPHON_BUILD_DIR}/src" rev-parse HEAD)" = "$PSIPHON_SRC_COMMIT" ]; then
+        echo "Building Psiphon ConsoleClient ${PSIPHON_TAG} for linux/arm64 (official source, pinned commit)..."
+        if (cd "${PSIPHON_BUILD_DIR}/src" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH="${PSIPHON_BUILD_DIR}/gopath" GOCACHE="${PSIPHON_BUILD_DIR}/gocache" "${PSIPHON_BUILD_DIR}/go/bin/go" build -trimpath -o "${PSIPHON_BUILD_DIR}/psiphon-tunnel-core" ./ConsoleClient); then
+            if [ -f "$PSIPHON_BIN" ]; then cp -a "$PSIPHON_BIN" "${PSIPHON_BIN}.bak-$(date +%Y%m%d%H%M%S)"; fi
+            mv -f "${PSIPHON_BUILD_DIR}/psiphon-tunnel-core" "$PSIPHON_BIN"
+            chmod +x "$PSIPHON_BIN"
+            PSIPHON_OK=true
+            echo -e "${GREEN}Psiphon tunnel core ${PSIPHON_TAG} (arm64, built from official pinned source) installed to ${PSIPHON_BIN}${NC}"
+        else
+            echo -e "${RED}[Warning] Psiphon arm64 build failed. The panel will start and report Psiphon as not installed (existing binary kept).${NC}"
+        fi
+    else
+        echo -e "${RED}[Warning] Psiphon arm64 source/toolchain download or verification failed. The panel will start and report Psiphon as not installed (existing binary kept).${NC}"
+    fi
+    rm -rf "$PSIPHON_BUILD_DIR"
+fi
+if [ "$PSIPHON_OK" != "true" ] && [ -x "$PSIPHON_BIN" ]; then
+    echo -e "${YELLOW}[Warning] Keeping the existing ${PSIPHON_BIN}.${NC}"
+    PSIPHON_OK=true
+fi
+if [ "$PSIPHON_OK" != "true" ]; then
+    echo -e "${RED}[Warning] Psiphon is NOT installed. The panel starts normally; Psiphon location outbounds report 'binary not installed' until the update succeeds.${NC}"
+fi
+
 # Setup Panel Directory. Existing data is always preserved: it is backed up
 # before copying new code over the install directory and restored after.
 echo -e "${CYAN}Step 4/5: Setting up TipUI in ${INSTALL_DIR}...${NC}"

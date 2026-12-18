@@ -51,7 +51,7 @@ export interface TlsCenterView {
 // Outbounds + routing (1.2.5). Secrets are write-only: the API returns
 // hasPassword/hasPrivateKey instead of values; sending an empty secret
 // keeps the stored one.
-export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale';
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale' | 'tor' | 'psiphon';
 export type RoutingProtocol =
   | 'http' | 'tls' | 'quic' | 'dns' | 'bittorrent' | 'ssh' | 'rdp' | 'ntp' | 'stun';
 
@@ -79,6 +79,21 @@ export interface OutboundEntry {
   localAddress6?: string;
   reserved?: number[];
   mtu?: number;
+  /** Tor/Psiphon exit country (ISO alpha-2) + local SOCKS port. */
+  country?: string;
+  localPort?: number;
+}
+
+export interface OutboundRuntimeStatus {
+  state: 'starting' | 'ready' | 'degraded' | 'down';
+  reason?: string;
+  exitIp?: string | null;
+  exitCountry?: string | null;
+  latencyMs?: number | null;
+  lastCheckAt?: string | null;
+  bootstrapPercent?: number | null;
+  availableRegions?: string[];
+  logTail?: string[];
 }
 
 export interface RoutingRule {
@@ -99,6 +114,8 @@ export interface OutboundEngineSupport {
   chain: boolean;
   warp: boolean;
   tailscale: boolean;
+  tor: boolean;
+  psiphon: boolean;
   domainRouting: boolean;
   ipRouting: boolean;
   protocolRouting: RoutingProtocol[];
@@ -112,7 +129,12 @@ export interface OutboundView {
   rules: RoutingRule[];
   engines: OutboundEngineSupport[];
   routingActive: boolean;
+  hasPsiphonBaseConfig: boolean;
+  binaries: { tor: boolean; psiphon: boolean };
+  runtime: Record<string, OutboundRuntimeStatus>;
+  warnings: string[];
   restarted?: number;
+  tested?: string;
 }
 
 /** Payload for PUT /api/outbounds (secrets optional/write-only). */
@@ -120,6 +142,8 @@ export interface OutboundSettingsPayload {
   outbounds: Array<Record<string, unknown>>;
   defaultOutboundId: string;
   rules: RoutingRule[];
+  /** Write-only Psiphon base config; empty keeps, null clears. */
+  psiphonBaseConfig?: string | null;
 }
 
 // Token API (1.2.6). The raw token is returned once at creation; list
@@ -214,6 +238,7 @@ export interface AnyTlsConfig {
   extraHosts?: string[];
   externalSubs?: ExternalSubInfo[];
   sharedInbound?: SharedInboundInfo | null;
+  outboundId?: string;
 }
 
 export interface ExternalSubInfo {
@@ -369,6 +394,7 @@ export interface ConfigPayload {
   extraHosts?: string[];
   externalSubs?: Array<{ name: string; url: string; enabled: boolean }>;
   sharedInboundId?: string;
+  outboundId?: string;
 }
 
 export interface ToggleResponse {

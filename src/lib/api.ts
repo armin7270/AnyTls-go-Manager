@@ -315,6 +315,13 @@ export const api = {
     });
   },
 
+  async testOutbound(id: string): Promise<OutboundView> {
+    return apiRequest<OutboundView>(`/api/outbounds/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
   async getWireGuard(): Promise<WireGuardView> {
     return apiRequest<WireGuardView>('/api/wireguard');
   },

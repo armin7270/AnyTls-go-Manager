@@ -9,8 +9,8 @@ import { PANEL_VERSION, buildDiagnosticReport } from '../server/core.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('panel version is 1.2.12', () => {
-  assert.equal(PANEL_VERSION, '1.2.12');
+test('panel version is 1.2.13', () => {
+  assert.equal(PANEL_VERSION, '1.2.13');
 });
 
 test('customer-facing UI texts say TipClient, never the old client name', () => {

@@ -377,6 +377,40 @@ the panel still starts and diagnostics report the missing tool/module
 honestly. No key/parameters/interface exist until the first AmneziaWG
 user. Real server/phone testing is still pending.
 
+## خروجی لوکیشن‌دار Tor/Psiphon (از 1.2.13)
+
+- **Tor و Psiphon به‌عنوان outbound:** در بخش «خروجی‌ها و مسیریابی» خروجی
+  Tor یا Psiphon با کشور خروجی (ISO) بسازید؛ حداکثر ۸ نمونه فعال از
+  هرکدام. پنل برای هر نمونه استفاده‌شده یک sidecar محلی SOCKS5 فقط روی
+  `127.0.0.1` (پورت تخصیصی سرور 19000 تا 19999) اجرا و مدیریت می‌کند؛
+  نمونه استفاده‌نشده اجرا نمی‌شود. در فرم هر کانفیگ هم می‌شود خروجی/
+  لوکیشن همان کانفیگ را انتخاب کرد (پیش‌فرض سراسری اگر انتخاب نشود)؛
+  قوانین مسیریابی اول بررسی می‌شوند. روی sing-box/Xray/Hysteria2 اعمال
+  می‌شود؛ AnyTLS تکی، SSH و WireGuard/AmneziaWG کرنلی همیشه مستقیم‌اند.
+- **صادقانه:** این خروجی‌ها فقط TCP هستند و سرعتشان کمتر است؛ UDP رد
+  نمی‌شود و هرگز پنهانی مستقیم نمی‌رود (قانون UDP به آن‌ها هشدار
+  می‌گیرد). کشور Tor تضمینی نیست؛ وضعیت زنده، IP و کشور واقعی خروجی و
+  دکمه تست در همان بخش نشان داده می‌شود. برای Psiphon اول کانفیگ پایه
+  (`psiphon.config`) را در تنظیمات خروجی بچسبانید؛ فقط نوشتنی است و
+  برنمی‌گردد. نصب‌کننده Tor را از ریپوی رسمی Tor Project و Psiphon
+  رسمی پین‌شده با SHA256 را غیرکشنده نصب می‌کند؛ اگر نشد پنل بالا
+  می‌آید و وضعیت «باینری نصب نیست» را صادقانه نشان می‌دهد.
+
+**Tor/Psiphon location outbounds (since 1.2.13):** create a Tor or
+Psiphon outbound with an exit country (max 8 active each); the panel
+runs one local-only SOCKS5 sidecar per used instance (server-allocated
+port 19000-19999) and each config can pick its own outbound/location
+in its form (global default otherwise; routing rules still win first).
+Applies on sing-box/Xray/Hysteria2; single AnyTLS, SSH and kernel
+WireGuard/AmneziaWG stay direct. Honestly TCP-only and slower; UDP
+never passes and is never silently sent direct, and the Tor country is
+not guaranteed — live status, real exit IP/country and a test button
+are shown in the Outbounds section. Psiphon needs a write-only base
+`psiphon.config` pasted in the outbound settings. The installer
+best-effort installs Tor from the official Tor Project repo and the
+official pinned Psiphon core (SHA-256 verified); failures warn loudly
+and never block the panel.
+
 ## API توکنی — Token API (از 1.2.6)
 
 برای ربات تلگرام یا پنل فروش: در **تنظیمات ← API و توکن دسترسی** توکن
@@ -521,6 +555,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.13
+
+خروجی لوکیشن‌دار Tor/Psiphon (کشور خروجی، sidecar محلی SOCKS5 فقط روی 127.0.0.1 با پورت تخصیصی 19000-19999 و سقف ۸ نمونه فعال از هرکدام، فقط نمونه استفاده‌شده اجرا می‌شود؛ انتساب خروجی به هر کانفیگ، وضعیت زنده و IP/کشور واقعی و تست، هشدار صادقانه فقط TCP و کشور Tor تضمینی نیست؛ کانفیگ پایه Psiphon فقط نوشتنی؛ نصب غیرکشنده Tor از ریپوی رسمی و Psiphon رسمی پین‌شده با SHA256). محلی تست شده؛ تست واقعی سرور/گوشی مانده است.
 
 ## نسخه 1.2.12
 
