@@ -5085,6 +5085,7 @@ const ROUTING_PROTOCOL_OPTIONS: RoutingProtocol[] = [
   'http', 'tls', 'quic', 'dns', 'bittorrent', 'ssh', 'rdp', 'ntp', 'stun',
 ];
 
+const PSIPHON_REGIONS = ['AT','AU','BE','BR','CA','CH','CZ','DE','DK','ES','FR','GB','ID','IE','IN','IT','JP','LT','NL','NO','PL','RO','RS','SE','SG','US'];
 function countryOptions(lang: string): Array<{ code: string; label: string }> {
   let codes: string[] = [];
   try {
@@ -5534,7 +5535,7 @@ function OutboundsSection() {
                       <>
                         <Field label={t('obCountry')}>
                           <select className="input" value={o.country || 'NL'} onChange={(e) => patchOutbound(o.id, { country: e.target.value })}>
-                            {countries.map((c) => (
+                            {(o.type === 'psiphon' ? countries.filter((c) => PSIPHON_REGIONS.includes(c.code)) : countries).map((c) => (
                               <option key={c.code} value={c.code}>{c.label}</option>
                             ))}
                           </select>
