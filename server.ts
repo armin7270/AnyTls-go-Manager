@@ -3132,6 +3132,9 @@ function portConflict(
   // SS2022 listens on TCP+UDP, so it clashes with both families.
   const usesUdp = (p: ConfigProtocol) => isUdpProtocol(p) || p === 'ss2022';
   const usesTcp = (p: ConfigProtocol) => !isUdpProtocol(p);
+  if (port >= 19000 && end <= 19999 || (port <= 19999 && end >= 19000)) {
+    return `Port ${port}/${l4} is reserved for Tor/Psiphon location sidecars (19000-19999); choose a different port.`;
+  }
   if (!isUdpProtocol(protocol) && port === appData.panelPort) {
     return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
   }
