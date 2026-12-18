@@ -1,5 +1,23 @@
 # Changelog — تغییرات
 
+## 1.2.19 — 2026-12-18
+
+- **Not tied to any datacenter, IP, domain or country**: audited the
+  panel source for hardcoded server identity. The only leftovers were
+  guide texts saying "Netherlands server" — now "your own server"
+  (FA/EN, diagnostic checklist included). A fresh install detects the
+  target server's public IP itself, starts with an empty publicHost
+  and no SSL, and works on any Ubuntu 22.04/24.04 x64/arm64 box with
+  the one-line installer:
+  `curl -fsSL https://raw.githubusercontent.com/armin7270/AnyTls-go-Manager/main/install.sh | bash`
+- **Backup restore on a new server**: the certificate does not travel
+  inside a backup, so an imported "active" SSL state is downgraded to
+  "pending" with a clear next step (point the domain DNS to this
+  server, then Check status or re-issue SSL), an old-IP publicHost is
+  cleared so links use the new server IP, and serverIp is replaced
+  with the freshly detected one. Keeping the same domain and moving
+  its DNS remains the normal migration path.
+
 ## 1.2.18 — 2026-12-18
 
 - **Psiphon base config is now automatic**: the panel supplies a
