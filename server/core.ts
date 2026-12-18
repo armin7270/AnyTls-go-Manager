@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.20';
+export const PANEL_VERSION = '1.2.21';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2437,25 +2437,48 @@ export function normalizeCountryCode(v: unknown): string | null {
 export function isLocationOutboundType(t: unknown): t is 'tor' | 'psiphon' {
   return t === 'tor' || t === 'psiphon';
 }
+/** Regions Psiphon actually has servers in (1.2.21, from the core's own
+ *  AvailableEgressRegions notice on a live server). Asking for any other
+ *  region (e.g. FI) can NEVER connect: no candidate servers exist. */
+export const PSIPHON_REGIONS = ['AT','AU','BE','BR','CA','CH','CZ','DE','DK','ES','FR','GB','ID','IE','IN','IT','JP','LT','NL','NO','PL','RO','RS','SE','SG','US'];
+const PSIPHON_NEAREST: Record<string,string> = { FI:'SE', EE:'SE', LV:'LT', IS:'NO', IE:'GB', PT:'ES', GR:'IT', HR:'AT', SI:'AT', SK:'CZ', HU:'AT', BG:'RO', UA:'PL', BY:'PL', RU:'PL', TR:'RO', IL:'IT', AE:'IN', SA:'IN', PK:'IN', BD:'IN', LK:'IN', NP:'IN', TH:'SG', VN:'SG', MY:'SG', PH:'SG', HK:'SG', TW:'JP', KR:'JP', CN:'JP', NZ:'AU', MX:'US', AR:'BR', CL:'BR', CO:'BR', PE:'BR', ZA:'GB', EG:'IT', NG:'GB', KE:'GB', MA:'ES', DZ:'ES', TN:'IT', IR:'DE', IQ:'DE', AF:'IN', KZ:'PL', GE:'RO', AM:'RO', AZ:'RO', MD:'RO', AL:'IT', MK:'RS', BA:'RS', ME:'RS', LU:'DE', MT:'IT', CY:'IT', MC:'FR', AD:'ES', LI:'CH', SM:'IT', VA:'IT', XK:'RS' };
+/** Map any country to a region Psiphon can really serve (nearest known,
+ *  else NL default). Stored FI data migrates instead of hanging forever. */
+export function normalizePsiphonRegion(v: unknown): string {
+  const cc = normalizeCountryCode(v);
+  if (cc && PSIPHON_REGIONS.includes(cc)) return cc;
+  if (cc && PSIPHON_NEAREST[cc]) return PSIPHON_NEAREST[cc];
+  return 'NL';
+}
 /** Assigns unique localPort values (19000-19999) to Tor/Psiphon entries,
  *  keeping an existing valid unique port so restarts keep the same SOCKS
  *  address the cores already point at. Mutates and returns the list. */
+export const TOR_CONTROL_PORT_OFFSET = 500;
+export function torControlPort(localPort: number): number { return localPort + TOR_CONTROL_PORT_OFFSET; }
 export function allocateLocationPorts(outbounds: OutboundDef[]): OutboundDef[] {
+  // 1.2.21: SOCKS ports live in 19000-19499 and Tor control ports at
+  // +500 (19500-19999), all inside the reserved sidecar range. The old
+  // +1000 put Tor's control port on 20000 = the user's AnyTLS port.
   const used = new Set<number>();
   for (const o of outbounds) {
     if (!isLocationOutboundType(o.type)) continue;
     const port = Number(o.localPort);
     if (Number.isInteger(port) && port >= LOCATION_OUTBOUND_PORT_MIN &&
-        port <= LOCATION_OUTBOUND_PORT_MAX && !used.has(port)) {
+        port < LOCATION_OUTBOUND_PORT_MIN + TOR_CONTROL_PORT_OFFSET && !used.has(port)) {
       o.localPort = port; used.add(port);
+      if (o.type === 'tor') used.add(torControlPort(port));
     } else {
       o.localPort = undefined;
     }
   }
   for (const o of outbounds) {
     if (!isLocationOutboundType(o.type) || o.localPort) continue;
-    for (let port = LOCATION_OUTBOUND_PORT_MIN; port <= LOCATION_OUTBOUND_PORT_MAX; port++) {
-      if (!used.has(port)) { o.localPort = port; used.add(port); break; }
+    for (let port = LOCATION_OUTBOUND_PORT_MIN; port < LOCATION_OUTBOUND_PORT_MIN + TOR_CONTROL_PORT_OFFSET; port++) {
+      if (!used.has(port) && (o.type !== 'tor' || !used.has(torControlPort(port)))) {
+        o.localPort = port; used.add(port);
+        if (o.type === 'tor') used.add(torControlPort(port));
+        break;
+      }
     }
   }
   return outbounds;
@@ -2664,8 +2687,9 @@ function sanitizeOutbound(raw: unknown): OutboundDef | null {
     };
   }
   if (type === 'tor' || type === 'psiphon') {
-    const country = normalizeCountryCode(raw.country);
-    if (!country) return null;
+    const rawCountry = normalizeCountryCode(raw.country);
+    if (!rawCountry) return null;
+    const country = type === 'psiphon' ? normalizePsiphonRegion(rawCountry) : rawCountry;
     const localPort = Number(raw.localPort);
     return {
       id: raw.id, name, type, enabled, country,
@@ -2902,10 +2926,11 @@ export function validateOutboundSettingsInput(
       continue;
     }
     if (type === 'tor' || type === 'psiphon') {
-      const country = normalizeCountryCode(raw.country);
-      if (!country) {
+      const rawCountry = normalizeCountryCode(raw.country);
+      if (!rawCountry) {
         return fail(`${type === 'tor' ? 'Tor' : 'Psiphon'} outbound "${name}": country must be an ISO alpha-2 code such as NL or US`, 'outbounds');
       }
+      const country = type === 'psiphon' ? normalizePsiphonRegion(rawCountry) : rawCountry;
       outbounds.push({
         id, name, type, enabled: raw.enabled !== false, country,
         // Keep the previously allocated SOCKS port for the same id+type;
@@ -8695,7 +8720,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
  *  panel (config path under the data dir, or a listen arg naming the
  *  port). Anything else is foreign and is never killed — but now it
  *  is named in the error so the admin can act. */
-export const PANEL_CORE_BINARIES = ['anytls-server', 'anytls', 'sing-box', 'xray', 'hysteria', 'hysteria2'];
+export const PANEL_CORE_BINARIES = ['anytls-server', 'anytls', 'sing-box', 'xray', 'hysteria', 'hysteria2', 'tor', 'psiphon-tunnel-core', 'psiphon'];
 export function classifyPortOccupant(opts: {
   cmdline: string; exePath?: string; port: number; dataDir: string;
 }): { ours: boolean; name: string } {
@@ -8704,7 +8729,8 @@ export function classifyPortOccupant(opts: {
   const exeBase = (opts.exePath || argv0).split('/').filter(Boolean).pop() || 'unknown';
   const name = exeBase.replace(/\s*\(deleted\)$/, '');
   if (!PANEL_CORE_BINARIES.includes(name)) return { ours: false, name };
-  const pointsAtPanel = cmdline.includes(opts.dataDir);
+  const pointsAtPanel = cmdline.includes(opts.dataDir) ||
+    cmdline.includes('/anytls-panel/tor/') || cmdline.includes('/anytls-panel/psiphon/');
   const listenArg = new RegExp(`(^|[\\s:=])[^\\s]*:${opts.port}(\\s|$)`).test(cmdline) ||
     cmdline.includes(`0.0.0.0:${opts.port}`) || cmdline.includes(`:${opts.port} `) ||
     cmdline.endsWith(`:${opts.port}`);
