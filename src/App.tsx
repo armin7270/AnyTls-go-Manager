@@ -35,6 +35,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Menu,
   Moon,
   Pause,
   Play,
@@ -5636,9 +5637,11 @@ function Dashboard({
   const [modal, setModal] = useState<ModalState>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard'>('dashboard');
   const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard') => {
+    setDrawerOpen(false);
     setNavSection(id);
     if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -5656,8 +5659,15 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.7';
+    : 'v1.2.8';
   const isStandalone = status?.isStandalone ?? false;
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawerOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [drawerOpen]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -5865,8 +5875,16 @@ function Dashboard({
 
   return (
     <div className="app-shell">
-      <aside className="sidebar card" aria-label={t('menu')}>
-        <BrandLockup version={panelVersion} />
+      {drawerOpen && (
+        <button type="button" className="drawer-backdrop" aria-label={t('close')} onClick={() => setDrawerOpen(false)} />
+      )}
+      <aside className={`sidebar card${drawerOpen ? ' drawer-open' : ''}`} aria-label={t('menu')}>
+        <div className="drawer-head">
+          <BrandLockup version={panelVersion} />
+          <button type="button" className="icon-btn drawer-close" onClick={() => setDrawerOpen(false)} aria-label={t('close')}>
+            <X size={18} />
+          </button>
+        </div>
         <div className="dot-wave" aria-hidden="true" />
         <button type="button" className={`side-nav-item ${navSection === 'dashboard' ? 'active' : ''}`} onClick={() => goSection('dashboard')}>
           <span className="nav-icon"><Gauge size={18} /></span>
@@ -5892,16 +5910,16 @@ function Dashboard({
           <span className="nav-icon"><WireGuardIcon /></span>
           {t('navWireguard')}
         </button>
-        <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
+        <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'create' }); }}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
         </button>
-        <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'settings' })}>
+        <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'settings' }); }}>
           <span className="nav-icon"><Settings size={18} /></span>
           {t('settings')}
         </button>
         {!isStandalone && (
-          <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'install' })}>
+          <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'install' }); }}>
             <span className="nav-icon"><Download size={18} /></span>
             {t('installGuide')}
           </button>
@@ -5924,6 +5942,16 @@ function Dashboard({
       <div className="min-w-0">
       <header className="topbar">
         <div className="topbar-inner">
+          <button
+            type="button"
+            className="icon-btn drawer-toggle"
+            onClick={() => setDrawerOpen(true)}
+            aria-haspopup="menu"
+            aria-expanded={drawerOpen}
+            aria-label={t('menu')}
+          >
+            <Menu size={20} />
+          </button>
           <span className="brand-mobile">
             <BrandLockup version={panelVersion} />
           </span>
@@ -6320,40 +6348,6 @@ function Dashboard({
       </main>
       </div>
 
-      <nav className="bottom-nav" aria-label={t('menu')}>
-        <button type="button" className={navSection === 'dashboard' ? 'active' : ''} onClick={() => goSection('dashboard')}>
-          <Gauge size={17} />
-          {t('navDashboard')}
-        </button>
-        <button type="button" className={navSection === 'configs' ? 'active' : ''} onClick={() => goSection('configs')}>
-          <List size={17} />
-          {t('navConfigsShort')}
-        </button>
-        <button type="button" onClick={() => setModal({ kind: 'create' })}>
-          <Plus size={17} />
-          {t('create')}
-        </button>
-        <button type="button" className={navSection === 'logs' ? 'active' : ''} onClick={() => goSection('logs')}>
-          <ScrollText size={17} />
-          {t('navLogs')}
-        </button>
-        <button type="button" className={navSection === 'tls' ? 'active' : ''} onClick={() => goSection('tls')}>
-          <ShieldCheck size={17} />
-          {t('navTls')}
-        </button>
-        <button type="button" className={navSection === 'outbounds' ? 'active' : ''} onClick={() => goSection('outbounds')}>
-          <Route size={17} />
-          {t('navOutbounds')}
-        </button>
-        <button type="button" className={navSection === 'wireguard' ? 'active' : ''} onClick={() => goSection('wireguard')}>
-          <WireGuardIcon size={17} />
-          {t('navWireguard')}
-        </button>
-        <button type="button" onClick={() => setModal({ kind: 'settings' })}>
-          <Settings size={17} />
-          {t('settings')}
-        </button>
-      </nav>
 
       {/* Modals */}
       {modal?.kind === 'create' && (

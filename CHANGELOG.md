@@ -1,5 +1,34 @@
 # Changelog — تغییرات
 
+## 1.2.8 — 2026-12-18
+
+- **TUIC real-server fix**: the generated sing-box TUIC *inbound*
+  carried a `network` field, which only exists on the outbound;
+  sing-box 1.14.9 died on the real server with
+  `inbounds[0].network: json: unknown field "network"` and TUIC
+  never listened. The field is gone from the inbound (the client
+  outbound keeps it); a unit test now asserts its absence — the old
+  test had encoded the bug by asserting the field was present.
+- **ShadowTLS inner cipher**: `xchacha20-ietf-poly1305` →
+  `chacha20-ietf-poly1305` everywhere (server inbound, Hiddify/
+  sing-box pair, Mihomo plugin, direct link, panel formatters).
+  Hiddify still produced `chacha20poly1305: message authentication
+  failed` on the real server on both operators while the identical
+  xchacha pair passed locally on sing-box, so the client does not
+  carry xchacha through faithfully; chacha20 is the inner cipher
+  every ShadowTLS client implements identically. Inner key values
+  are unchanged; refresh the subscription once after updating.
+- **Mobile drawer navigation**: the 8-item bottom pill nav overlapped
+  its labels on phones and is removed. Below 1100px the sidebar is
+  now a slide-in drawer from the inline-start edge (right in
+  Persian RTL, left in English LTR), opened from a topbar hamburger,
+  closed by backdrop, close button, Escape or choosing an item;
+  dark/light, zero horizontal overflow at 390px.
+- Verified locally before release: unit suite 168/168, lint, build,
+  `bash -n install.sh` + `bin/tip-ui`, `sing-box check` on all four
+  generated TUIC/ShadowTLS configs, and real end-to-end HTTP traffic
+  through both engines with the real sing-box 1.14.9 binary.
+
 ## 1.2.7 — 2026-12-18
 
 - **WireGuard kernel interface (roadmap step 4, final s-ui step)**:

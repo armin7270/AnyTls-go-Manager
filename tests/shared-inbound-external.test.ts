@@ -26,7 +26,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 }
 
 test('1.2.4 version and shared protocol set', () => {
-  assert.equal(PANEL_VERSION, '1.2.7');
+  assert.equal(PANEL_VERSION, '1.2.8');
   for (const p of ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls']) {
     assert.equal(isSharedInboundProtocol(p), true, p);
   }
@@ -98,8 +98,8 @@ test('multi-user server builders carry every credential', () => {
   assert.match(sshd, /AllowUsers tip-a tip-b/);
 });
 
-test('shadowtls inner cipher is legacy AEAD everywhere (1.2.4 regression)', () => {
-  assert.equal(SHADOWTLS_INNER_METHOD, 'xchacha20-ietf-poly1305');
+test('shadowtls inner cipher is chacha20 legacy AEAD everywhere (1.2.8 regression)', () => {
+  assert.equal(SHADOWTLS_INNER_METHOD, 'chacha20-ietf-poly1305');
   const inner = generateSs2022Key();
   const server: any = buildSingBoxServerConfig({
     protocol: 'shadowtls', port: 20800, password: 'outer-pass',
@@ -107,7 +107,7 @@ test('shadowtls inner cipher is legacy AEAD everywhere (1.2.4 regression)', () =
     shadowtlsInnerKey: inner, shadowtlsInnerPort: 30800, handshakeServer: 'www.microsoft.com',
   });
   assert.equal(server.inbounds[0].users.length, 2);
-  assert.equal(server.inbounds[1].method, 'xchacha20-ietf-poly1305');
+  assert.equal(server.inbounds[1].method, 'chacha20-ietf-poly1305');
   assert.equal(server.inbounds[1].password, inner);
 
   const params: LinkParams = {
@@ -116,16 +116,16 @@ test('shadowtls inner cipher is legacy AEAD everywhere (1.2.4 regression)', () =
   } as LinkParams;
   const client: any = generateHiddifySingBoxMulti([params]);
   const ssOut = client.outbounds.find((o: any) => o.type === 'shadowsocks');
-  assert.equal(ssOut.method, 'xchacha20-ietf-poly1305');
+  assert.equal(ssOut.method, 'chacha20-ietf-poly1305');
   assert.equal(ssOut.password, inner);
   const clash = generateClashMulti([params]);
-  assert.match(clash, /cipher: xchacha20-ietf-poly1305/);
+  assert.match(clash, /cipher: chacha20-ietf-poly1305/);
   assert.match(clash, /plugin: shadow-tls/);
   const link = directLinksFor(params)[0];
-  assert.match(link, /inner_method=xchacha20-ietf-poly1305/);
+  assert.match(link, /inner_method=chacha20-ietf-poly1305/);
 });
 
-test('tuic server/client agree: uuid, password, alpn h3, network, sni', () => {
+test('tuic server/client agree: uuid, password, alpn h3, sni; inbound has no network field (1.2.8)', () => {
   const uuid = '123e4567-e89b-12d3-a456-426614174000';
   const server: any = buildSingBoxServerConfig({
     protocol: 'tuic', port: 27000, password: 'tuic-pass', uuid,
@@ -134,7 +134,7 @@ test('tuic server/client agree: uuid, password, alpn h3, network, sni', () => {
   });
   assert.equal(server.inbounds[0].users[0].uuid, uuid);
   assert.deepEqual(server.inbounds[0].tls.alpn, ['h3']);
-  assert.deepEqual(server.inbounds[0].network, ['tcp', 'udp']);
+  assert.equal('network' in server.inbounds[0], false); // sing-box TUIC inbound: unknown field network (real-server FATAL)
 
   const params: LinkParams = {
     host: '203.0.113.10', protocol: 'tuic', port: 27000, password: 'tuic-pass', uuid,

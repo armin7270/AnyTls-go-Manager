@@ -494,11 +494,51 @@ button.badge:hover { filter: brightness(1.2); }
   outline-offset: 2px;
 }
 
-/* ---------- app shell: sidebar (wide) + pill nav (mobile) ---------- */
+/* ---------- app shell: sidebar (wide) + drawer (mobile) ---------- */
 
 .app-shell { min-height: 100dvh; }
 
 .sidebar { display: none; }
+
+/* Mobile drawer (1.2.8): the 8-item bottom pill nav overlapped its
+   labels on phones, so below 1100px the sidebar becomes a clean
+   slide-in drawer from the inline-start edge (right in RTL/fa,
+   left in LTR/en), opened from the topbar hamburger. */
+.drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.drawer-toggle { flex: none; }
+@media (max-width: 1099px) {
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    inset-inline-start: 0;
+    width: min(300px, 86vw);
+    z-index: 60;
+    margin: 0;
+    padding: 20px 16px;
+    border-radius: 0;
+    overflow-y: auto;
+    transform: translateX(-110%);
+    transition: transform 250ms ease;
+    box-shadow: var(--shadow);
+  }
+  [dir='rtl'] .sidebar { transform: translateX(110%); }
+  .sidebar.drawer-open { transform: translateX(0); }
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 59;
+    border: none;
+    padding: 0;
+    background: rgba(4, 12, 28, 0.55);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    cursor: pointer;
+  }
+}
 
 @media (min-width: 1100px) {
   .app-shell {
@@ -519,7 +559,7 @@ button.badge:hover { filter: brightness(1.2); }
     overflow-y: auto;
   }
   [dir='rtl'] .sidebar { margin: 24px 24px 24px 0; }
-  .bottom-nav { display: none !important; }
+  .drawer-toggle, .drawer-close, .drawer-backdrop { display: none !important; }
 }
 
 .side-nav-item {
@@ -600,7 +640,7 @@ button.badge:hover { filter: brightness(1.2); }
 .page-wrap {
   max-width: 1180px;
   margin-inline: auto;
-  padding: 16px 16px 112px;
+  padding: 16px 16px 40px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -649,47 +689,6 @@ button.badge:hover { filter: brightness(1.2); }
   .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 }
 
-.bottom-nav {
-  position: fixed;
-  bottom: 14px;
-  inset-inline: 14px;
-  z-index: 45;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px;
-  border-radius: 9999px;
-  background: var(--glass-strong);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow), inset 0 1px 0 var(--specular);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  max-width: 560px;
-  margin-inline: auto;
-}
-.bottom-nav button {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 48px;
-  padding: 8px 6px;
-  border-radius: 9999px;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-weight: 700;
-  font-size: 0.82rem;
-  cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease;
-  white-space: nowrap;
-}
-.bottom-nav button.active {
-  background: linear-gradient(135deg, #2196f3, #1565c0);
-  color: #fff;
-  box-shadow: 0 6px 20px rgba(33, 150, 243, 0.4);
-}
 
 /* ---------- brand lockup / wordmark C ---------- */
 
@@ -786,7 +785,6 @@ button.badge:hover { filter: brightness(1.2); }
   .round-toggle { width: 38px; height: 38px; }
   .page-head { padding: 16px; }
   .page-head h1 { font-size: 1.2rem; }
-  .bottom-nav button { font-size: 0.76rem; gap: 4px; padding-inline: 2px; }
   .auth-wrap { padding-inline: 12px; }
 }
 
@@ -802,16 +800,12 @@ button.badge:hover { filter: brightness(1.2); }
   .auth-wrap .brand-tile { padding: 4px; border-radius: 12px; }
   .auth-wrap .brand-tile svg { width: 26px; height: 26px; }
   .auth-wrap .brand-underline { display: none; }
-  .bottom-nav { inset-inline: 10px; }
 }
 
 /* Live logs + 5-item bottom nav fit */
 .live-log-box { height: 52dvh; }
 @media (max-width: 640px) {
   .live-log-box { height: 40dvh; }
-  .bottom-nav { gap: 2px; padding: 5px; }
-  .bottom-nav button { font-size: 0.72rem; padding: 8px 2px; gap: 3px; min-width: 0; }
-  .bottom-nav button svg { flex: none; }
 }
 
 /* Profile grouping (1.1.7): one card per user, protocols as compact rows. */
@@ -840,15 +834,3 @@ button.badge:hover { filter: brightness(1.2); }
 .proto-ss2022 { color: #34d399; border-color: rgba(52, 211, 153, 0.5); background: rgba(52, 211, 153, 0.12); }
 .proto-tuic { color: #38bdf8; border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.13); }
 
-/* TLS center (1.2.0): 6-item bottom nav + catalog rows fit mobile. */
-@media (max-width: 640px) {
-  .bottom-nav button {
-    flex-direction: column;
-    gap: 2px;
-    font-size: 0.68rem;
-    line-height: 1.25;
-    padding: 7px 1px;
-    min-height: 52px;
-    border-radius: 18px;
-  }
-}

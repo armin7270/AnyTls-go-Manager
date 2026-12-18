@@ -223,7 +223,7 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     return `hysteria2://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${authorityPort}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
   }
   if (config.protocol === 'shadowtls') {
-    const q = new URLSearchParams({ version: '3', sni: effectiveSni(config.sni), inner_method: 'xchacha20-ietf-poly1305' });
+    const q = new URLSearchParams({ version: '3', sni: effectiveSni(config.sni), inner_method: 'chacha20-ietf-poly1305' });
     if (config.shadowtlsInnerKey) q.set('inner_key', config.shadowtlsInnerKey);
     return `shadowtls://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}?${q.toString()}#${encodeURIComponent(config.remark)}`;
   }
@@ -345,7 +345,7 @@ export function generateSingBoxJson(config: AnyTlsConfig, host: string): string 
       // a ShadowTLS server surfaces as inner-SS cipher auth failure.
       if (config.protocol === 'shadowtls') {
         return [
-          { type: 'shadowsocks', tag: 'proxy', method: 'xchacha20-ietf-poly1305',
+          { type: 'shadowsocks', tag: 'proxy', method: 'chacha20-ietf-poly1305',
             password: config.shadowtlsInnerKey || '', network: 'tcp', detour: 'proxy-shadowtls',
             domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } },
           { type: 'shadowtls', tag: 'proxy-shadowtls', server: cleanHost, server_port: config.port,
@@ -565,7 +565,7 @@ export function generateClashYaml(config: AnyTlsConfig, host: string): string {
     lines.push(
       `  - name: ${yamlQuote(config.remark)}`, '    type: ss',
       `    server: ${yamlQuote(cleanHost)}`, `    port: ${config.port}`,
-      '    cipher: xchacha20-ietf-poly1305',
+      '    cipher: chacha20-ietf-poly1305',
       `    password: ${yamlQuote(config.shadowtlsInnerKey || '')}`, '    udp: false',
       '    plugin: shadow-tls', '    plugin-opts:',
       `      host: ${yamlQuote(effectiveSni(config.sni))}`,

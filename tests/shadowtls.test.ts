@@ -16,7 +16,7 @@ const params: LinkParams = {
 };
 
 test('1.2.2 shadowtls identity and input', () => {
-  assert.equal(PANEL_VERSION, '1.2.7');
+  assert.equal(PANEL_VERSION, '1.2.8');
   assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
   assert.equal(isSingBoxProtocol('shadowtls'), true);
   assert.equal(isUdpProtocol('shadowtls'), false);
@@ -40,7 +40,7 @@ test('1.2.2 shadowtls server config: v3 strict, detour to loopback SS2022', () =
   assert.equal(cfg.inbounds[0].handshake.server, 'www.microsoft.com');
   assert.equal(cfg.inbounds[0].detour, 'shadowtls-ss-in');
   assert.equal(cfg.inbounds[1].listen, '127.0.0.1');
-  assert.equal(cfg.inbounds[1].method, 'xchacha20-ietf-poly1305'); // 1.2.4: legacy AEAD inner, not SS2022
+  assert.equal(cfg.inbounds[1].method, 'chacha20-ietf-poly1305'); // 1.2.8: chacha (not xchacha/SS2022), Hiddify-faithful
 });
 
 test('1.2.2 shadowtls outputs: link, sing-box pair, Hiddify selector, Mihomo plugin', () => {
@@ -50,6 +50,7 @@ test('1.2.2 shadowtls outputs: link, sing-box pair, Hiddify selector, Mihomo plu
   assert.equal(generateDirectLink(params), link);
   const outs: any[] = singBoxOutbounds(params, { tagBase: 'u · ShadowTLS', includeDirect: false });
   assert.equal(outs[0].type, 'shadowsocks');
+  assert.equal(outs[0].method, 'chacha20-ietf-poly1305');
   assert.equal(outs[0].detour, 'u · ShadowTLS-shadowtls');
   assert.equal(outs[1].type, 'shadowtls');
   assert.equal(outs[1].version, 3);

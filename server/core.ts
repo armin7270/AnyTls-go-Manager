@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.7';
+export const PANEL_VERSION = '1.2.8';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -32,12 +32,17 @@ export const SS2022_METHOD = '2022-blake3-aes-128-gcm';
  * every other engine carried traffic: SIP022 adds a +-30s timestamp
  * window, EIH key rules and exact-length base64 PSKs, and several
  * clients mangle that key when converting the detour pair. Legacy
- * xchacha20-ietf-poly1305 is the classic ShadowTLS inner cipher,
- * takes the same stored inner key as a plain password, and has no
- * clock/EIH fragility. Existing configs keep their inner key value;
- * clients must refresh the subscription once after updating.
+ * AEAD takes the same stored inner key as a plain password and has
+ * no clock/EIH fragility. 1.2.8: chacha20-ietf-poly1305, not
+ * xchacha20: Hiddify still produced "chacha20poly1305: message
+ * authentication failed" on the real server (both operators) while
+ * the identical xchacha pair passed locally on sing-box, so the
+ * client does not carry xchacha through faithfully; chacha20 is the
+ * inner cipher every ShadowTLS client implements identically.
+ * Existing configs keep their inner key value; clients must refresh
+ * the subscription once after updating.
  */
-export const SHADOWTLS_INNER_METHOD = 'xchacha20-ietf-poly1305';
+export const SHADOWTLS_INNER_METHOD = 'chacha20-ietf-poly1305';
 /** SS2022 key check: base64 of 16 bytes (aes-128) or 32 bytes (aes-256). */
 export function isValidSs2022Key(v: unknown): v is string {
   if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
@@ -4381,13 +4386,15 @@ export function buildSingBoxServerConfig(opts: {
       { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
     ], ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }) };
   }
+  // NOTE (1.2.8): sing-box TUIC *inbound* has no `network` field
+  // (that is outbound-only); emitting it made the real server die
+  // with: inbounds[0].network: json: unknown field "network".
   const inbound: Record<string, unknown> =
     opts.protocol === 'tuic'
       ? {
           type: 'tuic', tag: 'tuic-in', listen: '::', listen_port: opts.port,
           users: users.map((u) => ({ name: u.name, uuid: u.uuid || '', password: u.password })),
           congestion_control: normalizeTuicCongestion(opts.congestionControl),
-          network: ['tcp', 'udp'],
           auth_timeout: '3s',
           zero_rtt_handshake: false,
           heartbeat: '10s',
