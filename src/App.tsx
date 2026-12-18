@@ -14,6 +14,8 @@ import QRCode from 'qrcode';
 import {
   Activity,
   AlertTriangle,
+  Ban,
+  ClipboardList,
   ArrowDown,
   ArrowUp,
   CalendarClock,
@@ -53,6 +55,7 @@ import {
   Share2,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sun,
   Table,
   Trash2,
@@ -88,6 +91,10 @@ import type {
   ApiTokenView,
   WireGuardView,
   AmneziaWgView,
+  SecurityView,
+  SavedPlan,
+  PlanApplyChange,
+  CsvImportResponse,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -922,6 +929,8 @@ function LoginView({
   const [username, setUsername] = useState(getStoredUsername());
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
+  const [totpNeeded, setTotpNeeded] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -930,10 +939,13 @@ function LoginView({
     setBusy(true);
     setError('');
     try {
-      const res = await api.login(username.trim(), password);
+      const res = await api.login(username.trim(), password, totpNeeded ? totpCode.trim() : undefined);
       onLoggedIn(res.username, res.mustChangePassword);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 429) setError(t('loginLocked'));
+      if (err instanceof ApiError && err.data.totpRequired) {
+        setTotpNeeded(true);
+        setError(t(err.data.totpInvalid ? 'totpInvalidError' : 'totpRequiredError'));
+      } else if (err instanceof ApiError && err.status === 429) setError(t('loginLocked'));
       else if (err instanceof ApiError && err.status === 0) setError(t('networkError'));
       else if (err instanceof ApiError && (err.status === 401 || err.status === 403))
         setError(t('loginFailed'));
@@ -982,6 +994,25 @@ function LoginView({
             </button>
           </span>
         </Field>
+        {totpNeeded && (
+          <Field label={t('totpCode')}>
+            <input
+              className="input mono"
+              dir="ltr"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              placeholder="123456"
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value.replace(/[^0-9]/g, ''))}
+              autoFocus
+              required
+            />
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>
+              {t('totpCodeHint')}
+            </span>
+          </Field>
+        )}
         {error && (
           <p className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--error)' }} role="alert">
             <ShieldAlert size={16} />
@@ -1456,6 +1487,7 @@ function ConfigFormModal({
   const [userGroup, setUserGroup] = useState(editing?.userGroup ?? '');
   const [expireFirstUse, setExpireFirstUse] = useState(Boolean(editing?.expireOnFirstUse));
   const [trafficResetDays, setTrafficResetDays] = useState(String(editing?.trafficResetDays ?? 0));
+  const [deviceLimit, setDeviceLimit] = useState(String(editing?.deviceLimit ?? 0));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1561,6 +1593,7 @@ function ConfigFormModal({
       userGroup: userGroup.trim(),
       expireOnFirstUse: expireFirstUse,
       trafficResetDays: Math.max(0, Math.floor(Number(trafficResetDays) || 0)),
+      deviceLimit: Math.max(0, Math.min(100, Math.floor(Number(deviceLimit) || 0))),
       confirmProtocolChange: converting ? confirmConvert : undefined,
       obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
       obfsPassword: protocol === 'hysteria2' && obfsEnabled ? obfsPassword : undefined,
@@ -1796,6 +1829,18 @@ function ConfigFormModal({
           <Field label={t('fieldTrafficReset')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={trafficResetDays} onChange={(e) => setTrafficResetDays(e.target.value)} />
           </Field>
+          <Field label={t('fieldDeviceLimit')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} />
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('deviceLimitHint')}</span>
+            {editing && (
+              <span className={editing.overDeviceLimit ? 'badge badge-red' : 'badge'} title={t('deviceSeenIps')}>
+                <Smartphone size={12} className="inline ms-1" />
+                {t('deviceUsage')}: {formatNumber(editing.recentIpCount ?? 0, lang)}
+                {editing.deviceLimit ? ` / ${formatNumber(editing.deviceLimit, lang)}` : ''}
+                {editing.recentIpsMasked?.length ? ` · ${editing.recentIpsMasked.join(', ')}` : ''}
+              </span>
+            )}
+          </Field>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={expireFirstUse} onChange={(e) => setExpireFirstUse(e.target.checked)} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
             <span className="text-sm font-semibold">{t('fieldExpireFirstUse')}</span>
@@ -1899,6 +1944,7 @@ function BulkCreateModal({
   const [selfSignedName, setSelfSignedName] = useState('');
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>('bbr');
   const [sharedInboundBulk, setSharedInboundBulk] = useState(false);
+  const [bulkDeviceLimit, setBulkDeviceLimit] = useState('0');
   const [error, setError] = useState('');
   const [result, setResult] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -1943,6 +1989,7 @@ function BulkCreateModal({
         tags: parseTags(tags),
         notes: notes.trim(),
         sharedInbound: sharedInboundBulk,
+        deviceLimit: Math.max(0, Math.min(100, Math.floor(Number(bulkDeviceLimit) || 0))),
       });
       const created = Array.isArray(res.created) ? res.created.length : res.created;
       const skipped = Array.isArray(res.skipped) ? res.skipped.length : res.skipped;
@@ -2028,6 +2075,9 @@ function BulkCreateModal({
           </Field>
           <Field label={t('fieldDays')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDeviceLimit')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={bulkDeviceLimit} onChange={(e) => setBulkDeviceLimit(e.target.value)} />
           </Field>
           <Field label={t('fieldTags')}>
             <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
@@ -2725,6 +2775,303 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
         <KeyRound size={16} />
         {t('apiTokenCreate')}
       </button>
+    </div>
+  );
+}
+
+function SecuritySection({ askConfirm }: { askConfirm: (state: ConfirmState) => void }) {
+  const { t, toast, lang, copyText } = useUi();
+  const [view, setView] = useState<SecurityView | null>(null);
+  const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [setup, setSetup] = useState<{ secret: string; secretFormatted: string; otpauthUrl: string } | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const refresh = useCallback(async () => {
+    try {
+      setView(await api.getSecurity());
+    } catch {
+      setView({ totp: { enabled: false, enabledAt: null }, loginGuard: [] });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!setup) {
+      setQrDataUrl('');
+      return;
+    }
+    let alive = true;
+    QRCode.toDataURL(setup.otpauthUrl, { width: 512, margin: 2 })
+      .then((url) => {
+        if (alive) setQrDataUrl(url);
+      })
+      .catch(() => setQrDataUrl(''));
+    return () => {
+      alive = false;
+    };
+  }, [setup]);
+
+  const startSetup = async () => {
+    setError('');
+    if (!password) return setError(t('currentPassword'));
+    setBusy(true);
+    try {
+      const res = await api.setupTotp(password);
+      setSetup(res);
+      setPassword('');
+      setCode('');
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmSetup = async () => {
+    setError('');
+    if (!/^\d{6}$/.test(code.trim())) return setError(t('totpCode'));
+    setBusy(true);
+    try {
+      setView(await api.confirmTotp(code.trim()));
+      setSetup(null);
+      setCode('');
+      toast(t('totpEnabled'));
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disable = async () => {
+    setError('');
+    if (!password) return setError(t('currentPassword'));
+    if (!/^\d{6}$/.test(code.trim())) return setError(t('totpCode'));
+    setBusy(true);
+    try {
+      setView(await api.disableTotp(password, code.trim()));
+      setPassword('');
+      setCode('');
+      toast(t('totpDisabled'));
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unblock = (ip: string) => {
+    if (!password) return setError(t('currentPassword'));
+    askConfirm({
+      title: t('loginGuardUnblock'),
+      message: `${ip} — ${t('loginGuardUnblockConfirm')}`,
+      confirmLabel: t('loginGuardUnblock'),
+      onConfirm: async () => {
+        try {
+          setView(await api.unblockIp(ip, password));
+          setPassword('');
+          toast(t('loginGuardUnblock'));
+        } catch (err) {
+          setError(errorMessage(err, t));
+        }
+      },
+    });
+  };
+
+  const totpEnabled = Boolean(view?.totp.enabled);
+
+  return (
+    <div
+      className="rounded-[20px] p-4 flex flex-col gap-3"
+      style={{
+        background: 'var(--surface2)',
+        border: '1px solid var(--border)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+      }}
+    >
+      <p className="text-sm font-bold flex flex-wrap items-center gap-2">
+        <ShieldCheck size={16} />
+        {t('totpTitle')}
+        <span className={totpEnabled ? 'badge badge-green' : 'badge'}>
+          {totpEnabled ? t('totpEnabled') : t('totpDisabled')}
+        </span>
+        {totpEnabled && view?.totp.enabledAt && (
+          <span className="text-xs font-normal" style={{ color: 'var(--muted)' }}>
+            {t('totpEnabledAt')}: {formatDate(view.totp.enabledAt, lang)}
+          </span>
+        )}
+      </p>
+      <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+        {t('totpHint')}
+      </p>
+
+      {setup && (
+        <div
+          className="rounded-[16px] p-3 flex flex-col gap-3"
+          style={{ background: 'var(--surface)', border: '1px solid var(--accent)' }}
+          role="alert"
+        >
+          <p className="text-sm font-semibold">{t('totpSetupStep1')}</p>
+          <div className="flex flex-wrap gap-3 items-start">
+            {qrDataUrl && (
+              <img
+                src={qrDataUrl}
+                alt="TOTP QR"
+                style={{ width: 168, height: 168, borderRadius: 12, background: '#fff', padding: 6 }}
+              />
+            )}
+            <div className="flex flex-col gap-2 min-w-0 flex-1">
+              <span className="text-xs font-bold">{t('totpSecretManual')}</span>
+              <span className="mono text-sm break-all" dir="ltr" style={{ textAlign: 'start' }}>
+                {setup.secretFormatted}
+              </span>
+              <button type="button" className="btn btn-sm self-start" onClick={() => copyText(setup.secret)}>
+                <Copy size={14} />
+                {t('copy')}
+              </button>
+            </div>
+          </div>
+          <p className="text-sm font-semibold">{t('totpSetupStep2')}</p>
+          <div className="flex flex-wrap gap-2 items-end">
+            <Field label={t('totpCode')}>
+              <input
+                className="input mono"
+                dir="ltr"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="123456"
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, ''))}
+              />
+            </Field>
+            <button type="button" className="btn btn-primary" onClick={() => void confirmSetup()} disabled={busy}>
+              {busy && <Loader2 size={16} className="spin" />}
+              <Check size={16} />
+              {t('totpConfirm')}
+            </button>
+            <button type="button" className="btn" onClick={() => setSetup(null)} disabled={busy}>
+              {t('cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!setup && (
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('currentPassword')}>
+            <input
+              className="input mono"
+              dir="ltr"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          {totpEnabled && (
+            <Field label={t('totpCode')}>
+              <input
+                className="input mono"
+                dir="ltr"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="123456"
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, ''))}
+              />
+            </Field>
+          )}
+        </div>
+      )}
+      {!setup && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+          {totpEnabled ? t('totpDisableHint') : t('totpPasswordHint')}
+        </p>
+      )}
+      {!setup &&
+        (totpEnabled ? (
+          <button type="button" className="btn btn-danger self-start" onClick={() => void disable()} disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            <ShieldAlert size={16} />
+            {t('totpDisable')}
+          </button>
+        ) : (
+          <button type="button" className="btn btn-primary self-start" onClick={() => void startSetup()} disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            <QrCode size={16} />
+            {t('totpSetup')}
+          </button>
+        ))}
+      <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+        {t('totpRecoveryHint')}
+      </p>
+
+      <p className="text-sm font-bold flex items-center gap-2 mt-2">
+        <Ban size={16} />
+        {t('loginGuardTitle')}
+      </p>
+      <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+        {t('loginGuardHint')}
+      </p>
+      {view === null ? (
+        <Loader2 size={18} className="spin" />
+      ) : view.loginGuard.length === 0 ? (
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>
+          {t('loginGuardEmpty')}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {view.loginGuard.map((entry) => (
+            <li
+              key={entry.ip}
+              className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2 text-sm"
+              style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}
+            >
+              <span className="mono font-bold" dir="ltr">
+                {entry.ip}
+              </span>
+              {entry.blocked ? (
+                <span className="badge badge-red">
+                  {t('loginGuardBlocked')}
+                  {entry.blockedUntil
+                    ? ` · ${t('loginGuardBlockedUntil')} ${formatDate(entry.blockedUntil, lang)}`
+                    : ''}
+                </span>
+              ) : (
+                <span className="badge badge-amber">
+                  {formatNumber(entry.failures, lang)} {t('loginGuardFailures')}
+                </span>
+              )}
+              <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                {t('loginGuardBlockCount')}: {formatNumber(entry.blockCount, lang)} ·{' '}
+                {t('loginGuardLastFailure')}: {formatDate(entry.lastFailureAt, lang)}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm ms-auto"
+                onClick={() => unblock(entry.ip)}
+                disabled={busy}
+              >
+                <Check size={14} />
+                {t('loginGuardUnblock')}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && (
+        <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -3661,6 +4008,9 @@ function SettingsModal({
         </div>
       )}
 
+      {sectionTitle(<ShieldCheck size={18} />, t('secSecurity'))}
+      <SecuritySection askConfirm={askConfirm} />
+
       {sectionTitle(<KeyRound size={18} />, t('secApiTokens'))}
       <ApiTokensSection askConfirm={askConfirm} />
 
@@ -4219,6 +4569,16 @@ function ProfileCard({
             </span>
             {profile.userGroup && <span className="badge badge-blue">{profile.userGroup}</span>}
             {profile.online && <span className="badge badge-green"><span className="dot" />{t('onlineNow')}</span>}
+            {(primary.deviceLimit || (primary.recentIpCount ?? 0) > 0) && (
+              <span
+                className={primary.overDeviceLimit ? 'badge badge-red' : 'badge'}
+                title={`${t('deviceOverLimit')} · ${t('deviceSeenIps')}: ${(primary.recentIpsMasked || []).join(', ') || '—'}`}
+              >
+                <Smartphone size={12} className="inline ms-1" />
+                {t('deviceUsage')}: {formatNumber(primary.recentIpCount ?? 0, lang)}
+                {primary.deviceLimit ? ` / ${formatNumber(primary.deviceLimit, lang)}` : ''}
+              </span>
+            )}
             {profile.waitingFirstUse && <span className="badge badge-amber">{t('waitingFirstUse')}</span>}
             <span>
               {t('profileRunning', {
@@ -5817,6 +6177,477 @@ function AntiLeakGuide() {
   );
 }
 
+function PlansSection({
+  configs,
+  onReload,
+  askConfirm,
+}: {
+  configs: AnyTlsConfig[];
+  onReload: () => Promise<void>;
+  askConfirm: (state: ConfirmState) => void;
+}) {
+  const { t, toast, lang } = useUi();
+  const [plans, setPlans] = useState<SavedPlan[] | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [trafficGB, setTrafficGB] = useState('50');
+  const [days, setDays] = useState('30');
+  const [deviceLimit, setDeviceLimit] = useState('0');
+  const [userGroup, setUserGroup] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const [applyPlanId, setApplyPlanId] = useState<string | null>(null);
+  const [targetGroup, setTargetGroup] = useState('');
+  const [targetIds, setTargetIds] = useState<Set<string>>(new Set());
+  const [preview, setPreview] = useState<PlanApplyChange[] | null>(null);
+
+  const [csvText, setCsvText] = useState('');
+  const [csvFileName, setCsvFileName] = useState('');
+  const [csvPreview, setCsvPreview] = useState<CsvImportResponse | null>(null);
+  const [csvResult, setCsvResult] = useState<CsvImportResponse | null>(null);
+  const csvFileRef = useRef<HTMLInputElement>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setPlans((await api.getPlans()).plans);
+    } catch {
+      setPlans([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const profiles = useMemo(() => groupProfiles(configs), [configs]);
+  const groups = useMemo(
+    () => [...new Set(configs.map((c) => c.userGroup || '').filter(Boolean))].sort(),
+    [configs],
+  );
+
+  const resetForm = () => {
+    setEditingId(null);
+    setName('');
+    setTrafficGB('50');
+    setDays('30');
+    setDeviceLimit('0');
+    setUserGroup('');
+  };
+
+  const savePlan = async () => {
+    setError('');
+    if (!name.trim()) return setError(t('planName'));
+    const payload = {
+      name: name.trim(),
+      trafficLimitGB: Math.max(0, Number(trafficGB) || 0),
+      expireDays: Math.max(0, Math.floor(Number(days) || 0)),
+      deviceLimit: Math.max(0, Math.min(100, Math.floor(Number(deviceLimit) || 0))),
+      userGroup: userGroup.trim(),
+    };
+    setBusy(true);
+    try {
+      const res = editingId ? await api.updatePlan(editingId, payload) : await api.createPlan(payload);
+      setPlans(res.plans);
+      resetForm();
+      toast(t('save'));
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const editPlan = (plan: SavedPlan) => {
+    setEditingId(plan.id);
+    setName(plan.name);
+    setTrafficGB(String(plan.trafficLimitGB));
+    setDays(String(plan.expireDays));
+    setDeviceLimit(String(plan.deviceLimit));
+    setUserGroup(plan.userGroup);
+  };
+
+  const deletePlan = (plan: SavedPlan) => {
+    askConfirm({
+      title: t('delete'),
+      message: `${plan.name} — ${t('planDeleteConfirm')}`,
+      confirmLabel: t('delete'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          setPlans((await api.deletePlan(plan.id)).plans);
+          if (applyPlanId === plan.id) {
+            setApplyPlanId(null);
+            setPreview(null);
+          }
+        } catch (err) {
+          setError(errorMessage(err, t));
+        }
+      },
+    });
+  };
+
+  const runApply = async (plan: SavedPlan, previewOnly: boolean) => {
+    setError('');
+    if (!targetGroup && targetIds.size === 0) return setError(t('planApply'));
+    setBusy(true);
+    try {
+      const res = await api.applyPlan(plan.id, {
+        configIds: [...targetIds],
+        userGroup: targetGroup || undefined,
+        preview: previewOnly,
+      });
+      setPreview(res.changes);
+      if (!previewOnly) {
+        toast(t('planApplied'));
+        await onReload();
+      }
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onCsvFile = async (file: File) => {
+    setError('');
+    setCsvPreview(null);
+    setCsvResult(null);
+    setCsvFileName(file.name);
+    setCsvText(await file.text());
+  };
+
+  const runCsv = async (previewOnly: boolean) => {
+    setError('');
+    if (!csvText.trim()) return setError(t('csvSelectFile'));
+    setBusy(true);
+    try {
+      const res = await api.importUsersCsv(csvText, previewOnly);
+      if (previewOnly) {
+        setCsvPreview(res);
+        setCsvResult(null);
+      } else {
+        setCsvResult(res);
+        setCsvPreview(null);
+        toast(t('csvCreated', { count: formatNumber(res.created?.length ?? 0, lang) }));
+        await onReload();
+      }
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const csvErrors = (result: CsvImportResponse | null) =>
+    result && result.errors.length > 0 ? (
+      <div className="flex flex-col gap-1">
+        <p className="text-sm font-bold" style={{ color: 'var(--error)' }}>
+          {t('csvRowErrors')} ({formatNumber(result.errors.length, lang)})
+        </p>
+        <ul className="text-sm flex flex-col gap-1" style={{ maxHeight: 180, overflowY: 'auto' }}>
+          {result.errors.map((entry, i) => (
+            <li key={i} className="rounded-xl px-3 py-2" style={{ background: 'var(--surface)' }}>
+              {t('csvRow')} {formatNumber(entry.row, lang)}: {entry.error}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
+  const planSummary = (plan: SavedPlan) =>
+    `${plan.trafficLimitGB > 0 ? `${formatNumber(plan.trafficLimitGB, lang)} ${t('gb')}` : t('unlimited')} · ${
+      plan.expireDays > 0 ? `${formatNumber(plan.expireDays, lang)} ${t('days')}` : t('unlimited')
+    } · ${t('deviceUsage')}: ${plan.deviceLimit > 0 ? formatNumber(plan.deviceLimit, lang) : t('unlimited')}${
+      plan.userGroup ? ` · ${plan.userGroup}` : ''
+    }`;
+
+  return (
+    <div className="flex flex-col gap-4">
+      <section className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1>{t('plansTitle')}</h1>
+          <p className="subtitle">{t('plansSubtitle')}</p>
+        </div>
+        <span className="badge badge-blue">
+          <ClipboardList size={14} className="inline ms-1" />
+          {formatNumber(plans?.length ?? 0, lang)}
+        </span>
+      </section>
+
+      <section className="card p-4 flex flex-col gap-3">
+        <p className="font-bold flex items-center gap-2">
+          <ClipboardList size={17} />
+          {editingId ? t('planEdit') : t('planCreate')}
+        </p>
+        <div className="grid sm:grid-cols-2 gap-4">
+          <Field label={t('planName')}>
+            <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={48} />
+          </Field>
+          <Field label={t('fieldUserGroup')}>
+            <input className="input" value={userGroup} onChange={(e) => setUserGroup(e.target.value)} maxLength={32} />
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>
+              {t('planGroupClearNote')}
+            </span>
+          </Field>
+          <Field label={t('fieldTraffic')}>
+            <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDays')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDeviceLimit')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} />
+          </Field>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="btn btn-primary" onClick={() => void savePlan()} disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            <Plus size={16} />
+            {editingId ? t('save') : t('planCreate')}
+          </button>
+          {editingId && (
+            <button type="button" className="btn" onClick={resetForm} disabled={busy}>
+              {t('cancel')}
+            </button>
+          )}
+        </div>
+      </section>
+
+      {plans === null ? (
+        <div className="card p-8 flex justify-center">
+          <Loader2 size={24} className="spin" />
+        </div>
+      ) : plans.length === 0 ? (
+        <p className="card p-6 text-sm" style={{ color: 'var(--muted)' }}>
+          {t('planEmpty')}
+        </p>
+      ) : (
+        plans.map((plan) => (
+          <section key={plan.id} className="card p-4 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-bold">{plan.name}</p>
+              <span className="badge badge-blue">{planSummary(plan)}</span>
+              <span className="flex-1" />
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  setApplyPlanId(applyPlanId === plan.id ? null : plan.id);
+                  setPreview(null);
+                }}
+              >
+                <Check size={14} />
+                {t('planApply')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => editPlan(plan)}>
+                <Pencil size={14} />
+                {t('edit')}
+              </button>
+              <button type="button" className="btn btn-sm btn-danger" onClick={() => deletePlan(plan)}>
+                <Trash2 size={14} />
+                {t('delete')}
+              </button>
+            </div>
+
+            {applyPlanId === plan.id && (
+              <div
+                className="rounded-[16px] p-3 flex flex-col gap-3"
+                style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
+              >
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <Field label={t('planApplyTargetGroup')}>
+                    <select
+                      className="input"
+                      value={targetGroup}
+                      onChange={(e) => {
+                        setTargetGroup(e.target.value);
+                        setPreview(null);
+                      }}
+                    >
+                      <option value="">{t('planApplyNoGroup')}</option>
+                      {groups.map((group) => (
+                        <option key={group} value={group}>
+                          {group}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <div>
+                    <p className="text-sm font-semibold mb-1">{t('planApplyTargetUsers')}</p>
+                    <div
+                      className="flex flex-col gap-1 rounded-xl px-3 py-2"
+                      style={{ background: 'var(--surface)', border: '1px solid var(--border)', maxHeight: 160, overflowY: 'auto' }}
+                    >
+                      {profiles.map((profile) => (
+                        <label key={profile.key} className="flex items-center gap-2 cursor-pointer text-sm">
+                          <input
+                            type="checkbox"
+                            checked={targetIds.has(profile.primary.id)}
+                            onChange={(e) => {
+                              setPreview(null);
+                              setTargetIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(profile.primary.id);
+                                else next.delete(profile.primary.id);
+                                return next;
+                              });
+                            }}
+                            style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }}
+                          />
+                          <span className="truncate">
+                            {profile.remark}
+                            {profile.userGroup ? ` · ${profile.userGroup}` : ''}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn" onClick={() => void runApply(plan, true)} disabled={busy}>
+                    {busy && <Loader2 size={16} className="spin" />}
+                    <Eye size={16} />
+                    {t('planPreview')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void runApply(plan, false)}
+                    disabled={busy || !preview}
+                  >
+                    <Check size={16} />
+                    {t('planApplyConfirm')}
+                  </button>
+                </div>
+                {preview && (
+                  <div className="flex flex-col gap-1">
+                    <p className="text-sm font-bold">
+                      {t('planPreviewTitle')} — {t('planChangeCount', { count: formatNumber(preview.length, lang) })}
+                    </p>
+                    <ul className="text-sm flex flex-col gap-1" style={{ maxHeight: 220, overflowY: 'auto' }}>
+                      {preview.map((change) => (
+                        <li
+                          key={change.configId}
+                          className="rounded-xl px-3 py-2"
+                          style={{ background: 'var(--surface)' }}
+                        >
+                          <span className="font-bold">{change.remark}</span>{' '}
+                          <span className="badge">{change.protocol}</span>{' '}
+                          <span style={{ color: 'var(--muted)' }}>
+                            {formatNumber(change.before.trafficLimitGB, lang)}→{formatNumber(change.after.trafficLimitGB, lang)} {t('gb')} ·{' '}
+                            {formatNumber(change.before.expireDays, lang)}→{formatNumber(change.after.expireDays, lang)} {t('days')} ·{' '}
+                            {t('deviceUsage')}: {formatNumber(change.before.deviceLimit, lang)}→{formatNumber(change.after.deviceLimit, lang)} ·{' '}
+                            {change.before.userGroup || '—'}→{change.after.userGroup || '—'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        ))
+      )}
+
+      <section className="card p-4 flex flex-col gap-3">
+        <p className="font-bold flex items-center gap-2">
+          <Table size={17} />
+          {t('csvTitle')}
+        </p>
+        <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+          {t('csvHint')}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void api.exportUsersCsv().catch((err) => setError(errorMessage(err, t)))}
+          >
+            <Download size={16} />
+            {t('csvExport')}
+          </button>
+          <button type="button" className="btn" onClick={() => csvFileRef.current?.click()}>
+            <Upload size={16} />
+            {t('csvSelectFile')}
+          </button>
+          <input
+            ref={csvFileRef}
+            type="file"
+            accept=".csv,text/csv"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void onCsvFile(file);
+              e.target.value = '';
+            }}
+          />
+          {csvFileName && (
+            <span className="badge mono" dir="ltr">
+              {csvFileName}
+            </span>
+          )}
+        </div>
+        {csvText && (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn" onClick={() => void runCsv(true)} disabled={busy}>
+              {busy && <Loader2 size={16} className="spin" />}
+              <Eye size={16} />
+              {t('csvImportPreview')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void runCsv(false)}
+              disabled={busy || !csvPreview}
+            >
+              <Upload size={16} />
+              {t('csvImportConfirm')}
+            </button>
+          </div>
+        )}
+        {csvPreview && (
+          <div className="flex flex-col gap-2">
+            <p className="text-sm font-bold" style={{ color: 'var(--connected)' }}>
+              {t('csvWouldCreate', { count: formatNumber(csvPreview.wouldCreate ?? 0, lang) })}
+            </p>
+            {(csvPreview.rows?.length ?? 0) > 0 && (
+              <ul className="text-sm flex flex-col gap-1" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                {csvPreview.rows?.map((row) => (
+                  <li key={row.row} className="rounded-xl px-3 py-2" style={{ background: 'var(--surface2)' }}>
+                    {t('csvRow')} {formatNumber(row.row, lang)}: <span className="font-bold">{row.remark}</span>{' '}
+                    <span className="badge">{row.protocol}</span>{' '}
+                    <span style={{ color: 'var(--muted)' }}>
+                      {formatNumber(row.trafficLimitGB, lang)} {t('gb')} · {formatNumber(row.expireDays, lang)} {t('days')}
+                      {row.userGroup ? ` · ${row.userGroup}` : ''}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {csvErrors(csvPreview)}
+          </div>
+        )}
+        {csvResult && (
+          <div className="flex flex-col gap-2">
+            <p className="text-sm font-bold" style={{ color: 'var(--connected)' }}>
+              {t('csvCreated', { count: formatNumber(csvResult.created?.length ?? 0, lang) })}
+            </p>
+            {csvErrors(csvResult)}
+          </div>
+        )}
+      </section>
+
+      {error && (
+        <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function Dashboard({
   username,
   configs,
@@ -5853,11 +6684,11 @@ function Dashboard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg' | 'plans'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg' | 'plans') => {
     setDrawerOpen(false);
     setNavSection(id);
-    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard' || id === 'amneziawg') {
+    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard' || id === 'amneziawg' || id === 'plans') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -5873,7 +6704,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.13';
+    : 'v1.2.14';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -6132,6 +6963,10 @@ function Dashboard({
           <span className="nav-icon"><WireGuardIcon /></span>
           {t('navAmneziawg')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'plans' ? 'active' : ''}`} onClick={() => goSection('plans')}>
+          <span className="nav-icon"><ClipboardList size={18} /></span>
+          {t('navPlans')}
+        </button>
         <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'create' }); }}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
@@ -6244,6 +7079,8 @@ function Dashboard({
           <WireGuardSection onChanged={onReload} />
         ) : navSection === 'amneziawg' ? (
           <AmneziaWgSection onChanged={onReload} />
+        ) : navSection === 'plans' ? (
+          <PlansSection configs={configs} onReload={onReload} askConfirm={setConfirm} />
         ) : (
           <>
         <section className="card page-head">

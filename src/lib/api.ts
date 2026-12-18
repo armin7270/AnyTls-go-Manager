@@ -32,6 +32,11 @@ import type {
   ApiTokenScope,
   WireGuardView,
   AmneziaWgView,
+  SecurityView,
+  TotpSetupResponse,
+  SavedPlan,
+  PlanApplyResponse,
+  CsvImportResponse,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -50,10 +55,12 @@ const USERNAME_KEY = 'anytls_panel_username';
 /** Error carrying the HTTP status so the UI can react (e.g. 429 lockout). */
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  data: Record<string, unknown>;
+  constructor(message: string, status: number, data: Record<string, unknown> = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -101,7 +108,7 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
       (typeof data.error === 'string' && data.error) ||
       (typeof data.message === 'string' && data.message) ||
       `HTTP ${res.status}`;
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, data);
   }
   return data as T;
 }
@@ -130,10 +137,10 @@ export async function downloadWithAuth(path: string, filename: string): Promise<
 }
 
 export const api = {
-  async login(username: string, password: string): Promise<LoginResponse> {
+  async login(username: string, password: string, totpCode?: string): Promise<LoginResponse> {
     const res = await apiRequest<LoginResponse>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, ...(totpCode ? { totpCode } : {}) }),
     });
     setStoredToken(res.token, res.username);
     return res;
@@ -378,6 +385,93 @@ export const api = {
     await apiRequest(`/api/settings/api-tokens/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: JSON.stringify({ currentPassword }),
+    });
+  },
+
+  async getSecurity(): Promise<SecurityView> {
+    return apiRequest<SecurityView>('/api/settings/security');
+  },
+
+  async setupTotp(currentPassword: string): Promise<TotpSetupResponse> {
+    return apiRequest<TotpSetupResponse>('/api/settings/security/totp/setup', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword }),
+    });
+  },
+
+  async confirmTotp(code: string): Promise<SecurityView> {
+    return apiRequest<SecurityView>('/api/settings/security/totp/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  async disableTotp(currentPassword: string, code: string): Promise<SecurityView> {
+    return apiRequest<SecurityView>('/api/settings/security/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, code }),
+    });
+  },
+
+  async unblockIp(ip: string, currentPassword: string): Promise<SecurityView> {
+    return apiRequest<SecurityView>('/api/settings/security/unblock', {
+      method: 'POST',
+      body: JSON.stringify({ ip, currentPassword }),
+    });
+  },
+
+  async getPlans(): Promise<{ plans: SavedPlan[]; max: number }> {
+    return apiRequest('/api/plans');
+  },
+
+  async createPlan(payload: {
+    name: string;
+    trafficLimitGB: number;
+    expireDays: number;
+    deviceLimit: number;
+    userGroup: string;
+  }): Promise<{ plan: SavedPlan; plans: SavedPlan[] }> {
+    return apiRequest('/api/plans', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  async updatePlan(
+    id: string,
+    payload: {
+      name: string;
+      trafficLimitGB: number;
+      expireDays: number;
+      deviceLimit: number;
+      userGroup: string;
+    },
+  ): Promise<{ plan: SavedPlan; plans: SavedPlan[] }> {
+    return apiRequest(`/api/plans/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deletePlan(id: string): Promise<{ plans: SavedPlan[] }> {
+    return apiRequest(`/api/plans/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  async applyPlan(
+    id: string,
+    payload: { configIds?: string[]; userGroup?: string; preview: boolean },
+  ): Promise<PlanApplyResponse> {
+    return apiRequest(`/api/plans/${encodeURIComponent(id)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async exportUsersCsv(): Promise<void> {
+    return downloadWithAuth('/api/users/export.csv', 'tipui-users.csv');
+  },
+
+  async importUsersCsv(csv: string, preview: boolean): Promise<CsvImportResponse> {
+    return apiRequest<CsvImportResponse>('/api/users/import-csv', {
+      method: 'POST',
+      body: JSON.stringify({ csv, preview }),
     });
   },
 

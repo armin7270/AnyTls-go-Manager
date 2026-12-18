@@ -239,6 +239,89 @@ export interface AnyTlsConfig {
   externalSubs?: ExternalSubInfo[];
   sharedInbound?: SharedInboundInfo | null;
   outboundId?: string;
+  /** Device limit (1.2.14): 0 = unlimited, warning-only. */
+  deviceLimit?: number;
+  recentIpCount?: number;
+  recentIpsMasked?: string[];
+  deviceWindowHours?: number;
+  overDeviceLimit?: boolean;
+}
+
+// Security (1.2.14): TOTP secret never appears in these views.
+export interface TotpView {
+  enabled: boolean;
+  enabledAt: string | null;
+}
+
+export interface LoginGuardEntry {
+  ip: string;
+  failures: number;
+  windowStartedAt: string;
+  lastFailureAt: string;
+  blockCount: number;
+  blockedUntil: string | null;
+  blocked: boolean;
+  retryAfterSec: number;
+}
+
+export interface SecurityView {
+  totp: TotpView;
+  loginGuard: LoginGuardEntry[];
+}
+
+export interface TotpSetupResponse {
+  success: boolean;
+  secret: string;
+  secretFormatted: string;
+  otpauthUrl: string;
+  expiresInSec: number;
+}
+
+// Saved plans + CSV (1.2.14).
+export interface SavedPlan {
+  id: string;
+  name: string;
+  trafficLimitGB: number;
+  expireDays: number;
+  deviceLimit: number;
+  userGroup: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlanApplyChange {
+  configId: string;
+  remark: string;
+  protocol: ConfigProtocol;
+  before: { trafficLimitGB: number; expireDays: number; expireAt: string | null; deviceLimit: number; userGroup: string };
+  after: { trafficLimitGB: number; expireDays: number; expireAt: string | null; deviceLimit: number; userGroup: string };
+}
+
+export interface PlanApplyResponse {
+  success: boolean;
+  preview: boolean;
+  plan: SavedPlan;
+  changes: PlanApplyChange[];
+}
+
+export interface CsvImportRowView {
+  row: number;
+  remark: string;
+  protocol: ConfigProtocol;
+  port?: number;
+  trafficLimitGB: number;
+  expireDays: number;
+  userGroup: string;
+  deviceLimit: number;
+}
+
+export interface CsvImportResponse {
+  success: boolean;
+  preview: boolean;
+  wouldCreate?: number;
+  rows?: CsvImportRowView[];
+  created?: Array<{ row: number; remark: string; id: string }>;
+  errors: Array<{ row: number; error: string }>;
 }
 
 export interface ExternalSubInfo {
@@ -395,6 +478,7 @@ export interface ConfigPayload {
   externalSubs?: Array<{ name: string; url: string; enabled: boolean }>;
   sharedInboundId?: string;
   outboundId?: string;
+  deviceLimit?: number;
 }
 
 export interface ToggleResponse {
@@ -435,6 +519,7 @@ export interface BulkCreatePayload {
   userGroup?: string;
   expireOnFirstUse?: boolean;
   trafficResetDays?: number;
+  deviceLimit?: number;
 }
 
 export interface BulkCreateResponse {

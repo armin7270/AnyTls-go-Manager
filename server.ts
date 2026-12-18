@@ -211,6 +211,31 @@ import {
   generateAmneziaWgClientConfig,
   isKernelProtocol,
   type AmneziaWgSettings,
+  generateTotpSecret,
+  formatTotpSecret,
+  buildTotpUrl,
+  buildTotpView,
+  verifyTotpCode,
+  normalizeAdminTotp,
+  normalizeClientIp,
+  maskIp,
+  loginGuardStatus,
+  registerLoginFailure,
+  clearLoginFailures,
+  unblockLoginIp,
+  buildLoginGuardView,
+  normalizeLoginGuard,
+  recordSeenIp,
+  deviceUsageForProfile,
+  normalizeDeviceLimit,
+  parseWireGuardEndpoints,
+  validatePlanInput,
+  normalizePlans,
+  planApplyChanges,
+  PLANS_MAX,
+  type SavedPlan,
+  buildUsersCsv,
+  validateUsersCsv,
 } from './server/core';
 import { LocationSidecars } from './server/sidecars';
 
@@ -228,8 +253,6 @@ const appDataRef: { current: AppData | null } = { current: null };
 let observedCoreVersion: string | null = null;
 const SYSTEMD_UNIT = process.env.TIP_SYSTEMD_UNIT || '/etc/systemd/system/anytls-panel.service';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const LOGIN_MAX_FAILURES = 5;
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const SUB_RATE_LIMIT = 60;
 const SUB_RATE_WINDOW_MS = 60 * 1000;
 const FAILED_RETRY_BACKOFF_MS = 5 * 60 * 1000;
@@ -377,8 +400,10 @@ function freshData(): AppData {
     apiTokens: [],
     wireguard: defaultWireGuardSettings(),
     amneziawg: defaultAmneziaWgSettings(),
+    plans: [],
+    loginGuard: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans'],
   };
 }
 
@@ -714,6 +739,40 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.amneziawg-migrated', 'AmneziaWG ready; no server key, obfuscation or interface created yet');
     }
   }
+  // 1.2.14 security/plans migration (safe, behaviour-preserving):
+  // two-factor starts OFF, no plans, empty login guard, device limits
+  // unset (unlimited). Existing logins/configs/processes untouched.
+  {
+    const totp = normalizeAdminTotp(d.admin.totp);
+    if (JSON.stringify(d.admin.totp || null) !== JSON.stringify(totp || null)) {
+      if (totp) d.admin.totp = totp;
+      else delete d.admin.totp;
+      changed = true;
+    }
+    const plans = normalizePlans(d.plans);
+    if (JSON.stringify(d.plans || null) !== JSON.stringify(plans)) {
+      d.plans = plans;
+      changed = true;
+    }
+    const guard = normalizeLoginGuard(d.loginGuard);
+    if (JSON.stringify(d.loginGuard || null) !== JSON.stringify(guard)) {
+      d.loginGuard = guard;
+      changed = true;
+    }
+    for (const cfg of d.configs as StoredConfig[]) {
+      const limit = normalizeDeviceLimit((cfg as any).deviceLimit);
+      if ((cfg as any).deviceLimit !== (limit || undefined)) {
+        cfg.deviceLimit = limit || undefined;
+        changed = true;
+      }
+    }
+    if (!d.migrations.includes('1.2.14-security-plans')) {
+      d.migrations.push('1.2.14-security-plans');
+      changed = true;
+      console.warn('[Panel] Migration 1.2.14: two-factor/login-guard/device-limit/plans/CSV ready (all off/unlimited until the admin opts in).');
+      addAudit(data, 'panel.security-plans-migrated', 'Two-factor, login guard, device limit, saved plans and CSV ready; nothing enabled automatically');
+    }
+  }
   return changed;
 }
 
@@ -808,6 +867,12 @@ function knownSecrets(): string[] {
   if (appData.wireguard?.serverPrivateKey) secrets.push(appData.wireguard.serverPrivateKey);
   if (appData.amneziawg?.serverPrivateKey) secrets.push(appData.amneziawg.serverPrivateKey);
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
+  if (appData.admin.totp?.secret) secrets.push(appData.admin.totp.secret);
+  try {
+    for (const pending of pendingTotp.values()) secrets.push(pending.secret);
+  } catch {
+    // pendingTotp map not initialized yet during early startup
+  }
   try {
     for (const token of sessions.keys()) secrets.push(token);
   } catch {
@@ -1504,14 +1569,17 @@ async function syncKernelTraffic(kind: KernelProtocol): Promise<boolean> {
   if (!tool) return false;
   let transferOut: string;
   let handshakeOut = '';
+  let endpointsOut = '';
   try {
     transferOut = (await execFileAsync(tool, ['show', spec.iface, 'transfer'], 8000)).stdout;
     handshakeOut = (await execFileAsync(tool, ['show', spec.iface, 'latest-handshakes'], 8000)).stdout;
+    endpointsOut = (await execFileAsync(tool, ['show', spec.iface, 'endpoints'], 8000)).stdout;
   } catch {
     return false; // interface down: nothing honest to count
   }
   const transfer = parseWireGuardTransfer(transferOut);
   const handshakes = parseWireGuardHandshakes(handshakeOut);
+  const endpoints = parseWireGuardEndpoints(endpointsOut);
   let changed = false;
   const now = new Date();
   for (const cfg of peers) {
@@ -1524,6 +1592,8 @@ async function syncKernelTraffic(kind: KernelProtocol): Promise<boolean> {
       else applyAmneziaWgTraffic(cfg, counters.rxBytes, counters.txBytes, now);
       if (cfg.trafficUsedBytes !== before) changed = true;
     }
+    const endpointIp = endpoints[publicKey];
+    if (endpointIp) noteSeenIp(cfg, endpointIp, kind);
     const hs = handshakes[publicKey];
     if (hs) {
       const iso = new Date(hs * 1000).toISOString();
@@ -2326,8 +2396,11 @@ function toAdminConfig(cfg: StoredConfig) {
     realityPrivateKey: _realityPrivateKey, sharedServerKey: _sharedServerKey,
     wgPrivateKey: _wgPrivateKey, wgPresharedKey: _wgPresharedKey,
     awgPrivateKey: _awgPrivateKey, awgPresharedKey: _awgPresharedKey,
+    seenIps: _seenIps, lastDeviceWarnAt: _lastDeviceWarnAt,
     ...safeCfg
   } = cfg;
+  // Device usage (1.2.14): union over the whole user profile, masked.
+  const deviceUsage = deviceUsageForProfile(groupMembers(appData.configs, cfg));
   // Shared members display the primary's server settings (that is what
   // clients actually receive); own credential/limits stay their own.
   const serverView = shared
@@ -2394,7 +2467,52 @@ function toAdminConfig(cfg: StoredConfig) {
             3 * 60 * 1000,
       ),
     subUrlPath: `/sub/${cfg.subToken}`,
+    deviceLimit: deviceUsage.deviceLimit,
+    recentIpCount: deviceUsage.recentIpCount,
+    recentIpsMasked: deviceUsage.recentIpsMasked,
+    deviceWindowHours: deviceUsage.windowHours,
+    overDeviceLimit: deviceUsage.overLimit,
   };
+}
+
+/**
+ * Records a seen IP for a user profile and audits once per day when
+ * the profile crosses its device limit. Warning-only by design: no
+ * config is disabled or cut here, ever (1.2.14 honest scope).
+ */
+function noteSeenIp(
+  cfg: StoredConfig,
+  ip: string,
+  source: 'subscription' | 'wireguard' | 'amneziawg',
+): void {
+  const members = groupMembers(appData.configs, cfg);
+  const before = deviceUsageForProfile(members);
+  let changed = false;
+  for (const member of members) {
+    if (recordSeenIp(member, ip, source)) changed = true;
+  }
+  if (!changed) return;
+  const after = deviceUsageForProfile(members);
+  if (after.overLimit && !before.overLimit) {
+    const now = Date.now();
+    const lastWarn = Math.max(
+      ...members.map((m) => (m.lastDeviceWarnAt ? Date.parse(m.lastDeviceWarnAt) : 0)),
+    );
+    if (now - lastWarn >= 24 * 60 * 60 * 1000) {
+      for (const member of members) member.lastDeviceWarnAt = new Date(now).toISOString();
+      addAudit(
+        appData,
+        'device.limit-exceeded',
+        `${cfg.remark}: ${after.recentIpCount} IPs seen in ${after.windowHours}h, device limit ${after.deviceLimit} (warning only, no cutoff)`,
+      );
+      console.warn(
+        `[Panel] Device limit warning: "${cfg.remark}" ${after.recentIpCount} IPs/${after.windowHours}h > limit ${after.deviceLimit} (warning only)`,
+      );
+    }
+  }
+  try {
+    saveData(appData);
+  } catch {}
 }
 
 async function syncAllAnyTlsProcesses(): Promise<void> {
@@ -2803,7 +2921,10 @@ interface Session {
   expiresAt: number;
 }
 const sessions = new Map<string, Session>();
-const loginFailures = new Map<string, number[]>();
+/** Pending TOTP activation secrets, keyed by session token (1.2.14).
+ *  Memory-only: an unconfirmed secret is never written to disk and
+ *  dies with the session / after 10 minutes. */
+const pendingTotp = new Map<string, { secret: string; expiresAt: number }>();
 const subHits = new Map<string, number[]>();
 
 function clientIp(req: Request): string {
@@ -2943,6 +3064,7 @@ function createStoredConfig(
     expireOnFirstUse: v.expireOnFirstUse || undefined,
     firstUsedAt: null,
     trafficResetDays: v.trafficResetDays || undefined,
+    deviceLimit: v.deviceLimit || undefined,
     lastTrafficResetAt: null,
     lastTrafficAt: null,
     createdAt: now.toISOString(),
@@ -3676,51 +3798,89 @@ async function startServer() {
 
   // -------------------------------------------------- Auth
   api.post('/auth/login', (req: Request, res: Response) => {
-    const ip = clientIp(req);
-    const now = Date.now();
-    const failures = (loginFailures.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
-    loginFailures.set(ip, failures);
-    if (failures.length >= LOGIN_MAX_FAILURES) {
-      const retryAfterSec = Math.max(1, Math.ceil((failures[0] + LOGIN_WINDOW_MS - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.status(429).json({ error: 'Too many failed login attempts. Try again later.', retryAfterSec });
+    const ip = normalizeClientIp(clientIp(req));
+    const now = new Date();
+    appData.loginGuard = appData.loginGuard || [];
+    const guard = loginGuardStatus(appData.loginGuard, ip, now);
+    if (guard.blocked) {
+      res.setHeader('Retry-After', String(guard.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many failed login attempts. Try again later.',
+        retryAfterSec: guard.retryAfterSec,
+        blockedUntil: guard.blockedUntil,
+      });
       return;
     }
 
-    const { username, password } = req.body || {};
+    const { username, password, totpCode } = req.body || {};
     if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
       res.status(400).json({ error: 'Username and password are required' });
       return;
     }
 
+    const failLogin = (reason: 'credentials' | 'totp') => {
+      const result = registerLoginFailure(appData.loginGuard || [], ip, now);
+      appData.loginGuard = result.records;
+      console.warn(
+        `[Panel] Failed login (${reason}) for user "${String(username).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 64)}" from ${maskIp(ip)}`,
+      );
+      addAudit(appData, 'auth.login-failed', `Failed login (${reason}) from ${maskIp(ip)}`);
+      if (result.justBlocked) {
+        addAudit(
+          appData,
+          'auth.ip-blocked',
+          `Login blocked for ${maskIp(ip)} until ${result.status.blockedUntil} (block #${result.status.blockCount})`,
+        );
+        console.warn(`[Panel] Login guard blocked ${maskIp(ip)} until ${result.status.blockedUntil}`);
+      }
+      saveData(appData);
+      if (result.status.blocked) {
+        res.setHeader('Retry-After', String(result.status.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many failed login attempts. Try again later.',
+          retryAfterSec: result.status.retryAfterSec,
+          blockedUntil: result.status.blockedUntil,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: reason === 'totp' ? 'Invalid two-factor code' : 'Invalid username or password',
+        ...(reason === 'totp' ? { totpRequired: true, totpInvalid: true } : {}),
+      });
+    };
+
     const usernameOk = username === appData.admin.username;
     // Always run verification to keep timing uniform-ish.
     const passwordOk = verifyAdminPassword(password);
     if (!usernameOk || !passwordOk) {
-      console.warn(
-        `[Panel] Failed login for user "${String(username).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 64)}" from ${ip}`,
-      );
-      failures.push(now);
-      loginFailures.set(ip, failures);
-      addAudit(
-        appData,
-        'auth.login-failed',
-        `Failed login from ${ip.replace(/^(\d+\.\d+)\.\d+\.\d+$/, '$1.*.*')}`,
-      );
-      saveData(appData);
-      if (failures.length >= LOGIN_MAX_FAILURES) {
-        const retryAfterSec = Math.ceil(LOGIN_WINDOW_MS / 1000);
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.status(429).json({ error: 'Too many failed login attempts. Try again later.', retryAfterSec });
-        return;
-      }
-      res.status(401).json({ error: 'Invalid username or password' });
+      failLogin('credentials');
       return;
     }
 
-    loginFailures.delete(ip);
+    // Two-factor (1.2.14): only asked after the password is correct, so
+    // its existence is never revealed to a password guesser. A missing
+    // code is not a failure; a wrong/replayed code is.
+    const totp = normalizeAdminTotp(appData.admin.totp);
+    if (totp) {
+      if (totpCode === undefined || totpCode === null || totpCode === '') {
+        res.status(401).json({ error: 'Two-factor code required', totpRequired: true });
+        return;
+      }
+      const matchedStep = verifyTotpCode(totp.secret, totpCode, now, {
+        lastUsedStep: totp.lastUsedStep,
+      });
+      if (matchedStep === null) {
+        failLogin('totp');
+        return;
+      }
+      totp.lastUsedStep = matchedStep;
+      appData.admin.totp = totp;
+    }
+
+    appData.loginGuard = clearLoginFailures(appData.loginGuard, ip);
+    saveData(appData);
     const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = now + SESSION_TTL_MS;
+    const expiresAt = now.getTime() + SESSION_TTL_MS;
     sessions.set(token, { username: appData.admin.username, expiresAt });
     res.json({
       success: true,
@@ -3774,6 +3934,139 @@ async function startServer() {
     res.json({ success: true, message: 'Password changed successfully', mustChangePassword: false });
   });
 
+  // -------------------------------------------------- Security (1.2.14)
+  // Two-factor TOTP + login guard. The TOTP secret is returned exactly
+  // once during setup (authenticated + current password) and never
+  // again; every other view carries only enabled/enabledAt. Recovery
+  // without the authenticator is server-side: `tip-ui totp-remove`.
+  const securityView = () => ({
+    totp: buildTotpView(normalizeAdminTotp(appData.admin.totp)),
+    loginGuard: buildLoginGuardView(appData.loginGuard),
+  });
+
+  api.get('/settings/security', requireAuth, (_req: Request, res: Response) => {
+    res.json(securityView());
+  });
+
+  api.post('/settings/security/totp/setup', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+      res.status(400).json({ error: 'Current password is required to set up two-factor' });
+      return;
+    }
+    if (!verifyAdminPassword(body.currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    if (normalizeAdminTotp(appData.admin.totp)) {
+      res.status(409).json({ error: 'Two-factor is already enabled; disable it first to re-enroll' });
+      return;
+    }
+    const auth = getSession(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Please sign in first' });
+      return;
+    }
+    const secret = generateTotpSecret();
+    pendingTotp.set(auth.token, { secret, expiresAt: Date.now() + 10 * 60 * 1000 });
+    addAudit(appData, 'admin.totp-setup-started', 'Two-factor setup started (not yet enabled)');
+    saveData(appData);
+    // The one and only time the secret leaves the server.
+    res.json({
+      success: true,
+      secret,
+      secretFormatted: formatTotpSecret(secret),
+      otpauthUrl: buildTotpUrl(secret, appData.admin.username),
+      expiresInSec: 600,
+    });
+  });
+
+  api.post('/settings/security/totp/confirm', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    const auth = getSession(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Please sign in first' });
+      return;
+    }
+    const pending = pendingTotp.get(auth.token);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      pendingTotp.delete(auth.token);
+      res.status(400).json({ error: 'Two-factor setup expired; start again', code: 'totp-setup-expired' });
+      return;
+    }
+    const matchedStep = verifyTotpCode(pending.secret, body.code, new Date());
+    if (matchedStep === null) {
+      res.status(400).json({ error: 'Invalid two-factor code; check the authenticator app and server time' });
+      return;
+    }
+    appData.admin.totp = {
+      secret: pending.secret,
+      enabledAt: new Date().toISOString(),
+      // The setup code itself is not a login: allow the same code once
+      // for the first real sign-in, then replay protection takes over.
+      lastUsedStep: matchedStep - 1,
+    };
+    pendingTotp.delete(auth.token);
+    addAudit(appData, 'admin.totp-enabled', 'Two-factor authentication enabled');
+    saveData(appData);
+    // Other sessions were opened with password only: close them.
+    invalidateOtherSessions(auth.token);
+    res.json({ success: true, ...securityView() });
+  });
+
+  api.post('/settings/security/totp/disable', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+      res.status(400).json({ error: 'Current password is required to disable two-factor' });
+      return;
+    }
+    if (!verifyAdminPassword(body.currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    const totp = normalizeAdminTotp(appData.admin.totp);
+    if (!totp) {
+      res.status(409).json({ error: 'Two-factor is not enabled' });
+      return;
+    }
+    const matchedStep = verifyTotpCode(totp.secret, body.code, new Date(), {
+      lastUsedStep: totp.lastUsedStep,
+    });
+    if (matchedStep === null) {
+      res.status(400).json({ error: 'Invalid two-factor code' });
+      return;
+    }
+    delete appData.admin.totp;
+    addAudit(appData, 'admin.totp-disabled', 'Two-factor authentication disabled');
+    saveData(appData);
+    res.json({ success: true, ...securityView() });
+  });
+
+  api.post('/settings/security/unblock', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+      res.status(400).json({ error: 'Current password is required to unblock an IP' });
+      return;
+    }
+    if (!verifyAdminPassword(body.currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    if (typeof body.ip !== 'string' || !body.ip.trim()) {
+      res.status(400).json({ error: 'ip is required', field: 'ip' });
+      return;
+    }
+    const result = unblockLoginIp(appData.loginGuard, body.ip);
+    if (!result.removed) {
+      res.status(404).json({ error: 'That IP is not in the login guard list' });
+      return;
+    }
+    appData.loginGuard = result.records;
+    addAudit(appData, 'auth.ip-unblocked', `Login guard cleared for ${maskIp(body.ip)} from Settings`);
+    saveData(appData);
+    res.json({ success: true, ...securityView() });
+  });
+
   // -------------------------------------------------- Settings
   api.get('/settings', requireAuth, (_req: Request, res: Response) => {
     res.json({
@@ -3788,6 +4081,7 @@ async function startServer() {
       panelUrl: panelPublicUrl(),
       ssl: appData.ssl || { ...EMPTY_SSL },
       tlsCenter: normalizeTlsCenter(appData.tlsCenter, appData.configs),
+      totp: buildTotpView(normalizeAdminTotp(appData.admin.totp)),
       updateCommand: UPDATE_COMMAND,
     });
   });
@@ -4953,7 +5247,7 @@ async function startServer() {
         sni: dest, sniList: [dest],
         trafficLimitGB: base.trafficLimitGB, expireDays: base.expireDays,
         notes: base.notes, tags: base.tags, insecure: true,
-      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays, outboundId: base.outboundId,
+      userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays, outboundId: base.outboundId, deviceLimit: base.deviceLimit,
       });
       if (!validated.ok) continue;
       const sibling = createStoredConfig(validated, groupId);
@@ -5101,6 +5395,208 @@ async function startServer() {
   api.post('/configs', requireAuth, async (req: Request, res: Response) => {
     const result = await createConfigFromBody(req.body || {}, '');
     res.status(result.status === 201 ? 200 : result.status).json(result.payload);
+  });
+
+  // -------------------------------------------------- Plans + CSV (1.2.14)
+  // Saved plans applied to a user profile or a whole user group with a
+  // preview first; secret-free CSV export/import of users.
+  api.get('/plans', requireAuth, (_req: Request, res: Response) => {
+    res.json({ plans: normalizePlans(appData.plans), max: PLANS_MAX });
+  });
+
+  api.post('/plans', requireAuth, (req: Request, res: Response) => {
+    const validated = validatePlanInput(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    appData.plans = normalizePlans(appData.plans);
+    if (appData.plans.length >= PLANS_MAX) {
+      res.status(400).json({ error: `At most ${PLANS_MAX} saved plans; delete one first` });
+      return;
+    }
+    if (appData.plans.some((plan) => plan.name.toLowerCase() === validated.value.name.toLowerCase())) {
+      res.status(409).json({ error: 'A plan with this name already exists', field: 'name' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const plan: SavedPlan = {
+      id: 'plan-' + crypto.randomBytes(6).toString('hex'),
+      ...validated.value,
+      createdAt: now,
+      updatedAt: now,
+    };
+    appData.plans.push(plan);
+    addAudit(appData, 'plan.create', `"${plan.name}" ${plan.trafficLimitGB}GB/${plan.expireDays}d devices=${plan.deviceLimit || 'unlimited'} group=${plan.userGroup || '-'}`);
+    saveData(appData);
+    res.status(201).json({ success: true, plan, plans: appData.plans });
+  });
+
+  api.put('/plans/:id', requireAuth, (req: Request, res: Response) => {
+    const validated = validatePlanInput(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    appData.plans = normalizePlans(appData.plans);
+    const plan = appData.plans.find((item) => item.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({ error: 'Plan not found' });
+      return;
+    }
+    if (
+      appData.plans.some(
+        (item) => item.id !== plan.id && item.name.toLowerCase() === validated.value.name.toLowerCase(),
+      )
+    ) {
+      res.status(409).json({ error: 'A plan with this name already exists', field: 'name' });
+      return;
+    }
+    Object.assign(plan, validated.value, { updatedAt: new Date().toISOString() });
+    addAudit(appData, 'plan.update', `"${plan.name}" ${plan.trafficLimitGB}GB/${plan.expireDays}d devices=${plan.deviceLimit || 'unlimited'} group=${plan.userGroup || '-'}`);
+    saveData(appData);
+    res.json({ success: true, plan, plans: appData.plans });
+  });
+
+  api.delete('/plans/:id', requireAuth, (req: Request, res: Response) => {
+    appData.plans = normalizePlans(appData.plans);
+    const plan = appData.plans.find((item) => item.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({ error: 'Plan not found' });
+      return;
+    }
+    appData.plans = appData.plans.filter((item) => item.id !== plan.id);
+    addAudit(appData, 'plan.delete', `"${plan.name}"`);
+    saveData(appData);
+    res.json({ success: true, plans: appData.plans });
+  });
+
+  api.post('/plans/:id/apply', requireAuth, async (req: Request, res: Response) => {
+    const body = req.body || {};
+    appData.plans = normalizePlans(appData.plans);
+    const plan = appData.plans.find((item) => item.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({ error: 'Plan not found' });
+      return;
+    }
+    const targetIds = new Set<string>();
+    if (Array.isArray(body.configIds)) {
+      for (const id of body.configIds) {
+        if (typeof id !== 'string') continue;
+        const cfg = appData.configs.find((c) => c.id === id);
+        if (cfg) for (const member of groupMembers(appData.configs, cfg)) targetIds.add(member.id);
+      }
+    }
+    if (typeof body.userGroup === 'string' && body.userGroup.trim()) {
+      const group = body.userGroup.trim();
+      for (const cfg of appData.configs) {
+        if ((cfg.userGroup || '') === group) targetIds.add(cfg.id);
+      }
+    }
+    const targets = appData.configs.filter((c) => targetIds.has(c.id));
+    if (!targets.length) {
+      res.status(400).json({ error: 'Choose at least one user or a user group with members' });
+      return;
+    }
+    const preview = body.preview === true;
+    const changes = planApplyChanges(plan, targets, new Date(), !preview);
+    if (preview) {
+      res.json({ success: true, preview: true, plan, changes });
+      return;
+    }
+    addAudit(
+      appData,
+      'plan.apply',
+      `"${plan.name}" applied to ${targets.length} config(s): ${[...new Set(targets.map((c) => c.remark))].slice(0, 10).join(', ')}`,
+    );
+    saveData(appData);
+    await syncAllAnyTlsProcesses().catch(() => {});
+    res.json({
+      success: true,
+      preview: false,
+      plan,
+      changes,
+      configs: targets.map(toAdminConfig),
+    });
+  });
+
+  api.get('/users/export.csv', requireAuth, (_req: Request, res: Response) => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="tipui-users-${stamp}.csv"`);
+    res.send(buildUsersCsv(appData.configs));
+  });
+
+  api.post('/users/import-csv', requireAuth, async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const validated = validateUsersCsv(body.csv);
+    const errors = [...validated.errors];
+    const existingRemarks = new Set(
+      appData.configs.map((c) => c.remark.trim().toLowerCase()),
+    );
+    const rows = validated.rows.filter((row) => {
+      if (existingRemarks.has(row.remark.toLowerCase())) {
+        errors.push({ row: row.row, error: `user "${row.remark}" already exists` });
+        return false;
+      }
+      if (row.port && portConflict(row.port, undefined, row.protocol)) {
+        errors.push({ row: row.row, error: `port ${row.port} is already in use` });
+        return false;
+      }
+      return true;
+    });
+    errors.sort((a, b) => a.row - b.row);
+    if (body.preview === true) {
+      res.json({ success: true, preview: true, wouldCreate: rows.length, rows, errors });
+      return;
+    }
+    const created: Array<{ row: number; remark: string; id: string }> = [];
+    const center = normalizeTlsCenter(appData.tlsCenter, appData.configs);
+    for (const row of rows) {
+      let port = row.port;
+      if (!port && row.protocol !== 'wireguard' && row.protocol !== 'amneziawg') {
+        port = 20000;
+        while (port < 65436 && portConflict(port, undefined, row.protocol)) port += 1;
+      }
+      const result = await createConfigFromBody(
+        {
+          remark: row.remark,
+          protocol: row.protocol,
+          port: port || 20000,
+          sni:
+            row.sni ||
+            (row.protocol === 'anytls'
+              ? center.anytlsSnis[0] || DEFAULT_SNI
+              : row.protocol === 'vless' || row.protocol === 'shadowtls'
+                ? center.realityDests[0] || DEFAULT_REALITY_SNI
+                : ''),
+          trafficLimitGB: row.trafficLimitGB,
+          expireDays: row.expireDays,
+          userGroup: row.userGroup,
+          deviceLimit: row.deviceLimit,
+          tags: row.tags,
+          notes: row.notes,
+          insecure: true,
+        },
+        ' via CSV import',
+      );
+      if (result.config) {
+        created.push({ row: row.row, remark: row.remark, id: result.config.id });
+      } else {
+        errors.push({
+          row: row.row,
+          error: String(result.payload?.error || 'create failed'),
+        });
+      }
+    }
+    errors.sort((a, b) => a.row - b.row);
+    addAudit(
+      appData,
+      'users.csv-import',
+      `CSV import: ${created.length} created, ${errors.length} row error(s)`,
+    );
+    saveData(appData);
+    res.json({ success: true, preview: false, created, errors });
   });
 
 
@@ -5509,6 +6005,7 @@ async function startServer() {
       expireDays: base.expireDays,
       notes: base.notes,
       userGroup: base.userGroup, expireOnFirstUse: base.expireOnFirstUse, trafficResetDays: base.trafficResetDays,
+      deviceLimit: base.deviceLimit,
       outboundId: typeof body.outboundId === 'string' ? body.outboundId : base.outboundId,
       tags: base.tags,
       insecure: true,
@@ -5591,7 +6088,7 @@ async function startServer() {
       hopIntervalSec: body.hopIntervalSec,
       tlsSource: body.tlsSource,
       tuicCongestion: body.tuicCongestion,
-      userGroup: body.userGroup, expireOnFirstUse: body.expireOnFirstUse, trafficResetDays: body.trafficResetDays, outboundId: body.outboundId,
+      userGroup: body.userGroup, expireOnFirstUse: body.expireOnFirstUse, trafficResetDays: body.trafficResetDays, outboundId: body.outboundId, deviceLimit: body.deviceLimit,
     });
     if (!shared.ok) {
       res.status(400).json({ error: shared.error, field: shared.field });
@@ -5766,6 +6263,7 @@ async function startServer() {
       wgAddress: body.wgAddress !== undefined ? body.wgAddress : cfg.wgAddress,
       awgAddress: body.awgAddress !== undefined ? body.awgAddress : cfg.awgAddress,
       outboundId: body.outboundId !== undefined ? body.outboundId : cfg.outboundId,
+      deviceLimit: body.deviceLimit !== undefined ? body.deviceLimit : cfg.deviceLimit,
     };
     const mergedKernelKind = kernelKindOf(merged.protocol);
     if (mergedKernelKind) {
@@ -5911,6 +6409,7 @@ async function startServer() {
     cfg.trafficResetDays = v.trafficResetDays || undefined;
     cfg.extraHosts = v.extraHosts.length ? v.extraHosts : undefined;
     cfg.outboundId = v.outboundId;
+    cfg.deviceLimit = v.deviceLimit || undefined;
     cfg.externalSubs = v.externalSubs.length
       ? v.externalSubs.map((s) => {
           const existing = (cfg.externalSubs || []).find((x) => x.url === s.url);
@@ -6319,6 +6818,9 @@ async function startServer() {
       return;
     }
 
+    // Device-limit signal (1.2.14): the IP fetching this user's
+    // subscription. Warning-only; never blocks the fetch.
+    noteSeenIp(cfg, ip, 'subscription');
     const host = effectiveHost();
     // 1.1.1 group subscription: every protocol of this user side by side.
     // Only active, unexpired members are emitted to clients; the summary
@@ -6935,6 +7437,22 @@ async function startServer() {
       locationOutbounds: normalizeOutboundSettings(appData.outboundSettings).outbounds
         .filter((o) => isLocationOutboundType(o.type))
         .map((o) => `${o.name} (${o.type} ${o.country}, ${locationSidecars.runtime()[o.id]?.state || 'down'})`),
+      security: {
+        totpEnabled: buildTotpView(normalizeAdminTotp(appData.admin.totp)).enabled,
+        blockedIpCount: buildLoginGuardView(appData.loginGuard).filter((r) => r.blocked).length,
+        planCount: normalizePlans(appData.plans).length,
+        deviceOverLimitCount: (() => {
+          const seenProfiles = new Set<string>();
+          let count = 0;
+          for (const c of appData.configs) {
+            const key = configGroupKey(c);
+            if (seenProfiles.has(key)) continue;
+            seenProfiles.add(key);
+            if (deviceUsageForProfile(groupMembers(appData.configs, c)).overLimit) count++;
+          }
+          return count;
+        })(),
+      },
       processes: appData.configs.map((c, i) => ({
         remark: c.remark,
         protocol: normalizeProtocol(c.protocol),

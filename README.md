@@ -411,6 +411,58 @@ best-effort installs Tor from the official Tor Project repo and the
 official pinned Psiphon core (SHA-256 verified); failures warn loudly
 and never block the panel.
 
+## امنیت ورود، سقف دستگاه، پلن و CSV (از 1.2.14)
+
+- **احراز هویت دومرحله‌ای ادمین (TOTP):** در **تنظیمات ← امنیت ورود**
+  با رمز فعلی فعال می‌شود؛ راز فقط یک بار با QR و ورود دستی نشان داده
+  می‌شود و بعد از تأیید کد شش‌رقمی ذخیره می‌شود. بعدش ورود اول رمز
+  می‌خواهد و بعد کد شش‌رقمی برنامه احراز هویت (Google Authenticator و
+  مانند آن). غیرفعال‌سازی رمز + کد تازه می‌خواهد. اگر گوشی/برنامه را
+  گم کردید، روی سرور با root بزنید: `tip-ui totp-remove` (یا گزینه ۳۱
+  منوی `tip-ui`) تا دومرحله‌ای حذف و مسدودی‌های ورود پاک شود. راز در
+  هیچ API تنظیمات/لاگ/گزارشی نمی‌آید (فقط بکاپ کامل پنل برای ری‌استور
+  نگهش می‌دارد).
+- **نگهبان ورود:** ۵ ورود ناموفق از یک IP در ۱۵ دقیقه، آن IP را موقت
+  مسدود می‌کند (۱۵ دقیقه و هر بار دوبرابر تا سقف ۲۴ ساعت؛ حتی رمز درست
+  هم در مدت مسدودی جواب نمی‌گیرد). فهرست مسدودها و رفع مسدودی (با رمز
+  فعلی) در همان بخش تنظیمات است.
+- **سقف دستگاه هر کاربر:** در فرم کاربر/پروفایل (۰ = نامحدود). صادقانه:
+  پنل برای بیشتر موتورها هویت دقیق هر اتصال را ندارد، پس IPهای متمایز
+  دیده‌شده در ۲۴ ساعت اخیر (از دریافت اشتراک و endpointهای
+  WireGuard/AmneziaWG) شمرده و روی کارت کاربر نشان داده می‌شود؛ عبور
+  از سقف فقط هشدار است و هیچ مشتری‌ای قطع یا قفل نمی‌شود. NAT و IP
+  مشترک و عوض‌شدن IP اینترنت موبایل می‌تواند عدد را بالا نشان دهد.
+- **پلن ذخیره‌شده و CSV کاربران:** بخش «پلن‌ها و CSV» پلن (نام، حجم،
+  مدت، سقف دستگاه، گروه) ذخیره می‌کند و با پیش‌نمایش قبل/بعد روی
+  کاربرهای انتخابی یا یک گروه اعمال می‌کند (انقضا از لحظه اعمال شروع
+  می‌شود؛ گروه خالی پلن یعنی پاک‌شدن گروه کاربر). خروجی CSV بدون هیچ
+  رازی است (رمز و توکن اشتراک صادر نمی‌شود) و ورودی CSV هر ردیف را
+  اعتبارسنجی و خطاها را ردیفی گزارش می‌کند؛ ستون‌های راز مثل
+  `password` کل ورودی را رد می‌کنند و کاربر واردشده رمز تازه خودکار
+  می‌گیرد.
+
+**Login security, device limit, plans & CSV (since 1.2.14):** admin
+TOTP two-factor (RFC 6238) is enabled in Settings → Login security
+with the current password; the secret is shown once (QR + manual
+entry) and stored only after a confirming code, sign-in then asks
+for the six-digit code after the password, and disabling needs
+password + a fresh code. Lost authenticator: run `tip-ui
+totp-remove` as root on the server (menu option 31) to remove 2FA
+and clear login blocks. The login guard blocks an IP after 5 failed
+sign-ins in 15 minutes (15 min, doubling to a 24 h cap; even correct
+credentials get 429 while blocked) with the block list and unblock
+(password required) in Settings. The per-user device limit
+(0 = unlimited) honestly counts distinct client IPs seen in the
+last 24 h (subscription fetches, WireGuard/AmneziaWG endpoints)
+across the profile and is warning-only — nobody is cut off; NAT,
+shared IPs and mobile IP churn can inflate the count. The Plans &
+CSV section stores named plans (traffic, duration, device limit,
+group) and applies them to selected users or a group with a
+before→after preview (expiry restarts at apply time; an empty plan
+group clears the user's group). CSV export carries no secrets and
+CSV import validates each row with per-row errors, rejects secret
+columns outright, and always generates fresh credentials.
+
 ## API توکنی — Token API (از 1.2.6)
 
 برای ربات تلگرام یا پنل فروش: در **تنظیمات ← API و توکن دسترسی** توکن
@@ -555,6 +607,10 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.14
+
+امنیت ورود و مدیریت کاربر: احراز دومرحله‌ای TOTP ادمین (QR و راز دستی، تأیید هنگام فعال‌سازی، ورود با کد شش‌رقمی بعد از رمز، غیرفعال‌سازی با رمز+کد، بازیابی با `tip-ui totp-remove` گزینه ۳۱، راز ماسک در API/لاگ/گزارش)، نگهبان ورود (۵ شکست در ۱۵ دقیقه = مسدودی موقت IP با backoff دوبرابری تا ۲۴ ساعت، فهرست و رفع مسدودی در تنظیمات)، سقف دستگاه هر کاربر بر اساس IPهای دیده‌شده ۲۴ ساعت اخیر (فقط نمایش و هشدار، بدون قطع مشتری؛ محدودیت NAT/IP مشترک در UI نوشته شده) و پلن ذخیره‌شده با اعمال پیش‌نمایش‌دار روی کاربر/گروه + خروجی/ورودی CSV کاربران بدون راز با گزارش خطای ردیفی. محلی تست شده (۲۰۸ تست واحد، smoke ایزوله ۵۰ چک، اسکرین‌شات موبایل فارسی تیره/روشن سرریز صفر)؛ تست واقعی سرور/گوشی/شبکه ایران مانده است و چیزی روی سرور نصب یا پوش نشده است.
 
 ## نسخه 1.2.13
 

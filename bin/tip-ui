@@ -9,7 +9,7 @@
 # ==============================================================================
 set -u
 
-TIP_UI_VERSION="1.2.2"
+TIP_UI_VERSION="1.2.14"
 PANEL_DIR="${TIP_PANEL_DIR:-/opt/anytls-panel}"
 CONFIG_FILE="${PANEL_DIR}/data/config.json"
 SERVICE_NAME="${TIP_SERVICE:-anytls-panel}"
@@ -52,7 +52,7 @@ FA=(
  [iplimit]="محدودیت IP و Fail2ban" [firewall]="مدیریت فایروال (ufw)"
  [listen_ip]="دسترسی فقط localhost / فوروارد SSH" [backup]="بکاپ و بازیابی داده"
  [bbr]="فعال/غیرفعال‌کردن BBR (بهینه‌سازی TCP)" [public_host]="مدیریت دامنه عمومی (publicHost)"
- [speedtest]="تست سرعت اینترنت سرور" [ping]="تست پینگ و DNS" [language]="تغییر زبان منو (فارسی/English)"
+ [speedtest]="تست سرعت اینترنت سرور" [ping]="تست پینگ و DNS" [language]="تغییر زبان منو (فارسی/English)" [totp_remove]="حذف احراز دومرحله‌ای (TOTP) و رفع مسدودی ورود"
  [select]="شماره گزینه را وارد کنید" [invalid]="گزینه نامعتبر است"
  [press_enter]="برای برگشت به منو Enter بزنید" [running]="در حال اجرا" [stopped]="متوقف"
  [panel_url]="آدرس پنل" [version]="نسخه پنل" [not_installed]="پنل نصب نیست؛ اول گزینه ۱ را بزنید"
@@ -74,7 +74,7 @@ EN=(
  [iplimit]="IP limit & Fail2ban" [firewall]="Firewall management (ufw)"
  [listen_ip]="Localhost-only / SSH forwarding" [backup]="Backup & restore data"
  [bbr]="Enable/disable BBR (TCP optimization)" [public_host]="Public host management"
- [speedtest]="Server internet speed test" [ping]="Ping & DNS test" [language]="Change menu language (English/Persian)"
+ [speedtest]="Server internet speed test" [ping]="Ping & DNS test" [language]="Change menu language (English/Persian)" [totp_remove]="Remove two-factor (TOTP) & clear login blocks"
  [select]="Enter your selection" [invalid]="Invalid option"
  [press_enter]="Press Enter to return to menu" [running]="Running" [stopped]="Stopped"
  [panel_url]="Panel URL" [version]="Panel version" [not_installed]="Panel is not installed; choose option 1 first"
@@ -120,7 +120,7 @@ if (op === "getNested") {
 if (op === "count") { out(Array.isArray(data.configs) ? data.configs.length : 0); process.exit(0); }
 if (op === "sshports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && ["ssh","vless","vless-ws","vless-grpc","vmess","trojan","ss2022"].includes(c.protocol) && Number.isInteger(c.port)).map(c => c.port).join(" ")); process.exit(0); }
 if (op === "sshusers") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "ssh").map(c => (c.sshUsername || "-") + " :" + c.port + " " + c.status).join("\n")); process.exit(0); }
-if (op === "hy2ports" || op === "udpports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && (c.protocol === "hysteria2" || c.protocol === "tuic") && Number.isInteger(c.port)).map(c => c.protocol === "hysteria2" && c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ':' + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
+if (op === "hy2ports" || op === "udpports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && (c.protocol === "hysteria2" || c.protocol === "tuic") && Number.isInteger(c.port)).map(c => c.protocol === "hysteria2" && c.portRangeEnd && c.portRangeEnd > c.port ? c.port + ":" + c.portRangeEnd : c.port).join(" ")); process.exit(0); }
 if (op === "tuicports") { out((Array.isArray(data.configs) ? data.configs : []).filter(c => c && c.protocol === "tuic" && Number.isInteger(c.port)).map(c => c.port + "/udp " + (c.tuicCongestion || "bbr") + " " + c.status).join("\n")); process.exit(0); }
 if (!data.admin) data.admin = { username: "admin" };
 if (op === "setPort") data.panelPort = parseInt(process.env.TIP_VALUE, 10);
@@ -133,6 +133,15 @@ else if (op === "resetSettings") {
   data.ssl = { domain: "", provider: "caddy", status: "none", httpsPort: null, expiresAt: null, lastError: null, updatedAt: new Date().toISOString() };
   delete data.panelBackendPort;
   data.settings = { firewallAuto: false, trafficAccounting: true };
+} else if (op === "removeTotp") {
+  const hadTotp = Boolean(data.admin && data.admin.totp);
+  if (data.admin) delete data.admin.totp;
+  const hadBlocks = Array.isArray(data.loginGuard) && data.loginGuard.length > 0;
+  data.loginGuard = [];
+  if (!Array.isArray(data.auditLog)) data.auditLog = [];
+  data.auditLog.push({ t: new Date().toISOString(), action: "admin.totp-removed-server", detail: "Two-factor removed and login blocks cleared from tip-ui server menu (recovery)" });
+  if (data.auditLog.length > 200) data.auditLog = data.auditLog.slice(-200);
+  process.stdout.write(hadTotp || hadBlocks ? "removed" : "none");
 } else if (op === "setCredentials") {
   const pass = process.env.TIP_NEW_PASS || "";
   if (process.env.TIP_NEW_USER) data.admin.username = process.env.TIP_NEW_USER;
@@ -1233,6 +1242,25 @@ ping_run() {
   pause
 }
 
+# --- Two-factor recovery (1.2.14) ------------------------------------------------------
+# Server-access recovery: removes the admin TOTP secret and clears
+# login-guard blocks. Requires root (menu already enforces it) and an
+# explicit confirmation; the secret itself is never printed.
+remove_totp() {
+  echo -e "${YELLOW}${BOLD}$(t totp_remove)${NC}"
+  echo "$(fa_en "احراز دومرحله‌ای ادمین حذف و همه مسدودی‌های ورود پاک می‌شود. بعدش ورود فقط با رمز است تا دوباره در تنظیمات پنل فعالش کنید." "Admin two-factor will be removed and all login blocks cleared. Sign-in will be password-only until you re-enable it in panel Settings.")"
+  confirm || { echo "$(t cancelled)"; pause; return 0; }
+  local result=""
+  result="$(cfg_node removeTotp)" || { echo -e "${RED}$(t invalid)${NC}"; pause; return 0; }
+  if [ "$result" = "removed" ]; then
+    echo -e "${GREEN}$(fa_en "احراز دومرحله‌ای حذف و مسدودی‌های ورود پاک شد. پنل ری‌استارت می‌شود." "Two-factor removed and login blocks cleared. Restarting the panel.")${NC}"
+  else
+    echo "$(fa_en "احراز دومرحله‌ای فعال نبود و مسدودی‌ای هم نبود." "Two-factor was not enabled and there were no login blocks.")"
+  fi
+  restart_service
+  pause
+}
+
 # --- Uninstall / language ------------------------------------------------------------
 uninstall_panel() {
   echo -e "${RED}${BOLD}$(t uninstall)${NC}"
@@ -1314,9 +1342,10 @@ main_menu() {
     menu_item 28 "$(t speedtest)"
     menu_item 29 "$(t ping)"
     menu_item 30 "$(t language)"
+    menu_item 31 "$(t totp_remove)"
     echo -e "${DIM}────────────────────────────────────────────────────────────────${NC}"
     local choice=""
-    read -r -p "$(t select) [0-30]: " choice || exit 0
+    read -r -p "$(t select) [0-31]: " choice || exit 0
     case "$choice" in
       0) exit 0 ;;
       1) fresh_clone_install "$(t install)" ;;
@@ -1350,7 +1379,8 @@ main_menu() {
       28) speedtest_run ;;
       29) ping_run ;;
       30) toggle_language ;;
-      *) echo -e "${RED}$(t invalid) [0-30]${NC}"; sleep 1 ;;
+      31) remove_totp ;;
+      *) echo -e "${RED}$(t invalid) [0-31]${NC}"; sleep 1 ;;
     esac
   done
 }
@@ -1377,6 +1407,7 @@ tip-ui - $(t title)
   tip-ui ssl-status         $(fa_en "وضعیت گواهی" "Certificate status")
   tip-ui port [port]        $(t set_port)
   tip-ui password           $(t reset_user)
+  tip-ui totp-remove        $(t totp_remove)
   tip-ui basepath           $(t basepath)
   tip-ui firewall           $(t firewall)
   tip-ui bbr                $(t bbr)
@@ -1435,6 +1466,7 @@ if [ $# -gt 0 ]; then
         restart_service
       else set_port; fi ;;
     password|reset-user) reset_user ;;
+    totp-remove|disable-totp) remove_totp ;;
     basepath) change_basepath "${2:-}" ;;
     firewall) firewall_menu ;;
     bbr) bbr_menu ;;

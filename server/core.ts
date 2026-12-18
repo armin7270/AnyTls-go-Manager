@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.13';
+export const PANEL_VERSION = '1.2.14';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -754,6 +754,15 @@ export interface StoredConfig {
   awgLastRxBytes?: number | null;
   awgLastTxBytes?: number | null;
   awgLastHandshakeAt?: string | null;
+  /** Device limit (1.2.14): max distinct recently-seen IPs for this
+   *  user profile; 0/absent = unlimited. Warning-only (see core notes). */
+  deviceLimit?: number;
+  /** Recently seen client IPs (1.2.14): subscription fetches and
+   *  WireGuard/AmneziaWG peer endpoints only — the sources the panel
+   *  can honestly attribute to this user. Capped + pruned. */
+  seenIps?: SeenIpEntry[];
+  /** Last device-limit audit warning (spam guard, 1.2.14). */
+  lastDeviceWarnAt?: string | null;
   /** Per-inbound egress (1.2.13): outbound id chosen on the PRIMARY
    *  config; absent = the global default outbound. Shared members use
    *  the primary's choice (one inbound process, one egress). */
@@ -790,6 +799,10 @@ export interface AppData {
     // Legacy plaintext field from very old installs. Never written by this
     // version; only read once so it can be upgraded to scrypt and deleted.
     password?: string;
+    /** Two-factor TOTP (1.2.14). The secret never leaves the server
+     *  after activation; API/log/diagnostic views carry only
+     *  enabled/enabledAt. Removed by `tip-ui totp-remove` recovery. */
+    totp?: AdminTotp;
   };
   serverIp: string;
   panelPort: number;
@@ -819,6 +832,11 @@ export interface AppData {
    *  user. Missing on pre-1.2.12 data = defaults, no key/obfuscation
    *  until first use. */
   amneziawg?: AmneziaWgSettings;
+  /** Saved plans (1.2.14); missing = none yet. */
+  plans?: SavedPlan[];
+  /** Login guard (1.2.14): per-IP failure/block records, persisted so
+   *  a panel restart does not clear a block. */
+  loginGuard?: LoginGuardRecord[];
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -827,6 +845,1009 @@ export interface AppData {
   auditLog: AuditEntry[];
   /** One-time data migrations already applied, e.g. '1.0.2-sni-insecure'. */
   migrations?: string[];
+}
+
+
+// ---------------------------------------------------------------------------
+// Security + plans + CSV (1.2.14), clean-room:
+//  1) Admin two-factor TOTP (RFC 6238, SHA-1, 6 digits, 30s step,
+//     +/-1 step window, replay-proof via lastUsedStep).
+//  2) Login guard: per-IP failure counting with escalating temporary
+//     blocks (backoff), persisted in AppData so restarts keep blocks.
+//  3) Per-user device limit: distinct recently-seen IPs. Honest scope:
+//     most engines give the panel no reliable per-connection client IP,
+//     so seen IPs come only from sources the panel can attribute to the
+//     user — subscription fetches and WireGuard/AmneziaWG peer
+//     endpoints. NAT/shared IPs count once, one person on mobile data
+//     can appear as several IPs. Therefore this is display + warning
+//     only; it never hard-cuts a real customer.
+//  4) Saved plans (name/traffic/days/device limit/group) applied to a
+//     user or a whole user group with a preview, and secret-free CSV
+//     export/import of users (passwords/tokens are never exported;
+//     imported users get fresh generated credentials).
+// ---------------------------------------------------------------------------
+
+// --- 1) TOTP (RFC 4226 HOTP / RFC 6238 TOTP) -------------------------------
+
+export interface AdminTotp {
+  /** Base32 secret. Server-side only after activation. */
+  secret: string;
+  enabledAt: string;
+  /** Last accepted time step; codes at or before it are replays. */
+  lastUsedStep?: number;
+}
+
+export const TOTP_DIGITS = 6;
+export const TOTP_PERIOD_SEC = 30;
+export const TOTP_WINDOW_STEPS = 1;
+export const TOTP_SECRET_BYTES = 20;
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function base32Encode(bytes: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+
+/** Strict-ish base32 decode: spaces/dashes/case tolerated, junk rejected. */
+export function base32Decode(input: unknown): Buffer | null {
+  if (typeof input !== 'string') return null;
+  const clean = input.toUpperCase().replace(/[\s-]/g, '').replace(/=+$/, '');
+  if (!clean || /[^A-Z2-7]/.test(clean)) return null;
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    value = (value << 5) | BASE32_ALPHABET.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function isValidTotpSecret(input: unknown): input is string {
+  const decoded = base32Decode(input);
+  return Boolean(decoded && decoded.length >= 10 && decoded.length <= 64);
+}
+
+export function generateTotpSecret(): string {
+  return base32Encode(crypto.randomBytes(TOTP_SECRET_BYTES));
+}
+
+/** Human grouping for manual entry, e.g. ABCD EFGH ... (display only). */
+export function formatTotpSecret(secret: string): string {
+  return secret.replace(/(.{4})/g, '$1 ').trim();
+}
+
+/** RFC 4226 HOTP. `secret` is base32. */
+export function hotpCode(secret: string, counter: number, digits = TOTP_DIGITS): string | null {
+  const key = base32Decode(secret);
+  if (!key || !Number.isSafeInteger(counter) || counter < 0) return null;
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const digest = crypto.createHmac('sha1', key).update(msg).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary =
+    ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff);
+  return String(binary % 10 ** digits).padStart(digits, '0');
+}
+
+export function totpStepAt(now: Date = new Date(), periodSec = TOTP_PERIOD_SEC): number {
+  return Math.floor(now.getTime() / 1000 / periodSec);
+}
+
+export function totpCodeAt(
+  secret: string,
+  now: Date = new Date(),
+  digits = TOTP_DIGITS,
+  periodSec = TOTP_PERIOD_SEC,
+): string | null {
+  return hotpCode(secret, totpStepAt(now, periodSec), digits);
+}
+
+/**
+ * Verifies a 6-digit code inside the +/-1 step window. Returns the
+ * matched step (store it as lastUsedStep to block replays), or null.
+ * Comparison is timing-safe; every window step is always checked.
+ */
+export function verifyTotpCode(
+  secret: string,
+  code: unknown,
+  now: Date = new Date(),
+  opts: { lastUsedStep?: number; windowSteps?: number } = {},
+): number | null {
+  if (typeof code !== 'string') return null;
+  const presented = code.replace(/[\s-]/g, '');
+  if (!/^\d{6}$/.test(presented)) return null;
+  const step = totpStepAt(now);
+  const windowSteps = opts.windowSteps ?? TOTP_WINDOW_STEPS;
+  let matched: number | null = null;
+  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
+    const candidate = hotpCode(secret, step + delta);
+    if (!candidate) continue;
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(presented);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) matched = step + delta;
+  }
+  if (matched === null) return null;
+  if (opts.lastUsedStep !== undefined && matched <= opts.lastUsedStep) return null;
+  return matched;
+}
+
+/** otpauth:// URL for authenticator apps (QR + manual entry). */
+export function buildTotpUrl(secret: string, account: string, issuer = 'TipUI'): string {
+  const label = `${issuer}:${account}`;
+  const params = new URLSearchParams({
+    secret,
+    issuer,
+    algorithm: 'SHA1',
+    digits: String(TOTP_DIGITS),
+    period: String(TOTP_PERIOD_SEC),
+  });
+  return `otpauth://totp/${encodeURIComponent(label)}?${params.toString()}`;
+}
+
+/** Secret-free TOTP view for API/UI/diagnostics. */
+export function buildTotpView(totp: AdminTotp | undefined): {
+  enabled: boolean;
+  enabledAt: string | null;
+} {
+  return {
+    enabled: Boolean(totp && isValidTotpSecret(totp.secret)),
+    enabledAt: totp?.enabledAt || null,
+  };
+}
+
+/** Safe migration: a malformed stored TOTP record disables 2FA rather
+ *  than locking the admin out with an unverifiable secret. */
+export function normalizeAdminTotp(raw: unknown): AdminTotp | undefined {
+  if (!isPlainObject(raw) || !isValidTotpSecret(raw.secret)) return undefined;
+  return {
+    secret: (raw.secret as string).toUpperCase().replace(/[\s-]/g, ''),
+    enabledAt:
+      typeof raw.enabledAt === 'string' && Number.isFinite(Date.parse(raw.enabledAt))
+        ? raw.enabledAt
+        : new Date(0).toISOString(),
+    lastUsedStep:
+      typeof raw.lastUsedStep === 'number' && Number.isSafeInteger(raw.lastUsedStep)
+        ? raw.lastUsedStep
+        : undefined,
+  };
+}
+
+// --- 2) Login guard ---------------------------------------------------------
+
+export interface LoginGuardRecord {
+  ip: string;
+  /** Failures inside the current window. */
+  failures: number;
+  windowStartedAt: string;
+  lastFailureAt: string;
+  /** How many times this IP has been blocked (drives backoff). */
+  blockCount: number;
+  blockedUntil: string | null;
+}
+
+export const LOGIN_GUARD_MAX_FAILURES = 5;
+export const LOGIN_GUARD_WINDOW_MS = 15 * 60 * 1000;
+export const LOGIN_GUARD_BASE_BLOCK_MS = 15 * 60 * 1000;
+export const LOGIN_GUARD_MAX_BLOCK_MS = 24 * 60 * 60 * 1000;
+export const LOGIN_GUARD_MAX_RECORDS = 200;
+/** Records with no block and no failure for this long are pruned. */
+export const LOGIN_GUARD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Canonical client IP key: strips the IPv4-mapped IPv6 prefix, lowercases. */
+export function normalizeClientIp(ip: unknown): string {
+  let value = typeof ip === 'string' ? ip.trim().toLowerCase() : '';
+  if (value.startsWith('::ffff:')) value = value.slice('::ffff:'.length);
+  if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1);
+  return value || 'unknown';
+}
+
+/** Masked IP for audit/logs/diagnostics (a.b.*.* / first IPv6 group). */
+export function maskIp(ip: unknown): string {
+  const value = normalizeClientIp(ip);
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(value);
+  if (v4) return value === '127.0.0.1' ? value : `${v4[1]}.${v4[2]}.*.*`;
+  if (value.includes(':')) {
+    const first = value.split(':').find((g) => g.length > 0);
+    return first ? `${first}:****` : '****';
+  }
+  return value;
+}
+
+/** Escalating block length: 15m, 30m, 1h, 2h, ... capped at 24h. */
+export function loginBlockDurationMs(blockCount: number): number {
+  const exponent = Math.max(0, Math.min(10, blockCount - 1));
+  return Math.min(LOGIN_GUARD_BASE_BLOCK_MS * 2 ** exponent, LOGIN_GUARD_MAX_BLOCK_MS);
+}
+
+export function pruneLoginGuard(
+  records: LoginGuardRecord[],
+  now: Date = new Date(),
+): LoginGuardRecord[] {
+  const nowMs = now.getTime();
+  const kept = records.filter((r) => {
+    const blockedUntil = r.blockedUntil ? Date.parse(r.blockedUntil) : 0;
+    if (blockedUntil > nowMs) return true;
+    const last = Date.parse(r.lastFailureAt);
+    return Number.isFinite(last) && nowMs - last <= LOGIN_GUARD_RETENTION_MS;
+  });
+  if (kept.length <= LOGIN_GUARD_MAX_RECORDS) return kept;
+  // Drop oldest non-blocked first; never drop an active block for space.
+  const blocked = kept.filter((r) => r.blockedUntil && Date.parse(r.blockedUntil) > nowMs);
+  const rest = kept
+    .filter((r) => !blocked.includes(r))
+    .sort((a, b) => Date.parse(b.lastFailureAt) - Date.parse(a.lastFailureAt));
+  return [...blocked, ...rest].slice(0, LOGIN_GUARD_MAX_RECORDS);
+}
+
+export interface LoginGuardStatus {
+  blocked: boolean;
+  retryAfterSec: number;
+  failures: number;
+  blockCount: number;
+  blockedUntil: string | null;
+}
+
+export function loginGuardStatus(
+  records: LoginGuardRecord[] | undefined,
+  ip: string,
+  now: Date = new Date(),
+): LoginGuardStatus {
+  const key = normalizeClientIp(ip);
+  const record = (records || []).find((r) => r.ip === key);
+  if (!record) {
+    return { blocked: false, retryAfterSec: 0, failures: 0, blockCount: 0, blockedUntil: null };
+  }
+  const blockedUntilMs = record.blockedUntil ? Date.parse(record.blockedUntil) : 0;
+  const blocked = blockedUntilMs > now.getTime();
+  return {
+    blocked,
+    retryAfterSec: blocked ? Math.max(1, Math.ceil((blockedUntilMs - now.getTime()) / 1000)) : 0,
+    failures: record.failures,
+    blockCount: record.blockCount,
+    blockedUntil: blocked ? record.blockedUntil : null,
+  };
+}
+
+/**
+ * Records one failed login (bad password or bad TOTP code). Mutates and
+ * returns the records array. `justBlocked` is true exactly on the
+ * failure that starts a block, so the caller can audit once.
+ */
+export function registerLoginFailure(
+  records: LoginGuardRecord[],
+  ip: string,
+  now: Date = new Date(),
+): { records: LoginGuardRecord[]; status: LoginGuardStatus; justBlocked: boolean } {
+  const key = normalizeClientIp(ip);
+  const nowMs = now.getTime();
+  let record = records.find((r) => r.ip === key);
+  if (!record) {
+    record = {
+      ip: key,
+      failures: 0,
+      windowStartedAt: now.toISOString(),
+      lastFailureAt: now.toISOString(),
+      blockCount: 0,
+      blockedUntil: null,
+    };
+    records.push(record);
+  }
+  const alreadyBlocked = Boolean(record.blockedUntil && Date.parse(record.blockedUntil) > nowMs);
+  if (!alreadyBlocked) {
+    const windowStart = Date.parse(record.windowStartedAt);
+    if (!Number.isFinite(windowStart) || nowMs - windowStart >= LOGIN_GUARD_WINDOW_MS) {
+      record.failures = 0;
+      record.windowStartedAt = now.toISOString();
+      record.blockedUntil = null;
+    }
+    record.failures += 1;
+    record.lastFailureAt = now.toISOString();
+    if (record.failures >= LOGIN_GUARD_MAX_FAILURES) {
+      record.blockCount += 1;
+      record.blockedUntil = new Date(
+        nowMs + loginBlockDurationMs(record.blockCount),
+      ).toISOString();
+      record.failures = 0;
+      record.windowStartedAt = now.toISOString();
+      const pruned = pruneLoginGuard(records, now);
+      return { records: pruned, status: loginGuardStatus(pruned, key, now), justBlocked: true };
+    }
+  }
+  const pruned = pruneLoginGuard(records, now);
+  return { records: pruned, status: loginGuardStatus(pruned, key, now), justBlocked: false };
+}
+
+/** Successful login clears the IP's failure/block history entirely. */
+export function clearLoginFailures(
+  records: LoginGuardRecord[] | undefined,
+  ip: string,
+): LoginGuardRecord[] {
+  const key = normalizeClientIp(ip);
+  return (records || []).filter((r) => r.ip !== key);
+}
+
+/** Admin unblock from Settings. Returns true when a record was removed. */
+export function unblockLoginIp(
+  records: LoginGuardRecord[] | undefined,
+  ip: string,
+): { records: LoginGuardRecord[]; removed: boolean } {
+  const key = normalizeClientIp(ip);
+  const before = (records || []).length;
+  const next = (records || []).filter((r) => r.ip !== key);
+  return { records: next, removed: next.length !== before };
+}
+
+/** Settings view: active blocks first, then recent failures. Full IPs
+ *  are shown only here (authenticated admin) so an unblock is exact;
+ *  audit/logs/diagnostics always use maskIp. */
+export function buildLoginGuardView(
+  records: LoginGuardRecord[] | undefined,
+  now: Date = new Date(),
+): Array<LoginGuardRecord & { blocked: boolean; retryAfterSec: number }> {
+  return pruneLoginGuard([...(records || [])], now)
+    .map((r) => {
+      const status = loginGuardStatus([r], r.ip, now);
+      return { ...r, blocked: status.blocked, retryAfterSec: status.retryAfterSec };
+    })
+    .sort((a, b) =>
+      a.blocked !== b.blocked
+        ? a.blocked
+          ? -1
+          : 1
+        : Date.parse(b.lastFailureAt) - Date.parse(a.lastFailureAt),
+    );
+}
+
+export function normalizeLoginGuard(raw: unknown): LoginGuardRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LoginGuardRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const ip = normalizeClientIp(item.ip);
+    if (ip === 'unknown' || seen.has(ip) || ip.length > 64) continue;
+    const failures =
+      typeof item.failures === 'number' && Number.isInteger(item.failures)
+        ? Math.max(0, Math.min(1000, item.failures))
+        : 0;
+    const blockCount =
+      typeof item.blockCount === 'number' && Number.isInteger(item.blockCount)
+        ? Math.max(0, Math.min(1000, item.blockCount))
+        : 0;
+    const iso = (v: unknown) =>
+      typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null;
+    const lastFailureAt = iso(item.lastFailureAt) || new Date(0).toISOString();
+    seen.add(ip);
+    out.push({
+      ip,
+      failures,
+      windowStartedAt: iso(item.windowStartedAt) || lastFailureAt,
+      lastFailureAt,
+      blockCount,
+      blockedUntil: iso(item.blockedUntil),
+    });
+    if (out.length >= LOGIN_GUARD_MAX_RECORDS) break;
+  }
+  return pruneLoginGuard(out);
+}
+
+// --- 3) Device limit (seen IPs, warning-only) --------------------------------
+
+export type SeenIpSource = 'subscription' | 'wireguard' | 'amneziawg';
+
+export interface SeenIpEntry {
+  ip: string;
+  lastSeenAt: string;
+  source: SeenIpSource;
+}
+
+export const DEVICE_LIMIT_MAX = 100;
+export const DEVICE_SEEN_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEVICE_SEEN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEVICE_SEEN_MAX_PER_CONFIG = 50;
+
+export function normalizeDeviceLimit(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? Math.min(value, DEVICE_LIMIT_MAX)
+    : 0;
+}
+
+export function normalizeSeenIps(raw: unknown, now: Date = new Date()): SeenIpEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const byIp = new Map<string, SeenIpEntry>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const ip = normalizeClientIp(item.ip);
+    if (ip === 'unknown' || ip.length > 64) continue;
+    if (typeof item.lastSeenAt !== 'string' || !Number.isFinite(Date.parse(item.lastSeenAt))) {
+      continue;
+    }
+    if (now.getTime() - Date.parse(item.lastSeenAt) > DEVICE_SEEN_RETENTION_MS) continue;
+    const source: SeenIpSource =
+      item.source === 'wireguard' || item.source === 'amneziawg' ? item.source : 'subscription';
+    const existing = byIp.get(ip);
+    if (!existing || Date.parse(item.lastSeenAt) > Date.parse(existing.lastSeenAt)) {
+      byIp.set(ip, { ip, lastSeenAt: item.lastSeenAt, source });
+    }
+  }
+  return [...byIp.values()]
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+    .slice(0, DEVICE_SEEN_MAX_PER_CONFIG);
+}
+
+/**
+ * Records one seen IP on a config. Returns true when the stored list
+ * changed in a way worth persisting (new IP, or lastSeen moved by at
+ * least a minute) so subscription refreshes do not write per fetch.
+ */
+export function recordSeenIp(
+  cfg: Pick<StoredConfig, 'seenIps'>,
+  ip: string,
+  source: SeenIpSource,
+  now: Date = new Date(),
+): boolean {
+  const key = normalizeClientIp(ip);
+  if (key === 'unknown') return false;
+  const list = normalizeSeenIps(cfg.seenIps, now);
+  const existing = list.find((e) => e.ip === key);
+  let changed = false;
+  if (!existing) {
+    list.unshift({ ip: key, lastSeenAt: now.toISOString(), source });
+    changed = true;
+  } else if (now.getTime() - Date.parse(existing.lastSeenAt) >= 60_000) {
+    existing.lastSeenAt = now.toISOString();
+    existing.source = source;
+    changed = true;
+  }
+  cfg.seenIps = list
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+    .slice(0, DEVICE_SEEN_MAX_PER_CONFIG);
+  return changed;
+}
+
+export interface DeviceUsage {
+  /** Effective limit for the profile (max member limit; 0 = unlimited). */
+  deviceLimit: number;
+  /** Distinct IPs seen inside the window, union across the profile. */
+  recentIpCount: number;
+  /** Masked recent IPs (admin display; never full customer IPs). */
+  recentIpsMasked: string[];
+  windowHours: number;
+  overLimit: boolean;
+}
+
+export function deviceUsageForProfile(
+  members: Array<Pick<StoredConfig, 'deviceLimit' | 'seenIps'>>,
+  now: Date = new Date(),
+  windowMs = DEVICE_SEEN_WINDOW_MS,
+): DeviceUsage {
+  const deviceLimit = members.reduce(
+    (max, m) => Math.max(max, normalizeDeviceLimit(m.deviceLimit)),
+    0,
+  );
+  const recent = new Map<string, number>();
+  for (const member of members) {
+    for (const entry of normalizeSeenIps(member.seenIps, now)) {
+      const t = Date.parse(entry.lastSeenAt);
+      if (now.getTime() - t <= windowMs && t <= now.getTime() + 60_000) {
+        recent.set(entry.ip, Math.max(recent.get(entry.ip) || 0, t));
+      }
+    }
+  }
+  const ips = [...recent.entries()].sort((a, b) => b[1] - a[1]).map(([ip]) => ip);
+  return {
+    deviceLimit,
+    recentIpCount: ips.length,
+    recentIpsMasked: ips.map(maskIp),
+    windowHours: Math.round(windowMs / 3600000),
+    overLimit: deviceLimit > 0 && ips.length > deviceLimit,
+  };
+}
+
+/** Parses `wg show <iface> endpoints` output: pubkey + ip:port / [v6]:port. */
+export function parseWireGuardEndpoints(output: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of String(output || '').split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) continue;
+    const [publicKey, endpoint] = parts;
+    if (!/^[A-Za-z0-9+/]{42,44}={0,2}$/.test(publicKey)) continue;
+    if (!endpoint || endpoint === '(none)') continue;
+    let ip = '';
+    const v6 = /^\[([0-9a-fA-F:]+)\]:\d+$/.exec(endpoint);
+    const v4 = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(endpoint);
+    if (v6) ip = v6[1];
+    else if (v4 && isValidIpv4(v4[1])) ip = v4[1];
+    else continue;
+    out[publicKey] = normalizeClientIp(ip);
+  }
+  return out;
+}
+
+// --- 4) Saved plans ----------------------------------------------------------
+
+export interface SavedPlan {
+  id: string;
+  name: string;
+  trafficLimitGB: number; // 0 = unlimited
+  expireDays: number; // 0 = no expiry
+  deviceLimit: number; // 0 = unlimited
+  userGroup: string; // '' = clear group on apply (shown in preview)
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const PLANS_MAX = 50;
+
+export interface SavedPlanInput {
+  name: string;
+  trafficLimitGB: number;
+  expireDays: number;
+  deviceLimit: number;
+  userGroup: string;
+}
+
+export function validatePlanInput(input: unknown): ValidationResult<SavedPlanInput> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object');
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (name.length < 1 || name.length > 48 || /[\u0000-\u001f\u007f]/.test(name)) {
+    return fail('name must be between 1 and 48 characters', 'name');
+  }
+  let trafficLimitGB = 0;
+  if (input.trafficLimitGB !== undefined && input.trafficLimitGB !== null) {
+    if (
+      typeof input.trafficLimitGB !== 'number' ||
+      !Number.isFinite(input.trafficLimitGB) ||
+      input.trafficLimitGB < 0 ||
+      input.trafficLimitGB > 100000
+    ) {
+      return fail('trafficLimitGB must be a number between 0 and 100000', 'trafficLimitGB');
+    }
+    trafficLimitGB = input.trafficLimitGB;
+  }
+  let expireDays = 30;
+  if (input.expireDays !== undefined && input.expireDays !== null) {
+    if (
+      typeof input.expireDays !== 'number' ||
+      !Number.isInteger(input.expireDays) ||
+      input.expireDays < 0 ||
+      input.expireDays > 3650
+    ) {
+      return fail('expireDays must be an integer between 0 and 3650', 'expireDays');
+    }
+    expireDays = input.expireDays;
+  }
+  let deviceLimit = 0;
+  if (input.deviceLimit !== undefined && input.deviceLimit !== null) {
+    if (
+      typeof input.deviceLimit !== 'number' ||
+      !Number.isInteger(input.deviceLimit) ||
+      input.deviceLimit < 0 ||
+      input.deviceLimit > DEVICE_LIMIT_MAX
+    ) {
+      return fail(`deviceLimit must be an integer between 0 and ${DEVICE_LIMIT_MAX}`, 'deviceLimit');
+    }
+    deviceLimit = input.deviceLimit;
+  }
+  let userGroup = '';
+  if (input.userGroup !== undefined && input.userGroup !== null) {
+    if (
+      typeof input.userGroup !== 'string' ||
+      input.userGroup.trim().length > 32 ||
+      /[\u0000-\u001f\u007f]/.test(input.userGroup)
+    ) {
+      return fail('userGroup must be at most 32 characters', 'userGroup');
+    }
+    userGroup = input.userGroup.trim();
+  }
+  return { ok: true, value: { name, trafficLimitGB, expireDays, deviceLimit, userGroup } };
+}
+
+export function normalizePlans(raw: unknown): SavedPlan[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedPlan[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seenIds.has(id)) continue;
+    const validated = validatePlanInput(item);
+    if (!validated.ok) continue;
+    const nameKey = validated.value.name.toLowerCase();
+    if (seenNames.has(nameKey)) continue;
+    const iso = (v: unknown) =>
+      typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : new Date(0).toISOString();
+    seenIds.add(id);
+    seenNames.add(nameKey);
+    out.push({
+      id,
+      ...validated.value,
+      createdAt: iso(item.createdAt),
+      updatedAt: iso(item.updatedAt),
+    });
+    if (out.length >= PLANS_MAX) break;
+  }
+  return out;
+}
+
+export interface PlanApplyChange {
+  configId: string;
+  remark: string;
+  protocol: ConfigProtocol;
+  before: {
+    trafficLimitGB: number;
+    expireDays: number;
+    expireAt: string | null;
+    deviceLimit: number;
+    userGroup: string;
+  };
+  after: {
+    trafficLimitGB: number;
+    expireDays: number;
+    expireAt: string | null;
+    deviceLimit: number;
+    userGroup: string;
+  };
+}
+
+/**
+ * Pure plan application over target configs. Expiry restarts from the
+ * apply moment (renewal semantics), except a first-use clock that has
+ * not started yet stays waiting. Returns preview changes; mutates the
+ * configs only when `apply` is true.
+ */
+export function planApplyChanges(
+  plan: SavedPlan,
+  targets: StoredConfig[],
+  now: Date = new Date(),
+  apply = false,
+): PlanApplyChange[] {
+  const changes: PlanApplyChange[] = [];
+  for (const cfg of targets) {
+    const expireAt =
+      plan.expireDays <= 0
+        ? null
+        : cfg.expireOnFirstUse && !cfg.firstUsedAt
+          ? null
+          : new Date(now.getTime() + plan.expireDays * 86400000).toISOString();
+    const change: PlanApplyChange = {
+      configId: cfg.id,
+      remark: cfg.remark,
+      protocol: normalizeProtocol(cfg.protocol),
+      before: {
+        trafficLimitGB: cfg.trafficLimitGB,
+        expireDays: cfg.expireDays,
+        expireAt: cfg.expireAt,
+        deviceLimit: normalizeDeviceLimit(cfg.deviceLimit),
+        userGroup: cfg.userGroup || '',
+      },
+      after: {
+        trafficLimitGB: plan.trafficLimitGB,
+        expireDays: plan.expireDays,
+        expireAt,
+        deviceLimit: plan.deviceLimit,
+        userGroup: plan.userGroup,
+      },
+    };
+    changes.push(change);
+    if (apply) {
+      cfg.trafficLimitGB = plan.trafficLimitGB;
+      cfg.expireDays = plan.expireDays;
+      cfg.expireAt = expireAt;
+      cfg.deviceLimit = plan.deviceLimit || undefined;
+      cfg.userGroup = plan.userGroup || undefined;
+      if (cfg.status === 'expired' && !isExpired(cfg, now)) cfg.status = 'active';
+      if (cfg.status === 'active' && isExpired(cfg, now)) cfg.status = 'expired';
+    }
+  }
+  return changes;
+}
+
+// --- 4b) Users CSV (secret-free) ---------------------------------------------
+
+export const CSV_EXPORT_COLUMNS = [
+  'remark',
+  'protocol',
+  'port',
+  'trafficLimitGB',
+  'trafficUsedBytes',
+  'expireDays',
+  'expireAt',
+  'status',
+  'userGroup',
+  'deviceLimit',
+  'tags',
+  'notes',
+  'createdAt',
+] as const;
+
+export const CSV_IMPORT_MAX_ROWS = 200;
+export const CSV_IMPORT_MAX_CHARS = 256 * 1024;
+
+function csvEscape(value: string): string {
+  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+/**
+ * Secret-free users export: no password, sub token, keys or external
+ * subscription URLs ever appear. UTF-8 BOM so Excel reads Persian.
+ */
+export function buildUsersCsv(configs: StoredConfig[]): string {
+  const lines = [CSV_EXPORT_COLUMNS.join(',')];
+  for (const cfg of configs) {
+    const row: Record<(typeof CSV_EXPORT_COLUMNS)[number], string> = {
+      remark: cfg.remark,
+      protocol: normalizeProtocol(cfg.protocol),
+      port: String(cfg.port),
+      trafficLimitGB: String(cfg.trafficLimitGB),
+      trafficUsedBytes: String(Math.max(0, Math.round(cfg.trafficUsedBytes || 0))),
+      expireDays: String(cfg.expireDays),
+      expireAt: cfg.expireAt || '',
+      status: cfg.status,
+      userGroup: cfg.userGroup || '',
+      deviceLimit: String(normalizeDeviceLimit(cfg.deviceLimit)),
+      tags: (cfg.tags || []).join(';'),
+      notes: cfg.notes || '',
+      createdAt: cfg.createdAt,
+    };
+    lines.push(CSV_EXPORT_COLUMNS.map((col) => csvEscape(row[col])).join(','));
+  }
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+/** RFC 4180 CSV parser: quoted fields, embedded commas/quotes/newlines. */
+export function parseCsv(text: string): { rows: string[][]; error?: string } {
+  const input = String(text ?? '').replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let fieldQuoted = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && field === '' && !fieldQuoted) {
+      inQuotes = true;
+      fieldQuoted = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+      fieldQuoted = false;
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && input[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      fieldQuoted = false;
+      if (row.length > 1 || row[0].trim() !== '') rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (inQuotes) return { rows: [], error: 'Unclosed quoted field in CSV' };
+  if (field !== '' || row.length > 0) {
+    row.push(field);
+    if (row.length > 1 || row[0].trim() !== '') rows.push(row);
+  }
+  return { rows };
+}
+
+export interface CsvImportRow {
+  /** 1-based data row number (header is row 0 in reports as "header"). */
+  row: number;
+  remark: string;
+  protocol: ConfigProtocol;
+  port?: number;
+  trafficLimitGB: number;
+  expireDays: number;
+  userGroup: string;
+  deviceLimit: number;
+  tags: string[];
+  notes: string;
+  sni?: string;
+}
+
+export interface CsvImportResult {
+  rows: CsvImportRow[];
+  errors: Array<{ row: number; error: string }>;
+}
+
+/**
+ * Validates an import CSV. Only `remark` is required; protocol/port/
+ * limits/group/deviceLimit/tags/notes/sni are optional. Any password
+ * column is rejected outright: imported users always get fresh
+ * generated credentials, secrets never travel through CSV.
+ */
+export function validateUsersCsv(text: unknown): CsvImportResult {
+  if (typeof text !== 'string' || !text.trim()) {
+    return { rows: [], errors: [{ row: 0, error: 'CSV text is empty' }] };
+  }
+  if (text.length > CSV_IMPORT_MAX_CHARS) {
+    return { rows: [], errors: [{ row: 0, error: 'CSV is too large (max 256KB)' }] };
+  }
+  const parsed = parseCsv(text);
+  if (parsed.error) return { rows: [], errors: [{ row: 0, error: parsed.error }] };
+  if (parsed.rows.length < 1) {
+    return { rows: [], errors: [{ row: 0, error: 'CSV has no header row' }] };
+  }
+  const header = parsed.rows[0].map((h) => h.trim());
+  const lower = header.map((h) => h.toLowerCase());
+  const secretColumn = lower.find((h) =>
+    ['password', 'subtoken', 'sub_token', 'token', 'secret', 'privatekey', 'obfspassword'].includes(h),
+  );
+  if (secretColumn) {
+    return {
+      rows: [],
+      errors: [
+        {
+          row: 0,
+          error: `Column "${secretColumn}" is not allowed: secrets never travel through CSV; imported users get fresh generated credentials`,
+        },
+      ],
+    };
+  }
+  const col = (name: string) => lower.indexOf(name.toLowerCase());
+  if (col('remark') < 0) {
+    return { rows: [], errors: [{ row: 0, error: 'CSV header must include a "remark" column' }] };
+  }
+  const dataRows = parsed.rows.slice(1);
+  if (dataRows.length > CSV_IMPORT_MAX_ROWS) {
+    return {
+      rows: [],
+      errors: [{ row: 0, error: `At most ${CSV_IMPORT_MAX_ROWS} users per import` }],
+    };
+  }
+  const protocols: ConfigProtocol[] = [
+    'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
+    'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg',
+  ];
+  const rows: CsvImportRow[] = [];
+  const errors: Array<{ row: number; error: string }> = [];
+  const seenRemarks = new Set<string>();
+  dataRows.forEach((cells, index) => {
+    const rowNumber = index + 1;
+    const get = (name: string) => {
+      const i = col(name);
+      return i >= 0 && i < cells.length ? cells[i].trim() : '';
+    };
+    const remark = get('remark');
+    if (!remark) {
+      errors.push({ row: rowNumber, error: 'remark is required' });
+      return;
+    }
+    if (remark.length > 64 || /[\u0000-\u001f\u007f]/.test(remark)) {
+      errors.push({ row: rowNumber, error: 'remark must be 1 to 64 characters' });
+      return;
+    }
+    const remarkKey = remark.toLowerCase();
+    if (seenRemarks.has(remarkKey)) {
+      errors.push({ row: rowNumber, error: `duplicate remark "${remark}" in this CSV` });
+      return;
+    }
+    let protocol: ConfigProtocol = 'anytls';
+    const protocolRaw = get('protocol').toLowerCase();
+    if (protocolRaw) {
+      if (!protocols.includes(protocolRaw as ConfigProtocol)) {
+        errors.push({ row: rowNumber, error: `unknown protocol "${protocolRaw}"` });
+        return;
+      }
+      protocol = protocolRaw as ConfigProtocol;
+    }
+    let port: number | undefined;
+    const portRaw = get('port');
+    if (portRaw) {
+      const parsedPort = Number(portRaw);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        errors.push({ row: rowNumber, error: 'port must be an integer between 1 and 65535' });
+        return;
+      }
+      port = parsedPort;
+    }
+    const numberField = (
+      name: string,
+      fallback: number,
+      min: number,
+      max: number,
+      integer: boolean,
+    ): number | null => {
+      const raw = get(name);
+      if (!raw) return fallback;
+      const value = Number(raw);
+      if (
+        !Number.isFinite(value) ||
+        value < min ||
+        value > max ||
+        (integer && !Number.isInteger(value))
+      ) {
+        errors.push({
+          row: rowNumber,
+          error: `${name} must be ${integer ? 'an integer ' : 'a number '}between ${min} and ${max}`,
+        });
+        return null;
+      }
+      return value;
+    };
+    const trafficLimitGB = numberField('trafficLimitGB', 0, 0, 100000, false);
+    if (trafficLimitGB === null) return;
+    const expireDays = numberField('expireDays', 30, 0, 3650, true);
+    if (expireDays === null) return;
+    const deviceLimit = numberField('deviceLimit', 0, 0, DEVICE_LIMIT_MAX, true);
+    if (deviceLimit === null) return;
+    const userGroup = get('userGroup');
+    if (userGroup.length > 32 || /[\u0000-\u001f\u007f]/.test(userGroup)) {
+      errors.push({ row: rowNumber, error: 'userGroup must be at most 32 characters' });
+      return;
+    }
+    const notes = get('notes');
+    if (notes.length > 500) {
+      errors.push({ row: rowNumber, error: 'notes must be at most 500 characters' });
+      return;
+    }
+    const sni = get('sni').toLowerCase();
+    if (sni && !isValidHostname(sni)) {
+      errors.push({ row: rowNumber, error: 'sni must be a valid hostname' });
+      return;
+    }
+    let tags: string[] = [];
+    try {
+      tags = sanitizeTags(
+        get('tags')
+          ? get('tags').split(';').map((t) => t.trim()).filter(Boolean)
+          : [],
+      );
+    } catch (err: any) {
+      errors.push({ row: rowNumber, error: err.message });
+      return;
+    }
+    seenRemarks.add(remarkKey);
+    rows.push({
+      row: rowNumber,
+      remark,
+      protocol,
+      port,
+      trafficLimitGB,
+      expireDays,
+      userGroup,
+      deviceLimit,
+      tags,
+      notes,
+      sni: sni || undefined,
+    });
+  });
+  return { rows, errors };
 }
 
 
@@ -1071,6 +2092,10 @@ export interface PublicConfigView {
   processStatus: string | null;
   sharedInbound: boolean;
   sharedMemberCount: number;
+  /** Device limit (1.2.14, warning-only) + distinct IPs seen in 24h. */
+  deviceLimit: number;
+  recentIpCount: number;
+  overDeviceLimit: boolean;
 }
 
 export function buildPublicConfigView(
@@ -1080,6 +2105,7 @@ export function buildPublicConfigView(
   const now = opts.now || new Date();
   const summary = subscriptionSummary(cfg, now);
   const sharedMemberCount = Math.max(1, opts.sharedMemberCount || 1);
+  const device = deviceUsageForProfile([cfg], now);
   return {
     id: cfg.id,
     remark: cfg.remark,
@@ -1102,6 +2128,9 @@ export function buildPublicConfigView(
     processStatus: opts.processStatus ?? null,
     sharedInbound: sharedMemberCount > 1,
     sharedMemberCount,
+    deviceLimit: device.deviceLimit,
+    recentIpCount: device.recentIpCount,
+    overDeviceLimit: device.overLimit,
   };
 }
 
@@ -4119,6 +5148,8 @@ export interface NormalizedConfigInput {
   awgAddress?: string;
   /** Per-inbound egress outbound id (1.2.13); undefined = global default. */
   outboundId?: string;
+  /** Device limit (1.2.14); 0 = unlimited, warning-only. */
+  deviceLimit: number;
 }
 
 export function validateConfigInput(
@@ -4273,6 +5304,11 @@ export function validateConfigInput(
     if (typeof input.trafficResetDays !== 'number' || !Number.isInteger(input.trafficResetDays) || input.trafficResetDays < 0 || input.trafficResetDays > 365) return fail('trafficResetDays must be an integer between 0 and 365', 'trafficResetDays');
     trafficResetDays = input.trafficResetDays;
   }
+  let deviceLimit = 0;
+  if (input.deviceLimit !== undefined && input.deviceLimit !== null) {
+    if (typeof input.deviceLimit !== 'number' || !Number.isInteger(input.deviceLimit) || input.deviceLimit < 0 || input.deviceLimit > DEVICE_LIMIT_MAX) return fail(`deviceLimit must be an integer between 0 and ${DEVICE_LIMIT_MAX}`, 'deviceLimit');
+    deviceLimit = input.deviceLimit;
+  }
 
   // notes
   let notes = '';
@@ -4392,7 +5428,7 @@ export function validateConfigInput(
   const externalSubsChecked = validateExternalSubs(input.externalSubs);
   if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress, awgAddress, outboundId } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress, awgAddress, outboundId, deviceLimit } };
 }
 
 // ---------------------------------------------------------------------------
@@ -6639,6 +7675,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       trafficResetDays: raw.trafficResetDays,
       extraHosts: raw.extraHosts,
       outboundId: raw.outboundId,
+      deviceLimit: raw.deviceLimit,
       wgAddress: raw.wgAddress,
       awgAddress: raw.awgAddress,
       externalSubs: Array.isArray(raw.externalSubs)
@@ -6755,6 +7792,9 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           : undefined,
       extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
       outboundId: v.outboundId,
+      deviceLimit: v.deviceLimit || undefined,
+      seenIps: normalizeSeenIps(raw.seenIps).length ? normalizeSeenIps(raw.seenIps) : undefined,
+      lastDeviceWarnAt: typeof raw.lastDeviceWarnAt === 'string' && Number.isFinite(new Date(raw.lastDeviceWarnAt).getTime()) ? raw.lastDeviceWarnAt : null,
       wgPrivateKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey) ? (raw.wgPrivateKey as string).trim() : undefined,
       wgPublicKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey)
         ? wireGuardPublicKeyFromPrivate(raw.wgPrivateKey) || undefined
@@ -6941,6 +7981,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
         mustChangePassword:
           typeof admin.mustChangePassword === 'boolean' ? admin.mustChangePassword : !passwordAlgo,
         ...(hasPlaintext ? { password: admin.password as string } : {}),
+        totp: normalizeAdminTotp(admin.totp),
       },
       serverIp: typeof (data as any).serverIp === 'string' ? (data as any).serverIp : '127.0.0.1',
       panelPort,
@@ -6960,6 +8001,8 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       apiTokens: normalizeApiTokens((data as any).apiTokens),
       wireguard: backupWireGuard,
       amneziawg: backupAmneziaWg,
+      plans: normalizePlans((data as any).plans),
+      loginGuard: normalizeLoginGuard((data as any).loginGuard),
       settings,
       configs,
       auditLog,
@@ -7013,6 +8056,8 @@ export function redactLogText(text: string, secrets: string[] = []): string {
   out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
   out = out.replace(/\btipui_[A-Za-z0-9_-]{16,}/g, 'tipui_******');
   out = out.replace(/\btskey-[A-Za-z0-9_-]+/g, 'tskey-******');
+  out = out.replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://******');
+  out = out.replace(/\b(totpSecret|totp_secret)(\s*[:=]\s*)[^\s,;&"']+/gi, '$1$2******');
   out = out.replace(/((?:authKey|auth_key|wgPrivateKey|wgPresharedKey|awgPrivateKey|awgPresharedKey|serverPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_+/=-]+/gi, '$1******');
   out = out.replace(/(wireguard:\/\/)[^@\s/]+@/gi, '$1******@');
   out = out.replace(/\b(PrivateKey|PresharedKey)(\s*=\s*)\S+/gi, '$1$2******');
@@ -7275,6 +8320,14 @@ export interface DiagnosticInput {
   tailscaleOutbounds?: string[];
   /** Tor/Psiphon location outbounds: name/type/country/state only. */
   locationOutbounds?: string[];
+  /** Security summary (1.2.14): counts/booleans only, never the TOTP
+   *  secret or full blocked/customer IPs. */
+  security?: {
+    totpEnabled: boolean;
+    blockedIpCount: number;
+    planCount: number;
+    deviceOverLimitCount: number;
+  };
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
 }
@@ -7436,6 +8489,13 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   }
   if (input.locationOutbounds?.length) {
     lines.push(`Location outbounds (Tor/Psiphon, TCP only): ${input.locationOutbounds.join(', ')}`);
+  }
+  if (input.security) {
+    lines.push(
+      fa
+        ? `امنیت: احراز دومرحله‌ای=${input.security.totpEnabled ? L.yes : L.no}، IP مسدود ورود=${input.security.blockedIpCount}، پلن ذخیره‌شده=${input.security.planCount}، کاربر بالاتر از سقف دستگاه (فقط هشدار)=${input.security.deviceOverLimitCount}`
+        : `Security: two-factor=${input.security.totpEnabled ? L.yes : L.no}, blocked login IPs=${input.security.blockedIpCount}, saved plans=${input.security.planCount}, users over device limit (warning only)=${input.security.deviceOverLimitCount}`,
+    );
   }
   lines.push('');
   lines.push(`-- ${L.processes} --`);

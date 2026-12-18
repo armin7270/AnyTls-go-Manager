@@ -1,5 +1,61 @@
 # Changelog — تغییرات
 
+## 1.2.14 — 2026-12-18
+
+- **Admin two-factor (TOTP, RFC 6238)**: enable in Settings → Login
+  security with the current password; the secret is shown exactly
+  once (QR + manual entry) and only stored after a confirming
+  six-digit code. Sign-in then asks for the code after the password
+  (missing code is not counted as a failure; wrong/replayed codes
+  are; ±1 step window, replay protection via last used step).
+  Disabling needs password + a fresh code and closes other sessions.
+  Recovery with server access: `tip-ui totp-remove` (menu option 31)
+  removes TOTP and clears login blocks, never printing the secret.
+  The secret never appears in settings/status APIs, logs (redacted,
+  including `otpauth://` URLs), audit or the diagnostic report; the
+  full panel backup keeps it so a restore keeps 2FA. Verified against
+  the RFC 6238 Appendix B vectors in unit tests.
+- **Login guard**: 5 failed sign-ins from one IP within 15 minutes
+  block it temporarily (15 min, doubling per repeat block, 24 h cap;
+  persisted across restarts; even correct credentials get 429 with
+  `retryAfterSec` while blocked). A successful sign-in clears the
+  IP. Settings lists recent failures/blocks and unblocks with the
+  current password; audit records masked IPs only.
+- **Per-user device limit** (`deviceLimit`, 0 = unlimited, max 100)
+  in the user/profile form, bulk create, user card badge and the
+  token API view. Honest mechanism: the panel has no exact
+  per-connection device identity for most engines, so it counts
+  distinct client IPs seen in the last 24 h from real signals it
+  already has — subscription fetches and WireGuard/AmneziaWG peer
+  endpoints — across the whole profile. Over-limit is warning-only
+  (red badge, masked IPs, one audit warning per profile per day);
+  nothing is cut off or hard-locked, and the UI states the NAT /
+  shared-IP / mobile-IP-churn limitation in FA/EN.
+- **Saved plans + user CSV**: a new Plans & CSV section stores named
+  plans (traffic cap, duration, device limit, user group; max 50,
+  unique names) and applies them to selected users or a whole group
+  with a before→after preview first (expiry restarts at apply time,
+  unless a first-use clock has not started; an empty plan group
+  clears the user's group). CSV export is secret-free (no passwords,
+  subscription tokens or keys; UTF-8 BOM for Excel) and CSV import
+  validates every row with per-row errors, a preview step, duplicate
+  and existing-remark rejection, port checks, a 200-row/256 KB cap,
+  and outright rejection of secret columns — imported users always
+  get fresh generated credentials.
+- Migration `1.2.14-security-plans` is inert: TOTP off, no blocks,
+  no plans, device limits unlimited; existing configs, sessions and
+  processes are untouched. Also fixed a pre-existing quoting bug in
+  `bin/tip-ui`'s `cfg_node` (`':'` inside the single-quoted node
+  script broke every menu config operation) and bumped the menu
+  version to 1.2.14.
+- Locally verified: 208 unit tests (13 new), isolated end-to-end
+  smoke (50 checks: TOTP enable/login/replay/disable, login-guard
+  block/unblock, device counting, plan preview/apply, CSV
+  export/import, audit/diagnostics secret-free), `tip-ui totp-remove`
+  on isolated data, mobile FA dark/light screenshots with zero
+  horizontal overflow. Real server/phone/Iran-network testing is
+  still pending; nothing was pushed or installed on Armin's server.
+
 ## 1.2.13 — 2026-12-18
 
 - **Tor/Psiphon location outbounds**: new `tor` and `psiphon` outbound

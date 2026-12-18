@@ -88,8 +88,8 @@ function awgParams(overrides: Partial<LinkParams> = {}): LinkParams {
   };
 }
 
-test('1.2.13 version, constants, defaults carry no key/params (migration inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.13');
+test('1.2.14 version, constants, defaults carry no key/params (migration inert)', () => {
+  assert.equal(PANEL_VERSION, '1.2.14');
   assert.equal(AWG_INTERFACE, 'tipawg0');
   assert.equal(AWG_INBOUND_ID, 'amneziawg-tipawg0');
   assert.equal(AWG_DEFAULT_PORT, 51821);
