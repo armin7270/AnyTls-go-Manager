@@ -77,14 +77,14 @@ test('locationTwin marker survives backup normalization', () => {
   assert.equal(checked.value.configs[0].outboundId, 'ob-tor-de');
 });
 
-test('many locations at once: subscription carries every Tor/Psiphon entry (1.2.23)', () => {
+test('many locations at once: subscription carries every Tor/Psiphon entry (1.2.24)', () => {
   const labels = ['Direct','Tor DE','Tor US','Tor NL','Tor FR','Psiphon US','Psiphon DE','Psiphon NL','Psiphon GB'];
   const full: any = generateHiddifySingBoxMulti(labels.map((l, i) => trojan(21000 + i * 100, l)));
   const selector = full.outbounds.find((o: any) => o.type === 'selector');
   for (const l of labels) assert.ok(selector.outbounds.some((t: string) => t.includes(l)), l);
 });
 
-test('no location count cap: 40 Tor/Psiphon locations all get ports (1.2.23)', async () => {
+test('no location count cap: 40 Tor/Psiphon locations all get ports (1.2.24)', async () => {
   const { allocateLocationPorts } = await import('../server/core.ts');
   const outs: any[] = Array.from({ length: 40 }, (_, i) => ({
     id: `ob-${i}`, name: `L${i}`, type: i % 2 ? 'psiphon' : 'tor', enabled: true, country: 'DE',
