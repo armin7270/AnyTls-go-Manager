@@ -1532,7 +1532,7 @@ function ConfigFormModal({
   const [outboundId, setOutboundId] = useState(editing?.outboundId ?? '');
   const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
   const [outboundDefaultId, setOutboundDefaultId] = useState('direct');
-  const [locationRotationId, setLocationRotationId] = useState('');
+  const [locationRotationIds, setLocationRotationIds] = useState<string[]>([]);
   useEffect(() => {
     let alive = true;
     void api.getOutbounds().then((view) => {
@@ -1541,8 +1541,9 @@ function ConfigFormModal({
       setOutboundOptions(enabled);
       setOutboundDefaultId(view.defaultOutboundId);
       if (!editing) {
-        const firstLocation = enabled.find((o) => o.type === 'tor' || o.type === 'psiphon');
-        if (firstLocation) setLocationRotationId(firstLocation.id);
+        // All added Tor/Psiphon locations selected by default (1.2.23),
+        // no count limit; admin can untick any.
+        setLocationRotationIds(enabled.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => o.id));
       }
     }).catch(() => {});
     return () => { alive = false; };
@@ -1636,7 +1637,7 @@ function ConfigFormModal({
         }),
       sharedInboundId: !editing && joinTarget ? joinTarget.id : undefined,
       outboundId: joinTarget ? joinTarget.outboundId || '' : outboundId,
-      locationRotationOutboundId: !editing && !joinTarget && locationRotationId ? locationRotationId : undefined,
+      locationRotationOutboundIds: !editing && !joinTarget && locationRotationIds.length ? locationRotationIds : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1923,19 +1924,23 @@ function ConfigFormModal({
         </Field>
         {!editing && outboundOptions.some((o) => o.type === 'tor' || o.type === 'psiphon') && (
           <Field label={t('locationRotation')}>
-            <select
-              className="input"
-              value={locationRotationId}
-              disabled={Boolean(joinTarget)}
-              onChange={(e) => setLocationRotationId(e.target.value)}
-            >
-              <option value="">{t('locationRotationOff')}</option>
-              {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.name}{o.country ? ` · ${countryLabel(o.country, lang)}` : ''} · {o.type === 'tor' ? 'Tor' : 'Psiphon'}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap gap-1.5">
+              {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => {
+                const checked = locationRotationIds.includes(o.id);
+                return (
+                  <label key={o.id} className={`badge cursor-pointer ${checked ? 'badge-blue' : ''}`} style={{ padding: '0.45rem 0.7rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={Boolean(joinTarget)}
+                      onChange={(e) => setLocationRotationIds((prev) => e.target.checked ? [...prev, o.id] : prev.filter((x) => x !== o.id))}
+                      style={{ width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' }}
+                    />
+                    {o.name}{o.country ? ` · ${countryLabel(o.country, lang)}` : ''} · {o.type === 'tor' ? 'Tor' : 'Psiphon'}
+                  </label>
+                );
+              })}
+            </div>
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('locationRotationHint')}</span>
           </Field>
         )}
@@ -4598,6 +4603,7 @@ function ProfileCard({
 }) {
   const { t, lang } = useUi();
   const primary = profile.primary;
+  const [expanded, setExpanded] = useState(false);
   return (
     <article className={`card profile-card flex flex-col gap-2.5 ${selected ? 'card-selected' : ''}`}>
       <div className="flex items-start gap-3">
@@ -4667,11 +4673,22 @@ function ProfileCard({
         </p>
       </div>
 
+      <button
+        type="button"
+        className="btn btn-sm w-full"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        {expanded ? t('hideProfileConfigs') : t('showProfileConfigs', { count: formatNumber(profile.members.length, lang) })}
+        <span aria-hidden="true" style={{ display: 'inline-block', transform: expanded ? 'rotate(180deg)' : undefined, transition: 'transform 150ms' }}>▾</span>
+      </button>
+      {expanded && (
       <div className="protocol-list">
         {profile.members.map((config) => (
           <ProtocolRow key={config.id} config={config} actions={actions} />
         ))}
       </div>
+      )}
 
       {profile.members.filter((m) => protocolOf(m) === 'vless').length < 3 && (
         <button
