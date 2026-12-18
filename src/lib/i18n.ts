@@ -445,7 +445,7 @@ const fa = {
   sniHint: 'بدون SNI تمیز، TipClient به گواهی خودامضای AnyTLS وصل نمی‌شود. یکی از پیش‌فرض‌ها را انتخاب کنید یا دامنه تمیز خودتان را بنویسید.',
   sniPresets: 'پیش‌فرض‌ها',
   sniScan: 'اسکن SNI',
-  sniScanHint: 'اسکن دوطرفه: سرور هلند دست‌دادن TLS و گواهی را می‌سنجد و مرورگر شما رسیدن‌پذیری از اینترنت خودتان را در همین لحظه. اما رسیدن به خود دامنه سنجیده می‌شود، نه دقیقاً ترکیب SNI با IP سرور هلند در مسیر AnyTLS؛ نتیجه به اپراتور و ساعت بستگی دارد و ممکن است خطا داشته باشد. برای همین چرخش چند SNI و تست نهایی در TipClient لازم است.',
+  sniScanHint: 'اسکن دوطرفه: سرور خودت دست‌دادن TLS و گواهی را می‌سنجد و مرورگر شما رسیدن‌پذیری از اینترنت خودتان را در همین لحظه. اما رسیدن به خود دامنه سنجیده می‌شود، نه دقیقاً ترکیب SNI با IP سرور خودت در مسیر AnyTLS؛ نتیجه به اپراتور و ساعت بستگی دارد و ممکن است خطا داشته باشد. برای همین چرخش چند SNI و تست نهایی در TipClient لازم است.',
   sniScanQueued: 'در صف',
   sniScanTesting: 'در حال تست…',
   sniScanPass: 'قبول',
@@ -723,12 +723,12 @@ const fa = {
   antiLeakNote: 'لینک AnyTLS به‌تنهایی DNS و مسیریابی را کنترل نمی‌کند و TipClient هم DNS/مسیریابی کانفیگ JSON را از تنظیمات خودش می‌سازد؛ پس اشتراک تازه را وارد کنید و تنظیم‌های زیر را دقیق در TipClient اعمال کنید.',
   recommendedFormat: 'اشتراک برای TipClient',
   addToTipClient: 'افزودن به TipClient',
-  tipClientStep1: 'با دکمه «افزودن به TipClient» اشتراک sing-box را اضافه کنید و سرور هلند را انتخاب کنید؛ اگر خطای Unsupported scheme دیدید، کانفیگ sing-box را کپی و دستی وارد کنید.',
+  tipClientStep1: 'با دکمه «افزودن به TipClient» اشتراک sing-box را اضافه کنید و سرور خودت را انتخاب کن؛ اگر خطای Unsupported scheme دیدید، کانفیگ sing-box را کپی و دستی وارد کنید.',
   tipClientStep2: 'در TipClient: ‏Settings ← Inbound ← Service mode = VPN؛ حالت Proxy یا System proxy تونل کامل نیست.',
   tipClientStep3: 'Settings ← Routing ← Region = Other (سایر)؛ قانون Sites in Iran، ‏App-based routing، ‏Android services و Ads and malware خاموش و Bypass LAN روشن باشد.',
   tipClientStep4: 'Resolve destination خاموش و IPv6 = Off (IPv4 only)؛ Private DNS اندروید هم خاموش/خودکار باشد.',
   tipClientStep5: 'Settings ← DNS: ‏Remote DNS روی tcp://8.8.8.8، ‏domain strategy روی IPv4 only و Turn on fake DNS خاموش.',
-  tipClientStep6: 'اگر تبلیغ گیر کرد قانون Protocol = QUIC با Outbound = Block بسازید؛ بعد قطع/وصل و تست نشت IP/DNS: فقط هلند باید دیده شود.',
+  tipClientStep6: 'اگر تبلیغ گیر کرد قانون Protocol = QUIC با Outbound = Block بسازید؛ بعد قطع/وصل و تست نشت IP/DNS: فقط سرور خودت باید دیده شود.',
 
 
   // Security: TOTP + login guard (1.2.14)
@@ -1241,7 +1241,7 @@ const en: Record<I18nKey, string> = {
   sniHint: 'Without a clean SNI, TipClient cannot connect to the self-signed AnyTLS certificate. Pick a preset or enter your own clean domain.',
   sniPresets: 'Presets',
   sniScan: 'Scan SNI',
-  sniScanHint: 'Two-sided scan: the Netherlands server checks the TLS handshake and certificate, and your browser checks reachability from your own network right now. But it measures reaching the domain itself, not exactly the SNI combined with the Netherlands server IP on the AnyTLS path; results depend on operator and time of day and can be wrong. That is why rotating several SNIs and a final TipClient test are needed.',
+  sniScanHint: 'Two-sided scan: your own server checks the TLS handshake and certificate, and your browser checks reachability from your own network right now. But it measures reaching the domain itself, not exactly the SNI combined with your own server IP on the AnyTLS path; results depend on operator and time of day and can be wrong. That is why rotating several SNIs and a final TipClient test are needed.',
   sniScanQueued: 'Queued',
   sniScanTesting: 'Testing…',
   sniScanPass: 'Pass',
@@ -1512,12 +1512,12 @@ const en: Record<I18nKey, string> = {
   antiLeakNote: 'An AnyTLS link alone does not control DNS or routing, and TipClient builds DNS/routing from its own settings; import the new subscription and apply these exact TipClient settings.',
   recommendedFormat: 'Subscription for TipClient',
   addToTipClient: 'Add to TipClient',
-  tipClientStep1: 'Use "Add to TipClient" to import the sing-box subscription and select the Netherlands server; if you get Unsupported scheme, copy the sing-box config and import it manually.',
+  tipClientStep1: 'Use "Add to TipClient" to import the sing-box subscription and select your own server; if you get Unsupported scheme, copy the sing-box config and import it manually.',
   tipClientStep2: 'In TipClient: Settings > Inbound > Service mode = VPN; Proxy or System proxy mode is not a full tunnel.',
   tipClientStep3: 'Settings > Routing > Region = Other; Sites in Iran, App-based routing, Android services and Ads and malware off, Bypass LAN on.',
   tipClientStep4: 'Resolve destination off and IPv6 = Off (IPv4 only); Android Private DNS off/automatic too.',
   tipClientStep5: 'Settings > DNS: Remote DNS tcp://8.8.8.8, domain strategy IPv4 only, Turn on fake DNS off.',
-  tipClientStep6: 'If ads stall, add a Protocol = QUIC rule with Outbound = Block; then reconnect and run an IP/DNS leak test: only Netherlands should appear.',
+  tipClientStep6: 'If ads stall, add a Protocol = QUIC rule with Outbound = Block; then reconnect and run an IP/DNS leak test: only your own server should appear.',
 
 
   // Security: TOTP + login guard (1.2.14)
