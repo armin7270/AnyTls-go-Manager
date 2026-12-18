@@ -66,6 +66,7 @@ import {
   parseNftCountersByKey,
   counterDelta,
   validateBackup,
+  sanitizeRestoredServerIdentity,
   isValidHost,
   redactLogText,
   filterLogEntries,
@@ -7612,6 +7613,11 @@ async function startServer() {
     }
     const previousPanelPort = appData.panelPort;
     const currentAuth = getSession(req);
+    // Migration guard (1.2.19): a backup restored on a new server must
+    // not keep the old box's IP or claim its SSL certificate is active
+    // here. Detect this server's public IP fresh, then sanitize.
+    await detectServerIp().catch(() => {});
+    const identity = sanitizeRestoredServerIdentity(imported, cachedServerIp);
     appData = imported;
     appDataRef.current = appData;
     normalizeData(appData);
@@ -7622,6 +7628,7 @@ async function startServer() {
     if (currentAuth) invalidateOtherSessions(currentAuth.token);
 
     cachedServerIp = appData.serverIp && appData.serverIp !== '127.0.0.1' ? appData.serverIp : cachedServerIp;
+    if (identity.sslDowngraded) scheduleSslAutoVerify();
     await syncAllAnyTlsProcesses();
     syncTrafficCounters().catch(() => {});
 
@@ -7629,9 +7636,12 @@ async function startServer() {
       success: true,
       configsCount: appData.configs.length,
       message:
-        imported.panelPort !== previousPanelPort
+        (imported.panelPort !== previousPanelPort
           ? `Backup imported. Panel port in backup is ${imported.panelPort}; restart the panel to apply it.`
-          : 'Backup imported successfully.',
+          : 'Backup imported successfully.') +
+        (identity.sslDowngraded
+          ? ' SSL was set to pending: point the domain DNS to this server, then Check status or re-issue SSL.'
+          : ''),
     });
   });
 
