@@ -1,7 +1,7 @@
 // AmneziaWG kernel interface (1.2.12): obfuscation parameter generation
 // and validation, inert migration defaults, unique tunnel IP allocation
 // separate from WireGuard, exact per-peer counting, server/client .conf
-// with Jc/Jmin/Jmax/S1/S2/H1-H4, unified TipClient subscription endpoint
+// with Jc/Jmin/Jmax/S1/S2/H1-H4, unified TipPro subscription endpoint
 // type "awg" with string obfuscation values, honest Clash omission,
 // backup healing and secret masking.
 import { test } from 'node:test';
@@ -89,7 +89,7 @@ function awgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.15 version, constants, defaults carry no key/params (migration inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.23');
+  assert.equal(PANEL_VERSION, '1.2.24');
   assert.equal(AWG_INTERFACE, 'tipawg0');
   assert.equal(AWG_INBOUND_ID, 'amneziawg-tipawg0');
   assert.equal(AWG_DEFAULT_PORT, 51821);
@@ -261,7 +261,7 @@ test('client .conf carries all params; direct link is the .conf; list omits it',
   assert.deepEqual(directLinksFor(awgParams()), []);
 });
 
-test('TipClient subscription: awg endpoint with string obfuscation values', () => {
+test('TipPro subscription: awg endpoint with string obfuscation values', () => {
   const anytls: LinkParams = {
     host: '203.0.113.10', protocol: 'anytls', port: 8443,
     password: 'secret-anytls', remark: 'ali', sni: 'cloudflare.com',
