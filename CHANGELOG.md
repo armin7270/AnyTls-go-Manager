@@ -1,5 +1,13 @@
 # Changelog — تغییرات
 
+## 1.2.17 — 2026-12-18
+
+- **Panel version alignment fix**: `PANEL_VERSION` in
+  `server/core.ts` was left at 1.2.15 while `package.json` moved
+  to 1.2.16, so a correctly updated panel kept reporting itself
+  as 1.2.15 in the UI, API and diagnostic report. Both are now
+  1.2.17 and a regression test fails if they ever diverge again.
+
 ## 1.2.16 — 2026-12-18
 
 - **Location exits always run (real-server report 1.2.15)**: an
