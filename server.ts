@@ -518,7 +518,7 @@ function normalizeData(data: AppData): boolean {
     }
     if (cfg.protocol === 'anytls' && (typeof cfg.sni !== 'string' || effectiveSni(cfg.sni) !== cfg.sni)) {
       // 1.0.2 migration: legacy configs without a clean SNI could never
-      // connect in TipClient (self-signed cert). Give them the clean default;
+      // connect in TipPro (self-signed cert). Give them the clean default;
       // password/port/subscription token stay untouched and the running
       // process needs no restart (SNI/insecure are client-side link data).
       const before = typeof cfg.sni === 'string' ? cfg.sni : '';
@@ -560,7 +560,7 @@ function normalizeData(data: AppData): boolean {
     if (cfg.protocol === 'hysteria2' && !cfg.obfsPassword && !(d.migrations || []).includes('1.1.4-salamander')) {
       cfg.obfsPassword = crypto.randomBytes(18).toString('base64url');
       changed = true;
-      console.warn(`[Panel] Migration 1.1.4: Salamander obfs enabled for Hysteria2 config "${cfg.remark}"; refresh the subscription in TipClient.`);
+      console.warn(`[Panel] Migration 1.1.4: Salamander obfs enabled for Hysteria2 config "${cfg.remark}"; refresh the subscription in TipPro.`);
       addAudit(data, 'config.hy2-salamander-migrated', `${cfg.remark} port ${cfg.port} obfs=salamander`);
     }
     if (cfg.protocol === 'ssh') {
@@ -2221,7 +2221,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     info.status = 'failed';
     info.error =
       config.port === 443 && (appData.ssl?.domain || detectManagedProxyDomain())
-        ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in TipClient. The panel did not kill any process.'
+        ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in TipPro. The panel did not kill any process.'
         : (() => {
             const occ = findPortOccupant(config.port, isUdpProtocol(protocol));
             const who = occ ? ` Held by ${occ.name} (PID ${occ.pid}), which is not a panel core.` : '';
@@ -4532,7 +4532,7 @@ async function startServer() {
    * https://<own-domain>/... from the server itself; on VPS networks
    * without NAT hairpin that never answers even though the site is
    * perfectly reachable from outside, so SSL stayed "pending" forever
-   * and the TipClient share link fell back to the panel origin. Probe
+   * and the TipPro share link fell back to the panel origin. Probe
    * 127.0.0.1 with SNI + Host instead and validate the presented
    * certificate ourselves (SAN covers the domain, not expired).
    */
@@ -5939,6 +5939,8 @@ async function startServer() {
     const page = `${origin}/sub/${cfg.subToken}`;
     return {
       page,
+      tipPro: `${origin}/api/sub/${cfg.subToken}/tippro`,
+      // Legacy alias kept for compatibility with existing integrations.
       tipClient: `${origin}/api/sub/${cfg.subToken}/tipclient`,
       // Legacy alias kept for compatibility with existing integrations.
       hiddify: `${origin}/api/sub/${cfg.subToken}/hiddify`,
@@ -7327,10 +7329,10 @@ async function startServer() {
       res.send([...ownLinks, ...extra].join('\n') + '\n');
       return;
     }
-    if (format === 'tipclient' || format === 'hiddify' || format === 'singbox') {
+    if (format === 'tippro' || format === 'tipclient' || format === 'hiddify' || format === 'singbox') {
       setSubHeaders();
       res.json(
-        format === 'tipclient' || format === 'hiddify'
+        format === 'tippro' || format === 'tipclient' || format === 'hiddify'
           ? generateHiddifySingBoxMulti(paramsList, { extraOutbounds: externalOutbounds })
           : generateSingBoxFullMulti(paramsList, { extraOutbounds: externalOutbounds }),
       );
@@ -7347,7 +7349,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'wireguard', 'wireguard-conf', 'amneziawg', 'amneziawg-conf', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'wireguard', 'wireguard-conf', 'amneziawg', 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -7444,6 +7446,7 @@ async function startServer() {
         };
       }),
       formats: {
+        tipPro: `/api/sub/${cfg.subToken}/tippro`,
         tipClient: `/api/sub/${cfg.subToken}/tipclient`,
         hiddify: `/api/sub/${cfg.subToken}/hiddify`,
         anytls: `/api/sub/${cfg.subToken}/anytls`,
@@ -7461,7 +7464,7 @@ async function startServer() {
         clash: `/api/sub/${cfg.subToken}/clash`,
       },
       antiLeakNote:
-        'The TipClient subscription returns a full sing-box JSON config with every protocol of this user side by side (some TipClient builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
+        'The TipPro subscription returns a full sing-box JSON config with every protocol of this user side by side (some TipPro builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',
     });
   };
   app.get('/api/sub/:token/:format', handleSubscription);
