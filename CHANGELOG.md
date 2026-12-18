@@ -1,5 +1,17 @@
 # Changelog — تغییرات
 
+## 1.2.21 — 2026-12-18
+
+- **Tor control port no longer steals config ports**: SOCKS 19000-19499,
+  control +500 (19500-19999), all inside the reserved sidecar range;
+  the old +1000 landed Tor's control port on 20000 (the AnyTLS port,
+  live diagnostic 1.2.20). Config ports 19000-19999 are now rejected,
+  and the panel's own tor/psiphon sidecars are recognised as ours.
+- **Psiphon region always servable**: only regions Psiphon really has
+  servers in are selectable; stored/entered regions without servers
+  (e.g. FI) migrate automatically to the nearest available region
+  (FI -> SE, unknown -> NL) instead of hanging in "starting" forever.
+
 ## 1.2.20 — 2026-12-18
 
 - **Psiphon no longer exits every ~5 minutes**: the core's default
