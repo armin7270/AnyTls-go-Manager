@@ -135,14 +135,14 @@ export function effectiveSni(sni?: string | null): string {
     : DEFAULT_SNI;
 }
 
-/** Hiddify deep link for a single direct AnyTLS link: no server fetch,
+/** TipClient deep link for a single direct AnyTLS link: no server fetch,
  *  so it works even when the phone cannot reach the panel port. The link
- *  already ends with #remark, which Hiddify uses as the profile name. */
+ *  already ends with #remark, which TipClient uses as the profile name. */
 export function hiddifyDirectImportLink(directLink: string): string {
   return `hiddify://import/${directLink}`;
 }
 
-/** Hiddify deep link for the updatable subscription. Hiddify must fetch
+/** TipClient deep link for the updatable subscription. TipClient must fetch
  *  this URL from the phone, so it only works when the panel address is
  *  reachable from the phone network (domain + HTTPS recommended). */
 export function hiddifySubscriptionImportLink(origin: string, subToken: string, remark: string): string {
@@ -237,8 +237,8 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
  * Full anti-leak sing-box config (>= 1.12). Mirrors server/core.ts
  * generateSingBoxFull: remote DNS inside the tunnel, FakeIP for A/AAAA,
  * final route = proxy, no direct-Iran rule, IPv6 honestly off.
- * Hiddify only takes outbounds from this JSON; its DNS/routing come from
- * Hiddify's own settings (see the in-panel guide).
+ * TipClient only takes outbounds from this JSON; its DNS/routing come from
+ * TipClient's own settings (see the in-panel guide).
  */
 export function generateSingBoxJson(config: AnyTlsConfig, host: string): string {
   const cleanHost = (host || '127.0.0.1').trim();

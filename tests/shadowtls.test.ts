@@ -16,7 +16,7 @@ const params: LinkParams = {
 };
 
 test('1.2.2 shadowtls identity and input', () => {
-  assert.equal(PANEL_VERSION, '1.2.9');
+  assert.equal(PANEL_VERSION, '1.2.10');
   assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
   assert.equal(isSingBoxProtocol('shadowtls'), true);
   assert.equal(isUdpProtocol('shadowtls'), false);
@@ -40,10 +40,10 @@ test('1.2.2 shadowtls server config: v3 strict, detour to loopback SS2022', () =
   assert.equal(cfg.inbounds[0].handshake.server, 'www.microsoft.com');
   assert.equal(cfg.inbounds[0].detour, 'shadowtls-ss-in');
   assert.equal(cfg.inbounds[1].listen, '127.0.0.1');
-  assert.equal(cfg.inbounds[1].method, 'chacha20-ietf-poly1305'); // 1.2.8: chacha (not xchacha/SS2022), Hiddify-faithful
+  assert.equal(cfg.inbounds[1].method, 'chacha20-ietf-poly1305'); // 1.2.8: chacha (not xchacha/SS2022), TipClient-faithful
 });
 
-test('1.2.2 shadowtls outputs: link, sing-box pair, Hiddify selector, Mihomo plugin', () => {
+test('1.2.2 shadowtls outputs: link, sing-box pair, TipClient selector, Mihomo plugin', () => {
   const link = generateShadowTlsLink(params);
   assert.match(link, /^shadowtls:\/\//);
   assert.match(link, /version=3/);

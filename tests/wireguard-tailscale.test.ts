@@ -1,6 +1,6 @@
 // WireGuard kernel interface + Tailscale endpoint (1.2.7): keypair and
 // client/server config generation, unique tunnel IP allocation, exact
-// per-peer traffic counting, unified Hiddify subscription endpoint,
+// per-peer traffic counting, unified TipClient subscription endpoint,
 // link/.conf/QR payload, write-only Tailscale auth key masking,
 // Headscale/exit-node validation, safe migration and backup healing.
 import { test } from 'node:test';
@@ -99,7 +99,7 @@ function wgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.9 version, defaults carry no server key (migration is inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.9');
+  assert.equal(PANEL_VERSION, '1.2.10');
   assert.equal(WG_INTERFACE, 'tipwg0');
   const d = defaultWireGuardSettings();
   assert.equal(d.port, 51820);
@@ -297,7 +297,7 @@ test('per-peer counting: exact rx+tx delta, reset-safe, first-use + cap', () => 
   assert.equal(isExpired(capped, now), true);
 });
 
-test('client outputs: link, .conf (QR payload), Hiddify endpoint, Clash', () => {
+test('client outputs: link, .conf (QR payload), TipClient endpoint, Clash', () => {
   const params = wgParams();
   const link = generateWireGuardLink(params);
   assert.ok(link.startsWith('wireguard://'));
@@ -325,7 +325,7 @@ test('client outputs: link, .conf (QR payload), Hiddify endpoint, Clash', () => 
   assert.ok(conf.includes('AllowedIPs = 0.0.0.0/0'));
   assert.ok(conf.includes('PersistentKeepalive = 25'));
 
-  // Unified Hiddify profile: AnyTLS stays selector default, WireGuard
+  // Unified TipClient profile: AnyTLS stays selector default, WireGuard
   // joins as an endpoint (never in outbounds[]).
   const anytls: LinkParams = {
     host: '203.0.113.10', protocol: 'anytls', port: 8443,

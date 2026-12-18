@@ -53,7 +53,7 @@ const tuicParams: LinkParams = {
 };
 
 test('1.2.1 tuic: protocol identity, UDP, sing-box, TLS source, rank after AnyTLS', () => {
-  assert.equal(PANEL_VERSION, '1.2.9');
+  assert.equal(PANEL_VERSION, '1.2.10');
   assert.equal(normalizeProtocol('tuic'), 'tuic');
   assert.equal(isSingBoxProtocol('tuic'), true);
   assert.equal(isUdpProtocol('tuic'), true);
@@ -131,7 +131,7 @@ test('1.2.1 tuic sing-box server config: own inbound, uuid+password, bbr, alpn h
   assert.equal(inbound.tls.certificate_path, '/tmp/cert.pem');
 });
 
-test('1.2.1 tuic outputs: sing-box outbound, Hiddify selector keeps AnyTLS default, Mihomo', () => {
+test('1.2.1 tuic outputs: sing-box outbound, TipClient selector keeps AnyTLS default, Mihomo', () => {
   const [out] = singBoxOutbounds(tuicParams) as any[];
   assert.equal(out.type, 'tuic');
   assert.equal(out.uuid, UUID);

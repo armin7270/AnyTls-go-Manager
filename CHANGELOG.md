@@ -1,5 +1,17 @@
 # Changelog — تغییرات
 
+## 1.2.10 — 2026-12-18
+
+- **TipClient branding**: every customer-facing text, button and guide
+  in the panel, subscription page, diagnostic report and `tip-ui`
+  menu now says **TipClient** («اشتراک برای TipClient» /
+  "Subscription for TipClient", «افزودن به TipClient»), and the
+  subscription-page app card downloads TipClient from
+  `armin7270/TipClient` releases. Technical compatibility is
+  unchanged: the subscription format, deep-link scheme and legacy
+  format path keep working exactly as before, and a `tipclient`
+  format alias (plus `tipClient` link field) was added alongside.
+
 ## 1.2.9 — 2026-12-18
 
 - **SSL 443 warning root fix**: after an update, Caddy reloads and a

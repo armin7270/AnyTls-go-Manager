@@ -280,7 +280,7 @@ test('generateAnyTlsLink encodes password/remark and includes sni+insecure', () 
 
 test('generateAnyTlsLink always emits sni+insecure=1, brackets IPv6', () => {
   // Legacy row without SNI/insecure: defaults must still produce a link
-  // Hiddify can connect with (self-signed cert).
+  // TipClient can connect with (self-signed cert).
   const link = generateAnyTlsLink({ host: '2001:db8::1', port: 443, password: 'abcdefgh', remark: 'A' });
   assert.equal(link, `anytls://abcdefgh@[2001:db8::1]:443?sni=${DEFAULT_SNI}&insecure=1#A`);
   const off = generateAnyTlsLink({ ...linkParams, insecure: false });
@@ -585,18 +585,18 @@ test('buildDiagnosticReport is honest about unavailable data and carries checkli
   assert.match(report, /method=unavailable/);
   assert.match(report, /nft missing/);
   assert.match(report, /timeout/);
-  assert.match(report, /Hiddify/);
+  assert.match(report, /TipClient/);
   assert.ok(!report.includes('password='));
 });
 
 
 test('hiddify primary import is the sing-box subscription, not an anytls:// link', () => {
-  // Regression: Hiddify builds without anytls:// URI parsing fail with
+  // Regression: TipClient builds without anytls:// URI parsing fail with
   // "Unsupported scheme 'anytls'"; the subscription endpoint serves a
-  // full sing-box JSON config instead (official Hiddify docs).
+  // full sing-box JSON config instead (official TipClient docs).
   const sub = hiddifySubscriptionImportLink('https://vpn.example.com', 'tok123', 'User 01');
   assert.equal(sub, 'hiddify://import/https://vpn.example.com/api/sub/tok123/hiddify#User%2001');
-  assert.ok(!sub.includes('anytls://'), 'primary Hiddify import must not embed an anytls:// link');
+  assert.ok(!sub.includes('anytls://'), 'primary TipClient import must not embed an anytls:// link');
   const full = generateSingBoxFull(linkParams) as any;
   assert.ok(full.outbounds.some((o: any) => o.type === 'anytls'));
   assert.equal(full.route.final, 'proxy');
@@ -724,7 +724,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.2.9');
+  assert.equal(PANEL_VERSION, '1.2.10');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -991,7 +991,7 @@ test('SSL reserved ports block AnyTLS configs on 80/443/httpsPort with migration
   assert.deepEqual(conflicts, [{ remark: 'khodam.mobile', port: 443 }]);
   const msg = sslPortConflictMessage(conflicts);
   assert.match(msg, /8443/);
-  assert.match(msg, /Hiddify/);
+  assert.match(msg, /TipClient/);
   assert.match(msg, /no process was killed/);
 });
 
@@ -1094,7 +1094,7 @@ test('normalizeSslState keeps acme-ip IP domain, ACME methods listed', () => {
   assert.deepEqual(ACME_METHODS.map((m) => m.id), ['caddy', 'cloudflare', 'certbot', 'acme-ip']);
 });
 
-// --- 1.0.9: Hiddify dns-bootstrap root fix, live SSL steps, cert info ---
+// --- 1.0.9: TipClient dns-bootstrap root fix, live SSL steps, cert info ---
 import {
   generateHiddifySingBox,
   createSslJob,
@@ -1110,7 +1110,7 @@ test('hiddify subscription has no dangling dns-bootstrap reference (regression)'
     sni: 'www.amazon.com', sniList: ['www.amazon.com', 'cloudflare.com', 'zoom.us'],
   } as any;
   const hiddify: any = generateHiddifySingBox(params);
-  // Simulate Hiddify's parser: keep only outbounds, drop dns/route.
+  // Simulate TipClient's parser: keep only outbounds, drop dns/route.
   const kept = { outbounds: hiddify.outbounds };
   const text = JSON.stringify(kept);
   assert.ok(!text.includes('dns-bootstrap'), 'outbounds must not reference dropped dns server');

@@ -459,7 +459,7 @@ function Switch({
 }
 
 /** Required clean SNI with the original upstream presets. No off switch:
- *  without SNI the self-signed AnyTLS cert never connects in Hiddify. */
+ *  without SNI the self-signed AnyTLS cert never connects in TipClient. */
 function SniField({
   sni,
   setSni,
@@ -2269,7 +2269,7 @@ function QrShareModal({
           )}
           <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}>
             <Share2 size={16} />
-            {t('addToHiddify')}
+            {t('addToTipClient')}
           </a>
           <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
             {t('directAddHint')}
@@ -2302,7 +2302,7 @@ function QrShareModal({
               href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}
             >
               <Share2 size={15} />
-              {t('addSubscriptionToHiddify')}
+              {t('addSubscriptionToTipClient')}
             </a>
             <button type="button" className="btn btn-sm btn-danger flex-1" onClick={rotate}>
               <RotateCcw size={15} />
@@ -5586,7 +5586,7 @@ function LiveLogsSection() {
 
 function AntiLeakGuide() {
   const { t } = useUi();
-  const steps = ['hiddifyStep1', 'hiddifyStep2', 'hiddifyStep3', 'hiddifyStep4', 'hiddifyStep5', 'hiddifyStep6'] as const;
+  const steps = ['tipClientStep1', 'tipClientStep2', 'tipClientStep3', 'tipClientStep4', 'tipClientStep5', 'tipClientStep6'] as const;
   return (
     <div className="w-full rounded-xl p-3 text-start" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
       <p className="font-bold text-sm flex items-center gap-2">
@@ -5659,7 +5659,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.9';
+    : 'v1.2.10';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -6631,16 +6631,16 @@ function SubPage({ token }: { token: string }) {
 
   const apps: Array<{
     name: string;
-    stepsKey: 'appHiddifySteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
+    stepsKey: 'appTipClientSteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
     download: string;
     copyLabel: string;
     onCopy: () => void;
   }> = info
     ? [
         {
-          name: 'Hiddify',
-          stepsKey: 'appHiddifySteps',
-          download: 'https://github.com/hiddify/hiddify-app/releases',
+          name: 'TipClient',
+          stepsKey: 'appTipClientSteps',
+          download: 'https://github.com/armin7270/TipClient/releases',
           copyLabel: t('copyDirectLink'),
           onCopy: () => void copyText(info.link),
         },
@@ -6884,7 +6884,7 @@ function SubPage({ token }: { token: string }) {
             <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>
             <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}>
               <Share2 size={16} />
-              {t('addToHiddify')}
+              {t('addToTipClient')}
             </a>
             <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
               {t('directAddHint')}
@@ -6913,7 +6913,7 @@ function SubPage({ token }: { token: string }) {
               href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}
             >
               <Share2 size={16} />
-              {t('addSubscriptionToHiddify')}
+              {t('addSubscriptionToTipClient')}
             </a>
             <button
               type="button"

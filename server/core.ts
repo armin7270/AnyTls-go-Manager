@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.9';
+export const PANEL_VERSION = '1.2.10';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -85,14 +85,14 @@ export function generateRealityShortId(): string {
  * Clean SNI presets from the original upstream panel (CreateEditModal):
  * SNI was on by default there with cloudflare.com preselected. AnyTLS
  * presents a self-signed certificate, so a clean camouflage SNI plus
- * insecure=1 is what lets Hiddify/sing-box connect at all; a config
+ * insecure=1 is what lets TipClient/sing-box connect at all; a config
  * without SNI (or with insecure off) simply never connects.
  */
 export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
 export const DEFAULT_SNI: string = SNI_PRESETS[0];
 
 /** SNI scan candidates: upstream presets + well-known clean domains.
- *  A suggestion list only — the scan ranks them, Hiddify proves them. */
+ *  A suggestion list only — the scan ranks them, TipClient proves them. */
 export const SNI_SCAN_CANDIDATES: string[] = [
   ...SNI_PRESETS,
   'www.google.com',
@@ -451,7 +451,7 @@ export interface SniRankEntry {
  * score; the server TLS probe is a secondary signal. A candidate the
  * browser cannot reach is rejected no matter how fast the server sees it.
  * This is a suggestion from a scan, never a guarantee — the real proof
- * is connecting in Hiddify.
+ * is connecting in TipClient.
  */
 export function rankSniCandidates(
   serverResults: SniProbeResult[],
@@ -666,7 +666,7 @@ export interface StoredConfig {
    * Multi-protocol user group (1.1.1): configs sharing a groupId — or, for
    * legacy rows, the same remark — form ONE subscription containing every
    * protocol side by side (AnyTLS + Hysteria2), so the user picks in
-   * Hiddify instead of losing the previous protocol.
+   * TipClient instead of losing the previous protocol.
    */
   groupId?: string;
   /** SSH tunnel account name (1.1.5), e.g. tip-ab12cd34. No shell. */
@@ -2580,7 +2580,7 @@ export function sslPortConflictMessage(
   return (
     `Domain HTTPS needs ports 80 and 443 for Caddy/nginx (443 serves the subscription page), ` +
     `but AnyTLS config ${list} uses a reserved port. Edit that config to a free port such as 8443, ` +
-    `update the subscription in Hiddify, then enable SSL again. Nothing was changed and no process was killed.`
+    `update the subscription in TipClient, then enable SSL again. Nothing was changed and no process was killed.`
   );
 }
 
@@ -2904,7 +2904,7 @@ export function formatSslProbeError(
  * string changed, so a recovered state whose certificate was already
  * valid (or whose expiry probe returned null over the public hairpin
  * route) stayed "pending" forever and the share UI fell back to the
- * panel origin, breaking the Hiddify import fetch. Now: reachable +
+ * panel origin, breaking the TipClient import fetch. Now: reachable +
  * valid cert = active, always; unreachable keeps the state but records
  * the real reason instead of a stale "recovered" note.
  */
@@ -3586,7 +3586,7 @@ export function validateConfigInput(
 
   // sni — required since 1.0.2. AnyTLS serves a self-signed certificate;
   // without a clean camouflage SNI the client TLS handshake is rejected
-  // (Hiddify never connects). Stored legacy configs are migrated to
+  // (TipClient never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   // TLS center (1.2.0): certificate source for Hysteria2/Trojan.
   // Missing = 'auto', the exact pre-1.2.0 behaviour.
@@ -4142,7 +4142,7 @@ export function sniLatencyBand(ms: number | null, ok: boolean): SniLatencyBand {
 export function generateAnyTlsLink(params: LinkParams): string {
   const query = new URLSearchParams();
   // Always emit sni + insecure=1: the server certificate is self-signed,
-  // so a link without them cannot connect in Hiddify/sing-box.
+  // so a link without them cannot connect in TipClient/sing-box.
   query.set('sni', effectiveSni(params.sni));
   query.set('insecure', '1');
   const qs = query.toString();
@@ -4620,8 +4620,8 @@ function yamlString(value: string): string {
  * the domain is resolved at the server, the final route is the proxy and
  * there is no direct-Iran rule. IPv6 is honestly off (ipv4_only + IPv4 TUN):
  * with no IPv6 egress on the server, IPv6 cannot bypass the tunnel.
- * Note: the Hiddify app only takes outbounds/endpoints from a full JSON and
- * builds DNS/routing from its own settings, so Hiddify users also need the
+ * Note: the TipClient app only takes outbounds/endpoints from a full JSON and
+ * builds DNS/routing from its own settings, so TipClient users also need the
  * in-app guide; this file is exact for sing-box clients.
  */
 
@@ -5349,7 +5349,7 @@ export function generateClashMulti(
 // sing-box JSON config (outbounds), or a Clash/Mihomo YAML (proxies).
 // Everything is validated (host/port/credential shape), capped, and
 // converted to sing-box outbounds + direct links so it can merge into
-// the one Hiddify profile and the existing clash/direct outputs.
+// the one TipClient profile and the existing clash/direct outputs.
 // Unparseable entries are counted as skipped, never guessed.
 
 export const EXTERNAL_SUB_MAX_ENTRIES = 200;
@@ -6515,7 +6515,7 @@ export interface DiagnosticInput {
 }
 
 export const ANTI_LEAK_CHECKLIST_FA: string[] = [
-  'اشتراک تازه را در Hiddify اضافه/به‌روز کن و سرور هلند را انتخاب کن.',
+  'اشتراک تازه را در TipClient اضافه/به‌روز کن و سرور هلند را انتخاب کن.',
   'Settings ← Inbound ← Service mode = VPN (نه Proxy و نه System proxy)؛ Strict route را دست نزن.',
   'Settings ← Routing ← Region = Other (سایر)؛ اگر Iran ماند، قانون Sites in Iran / سایت‌های ایران را خاموش کن تا مقصدهای ایرانی Direct نروند و IP ایران دیده نشود.',
   'همان‌جا App-based routing خاموش، Auto selection based on region خاموش، Android services خاموش، Ads and malware خاموش (روشنش تبلیغات را می‌بندد) و Bypass LAN روشن بماند.',
@@ -6526,7 +6526,7 @@ export const ANTI_LEAK_CHECKLIST_FA: string[] = [
 ];
 
 export const ANTI_LEAK_CHECKLIST_EN: string[] = [
-  'Add/update the new subscription in Hiddify and select the Netherlands server.',
+  'Add/update the new subscription in TipClient and select the Netherlands server.',
   'Settings > Inbound > Service mode = VPN (not Proxy, not System proxy); leave Strict route untouched.',
   'Settings > Routing > Region = Other; if it stays Iran, turn off the Sites in Iran rule so Iranian destinations do not go Direct and expose your Iran IP.',
   'Same screen: App-based routing off, Auto selection based on region off, Android services off, Ads and malware off (it blocks ads), Bypass LAN on.',
@@ -6569,7 +6569,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
     noErrors: fa ? 'خطای اخیری ثبت نشده' : 'no recent errors',
-    checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (Hiddify)' : 'Client anti-leak checklist (Hiddify)',
+    checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (TipClient)' : 'Client anti-leak checklist (TipClient)',
     ssl: fa ? 'HTTPS دامنه (SSL)' : 'Domain HTTPS (SSL)',
     sslNone: fa ? 'فعال نیست' : 'not active',
     secretPath: fa ? 'مسیر مخفی پنل' : 'Secret panel path',

@@ -791,7 +791,7 @@ console.log((d.configs||[]).filter(c=>reserved.has(c.port)).map(c=>`"${c.remark}
 ssl_finish_layout() {
   local conflicts; conflicts="$(ssl_port_conflicts)"
   if [ -n "$conflicts" ]; then
-    echo -e "${RED}$(fa_en "SSL فعال نشد: پورت 80 و 443 برای Caddy/nginx و صفحه اشتراک رزرو است، ولی کانفیگ AnyTLS ${conflicts} همان پورت را گرفته است. اول در پنل پورت کانفیگ را به پورت آزادی مثل 8443 عوض کنید، اشتراک Hiddify را به‌روز کنید، بعد SSL را دوباره بزنید. هیچ پروسسی کشته نشد و چیزی تغییر نکرد." "SSL was not enabled: ports 80 and 443 are reserved for Caddy/nginx and the subscription page, but AnyTLS config ${conflicts} uses a reserved port. Edit that config to a free port such as 8443, update the Hiddify subscription, then run SSL again. No process was killed and nothing was changed.")${NC}"
+    echo -e "${RED}$(fa_en "SSL فعال نشد: پورت 80 و 443 برای Caddy/nginx و صفحه اشتراک رزرو است، ولی کانفیگ AnyTLS ${conflicts} همان پورت را گرفته است. اول در پنل پورت کانفیگ را به پورت آزادی مثل 8443 عوض کنید، اشتراک TipClient را به‌روز کنید، بعد SSL را دوباره بزنید. هیچ پروسسی کشته نشد و چیزی تغییر نکرد." "SSL was not enabled: ports 80 and 443 are reserved for Caddy/nginx and the subscription page, but AnyTLS config ${conflicts} uses a reserved port. Edit that config to a free port such as 8443, update the TipClient subscription, then run SSL again. No process was killed and nothing was changed.")${NC}"
     pause; return 1
   fi
   local generated; generated="$(ensure_ssl_layout)"
