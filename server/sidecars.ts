@@ -1,0 +1,578 @@
+// Location outbound sidecars (1.2.13): Tor + Psiphon, clean-room.
+//
+// Each enabled+used Tor/Psiphon outbound gets ONE local SOCKS5 sidecar
+// bound to 127.0.0.1 only, spawned and supervised by the panel:
+// reconcile on boot / outbound save / config start, restart with
+// backoff, masked ring-buffer logs, and an honest runtime status
+// (starting/ready/degraded/down + real exit IP/country/latency).
+// There is NEVER a silent fallback to direct: when a sidecar is down
+// the cores point at its dead local SOCKS port and traffic fails
+// visibly instead of leaking out of the server's own IP.
+
+import fs from 'fs';
+import net from 'net';
+import path from 'path';
+import { spawn, ChildProcess } from 'child_process';
+
+import {
+  OutboundDef,
+  OutboundSettings,
+  OutboundRuntimeStatus,
+  buildPsiphonConfig,
+  buildTorrc,
+  isLocationOutboundType,
+  normalizeCountryCode,
+  normalizeOutboundSettings,
+  parsePsiphonNotice,
+  parseTorBootstrap,
+} from './core';
+
+export interface SidecarManagerOptions {
+  dataDir: string;
+  torBinary: () => string | null;
+  psiphonBinary: () => string | null;
+  log: (level: 'info' | 'warn' | 'error', message: string) => void;
+  mask: (text: string) => string;
+  /** Exit-IP probe target reached THROUGH the SOCKS (tests override). */
+  exitCheck?: { host: string; port: number; path: string };
+}
+
+interface SidecarState {
+  def: OutboundDef;
+  signature: string;
+  child?: ChildProcess;
+  status: OutboundRuntimeStatus;
+  logs: string[];
+  attempts: number;
+  restartTimer?: NodeJS.Timeout;
+  checkTimer?: NodeJS.Timeout;
+  checking: boolean;
+  stopping: boolean;
+  transient: boolean;
+  bootstrapPercent: number | null;
+  connectedRegion: string | null;
+  availableRegions: string[];
+}
+
+const LOG_RING_MAX = 80;
+const BACKOFF_MS = [2000, 5000, 10000, 30000, 60000];
+
+function signatureOf(def: OutboundDef, hasBase: boolean): string {
+  return [def.type, def.country, def.localPort, def.enabled, hasBase].join('|');
+}
+
+/** SOCKS5 CONNECT + plain HTTP GET; returns status/body/latency. */
+export function socks5HttpGet(
+  socksPort: number,
+  host: string,
+  destPort: number,
+  requestPath: string,
+  timeoutMs = 15000,
+): Promise<{ status: number; body: string; latencyMs: number }> {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(socksPort, '127.0.0.1');
+    let stage = 0;
+    let buffer = Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('exit check timed out'));
+    }, timeoutMs);
+    const fail = (err: Error) => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(err);
+    };
+    socket.on('error', fail);
+    socket.on('connect', () => socket.write(Buffer.from([0x05, 0x01, 0x00])));
+    socket.on('data', (data: Buffer) => {
+      if (stage === 2) {
+        chunks.push(data);
+        return;
+      }
+      buffer = Buffer.concat([buffer, data]);
+      if (stage === 0) {
+        if (buffer.length < 2) return;
+        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) return fail(new Error('SOCKS5 handshake rejected'));
+        buffer = buffer.subarray(2);
+        stage = 1;
+        const hostBuf = Buffer.from(host, 'utf8');
+        const req = Buffer.alloc(7 + hostBuf.length);
+        req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03;
+        req[4] = hostBuf.length;
+        hostBuf.copy(req, 5);
+        req.writeUInt16BE(destPort, 5 + hostBuf.length);
+        socket.write(req);
+      }
+      if (stage === 1) {
+        if (buffer.length < 4) return;
+        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) {
+          return fail(new Error(`SOCKS5 connect failed (reply ${buffer[1]})`));
+        }
+        const atyp = buffer[3];
+        const addrLen = atyp === 0x01 ? 4 : atyp === 0x04 ? 16 : atyp === 0x03 ? 1 + (buffer[4] || 0) : 0;
+        if (!addrLen || buffer.length < 4 + addrLen + 2) return;
+        const rest = buffer.subarray(4 + addrLen + 2);
+        if (rest.length) chunks.push(rest);
+        buffer = Buffer.alloc(0);
+        stage = 2;
+        socket.write(
+          `GET ${requestPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: TipUI-exit-check\r\nConnection: close\r\n\r\n`,
+        );
+      }
+    });
+    socket.on('end', () => {
+      clearTimeout(timer);
+      if (stage !== 2) return reject(new Error('SOCKS5 connection closed early'));
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const split = raw.indexOf('\r\n\r\n');
+      const head = split >= 0 ? raw.slice(0, split) : '';
+      let body = split >= 0 ? raw.slice(split + 4) : raw;
+      const status = Number(/HTTP\/\d\.\d\s+(\d{3})/.exec(head)?.[1] || 0);
+      if (/transfer-encoding:\s*chunked/i.test(head)) {
+        let out = '';
+        let rest = body;
+        for (;;) {
+          const eol = rest.indexOf('\r\n');
+          if (eol < 0) break;
+          const size = parseInt(rest.slice(0, eol), 16);
+          if (!Number.isFinite(size) || size <= 0) break;
+          out += rest.slice(eol + 2, eol + 2 + size);
+          rest = rest.slice(eol + 2 + size + 2);
+        }
+        body = out || body;
+      }
+      resolve({ status, body, latencyMs: Date.now() - started });
+    });
+  });
+}
+
+/** uid/gid of the debian-tor system user, when it exists. */
+export function debianTorIds(passwdText?: string): { uid: number; gid: number } | null {
+  try {
+    const text = passwdText ?? fs.readFileSync('/etc/passwd', 'utf8');
+    for (const line of text.split('\n')) {
+      const parts = line.split(':');
+      if (parts[0] === 'debian-tor') {
+        const uid = Number(parts[2]);
+        const gid = Number(parts[3]);
+        if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid };
+      }
+    }
+  } catch { /* no passwd (tests) */ }
+  return null;
+}
+
+export class LocationSidecars {
+  private states = new Map<string, SidecarState>();
+  private settings: OutboundSettings | null = null;
+  private usedIds = new Set<string>();
+
+  constructor(private opts: SidecarManagerOptions) {}
+
+  binaries(): { tor: boolean; psiphon: boolean } {
+    return { tor: Boolean(this.opts.torBinary()), psiphon: Boolean(this.opts.psiphonBinary()) };
+  }
+
+  runtime(): Record<string, OutboundRuntimeStatus> {
+    const out: Record<string, OutboundRuntimeStatus> = {};
+    for (const [id, st] of this.states) {
+      out[id] = {
+        ...st.status,
+        bootstrapPercent: st.def.type === 'tor' ? st.bootstrapPercent : undefined,
+        availableRegions: st.def.type === 'psiphon' && st.availableRegions.length
+          ? [...st.availableRegions] : undefined,
+        logTail: st.logs.slice(-20),
+      };
+    }
+    return out;
+  }
+
+  /** Ids that must run: default, enabled rule targets, config picks. */
+  static usedOutboundIds(
+    settings: OutboundSettings,
+    configOutboundIds: Array<string | undefined>,
+  ): Set<string> {
+    const s = normalizeOutboundSettings(settings);
+    const used = new Set<string>([s.defaultOutboundId]);
+    for (const r of s.rules) if (r.enabled) used.add(r.outboundId);
+    for (const id of configOutboundIds) if (id) used.add(id);
+    return used;
+  }
+
+  reconcile(settings: OutboundSettings, usedIds: Set<string>): void {
+    this.settings = normalizeOutboundSettings(settings);
+    this.usedIds = new Set(usedIds);
+    const defs = this.settings.outbounds.filter((o) => isLocationOutboundType(o.type));
+    const seen = new Set<string>();
+    for (const def of defs) {
+      seen.add(def.id);
+      const sig = signatureOf(def, Boolean(this.settings.psiphonBaseConfig));
+      let st = this.states.get(def.id);
+      if (!st) {
+        st = {
+          def, signature: sig, status: { state: 'down' }, logs: [],
+          attempts: 0, checking: false, stopping: false, transient: false,
+          bootstrapPercent: null, connectedRegion: null, availableRegions: [],
+        };
+        this.states.set(def.id, st);
+      }
+      const changed = st.signature !== sig;
+      st.def = def;
+      st.signature = sig;
+      const shouldRun = def.enabled && (this.usedIds.has(def.id) || st.transient);
+      if (!def.enabled) {
+        this.stop(st, 'disabled');
+        st.status = { state: 'down', reason: 'Outbound is disabled' };
+        continue;
+      }
+      if (!shouldRun) {
+        this.stop(st, 'unused');
+        st.status = {
+          state: 'down',
+          reason: 'Not used yet: set it as default, a routing-rule target, or a config outbound (only used sidecars run)',
+        };
+        continue;
+      }
+      if (changed && st.child) this.stop(st, 'settings changed');
+      if (!st.child) this.start(st);
+    }
+    for (const [id, st] of [...this.states]) {
+      if (!seen.has(id)) {
+        this.stop(st, 'removed');
+        this.states.delete(id);
+      }
+    }
+  }
+
+  /** Test one outbound: starts it transiently when unused, probes the
+   *  real exit through its SOCKS, then stops it again if still unused. */
+  async test(id: string, waitMs = 25000): Promise<OutboundRuntimeStatus | null> {
+    if (!this.settings) return null;
+    const def = this.settings.outbounds.find((o) => o.id === id);
+    if (!def || !isLocationOutboundType(def.type)) return null;
+    let st = this.states.get(id);
+    if (!st) {
+      this.reconcile(this.settings, this.usedIds);
+      st = this.states.get(id);
+    }
+    if (!st) return null;
+    if (!def.enabled) {
+      st.status = { state: 'down', reason: 'Outbound is disabled' };
+      return this.runtime()[id];
+    }
+    const wasTransient = st.transient;
+    st.transient = true;
+    if (!st.child) this.start(st);
+    const deadline = Date.now() + waitMs;
+    // Probe until ready/degraded-with-exit or the wait budget ends.
+    for (;;) {
+      await this.check(st);
+      if (st.status.state === 'ready' || st.status.exitIp) break;
+      if (st.status.state === 'down' && !st.child) break;
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    st.transient = wasTransient;
+    if (!this.usedIds.has(id) && !wasTransient) {
+      this.stop(st, 'test finished (unused)');
+      // Keep the measured result visible after the transient stop.
+      const measured = { ...st.status };
+      st.status = {
+        ...measured,
+        state: measured.state === 'ready' ? 'down' : measured.state,
+        reason: measured.state === 'ready'
+          ? 'Test passed; sidecar stopped because this outbound is not used yet'
+          : measured.reason,
+      };
+    }
+    return this.runtime()[id];
+  }
+
+  stopAll(): void {
+    for (const st of this.states.values()) this.stop(st, 'panel stopping');
+  }
+
+  private pushLog(st: SidecarState, line: string): void {
+    const clean = this.opts.mask(line).slice(0, 500);
+    if (!clean.trim()) return;
+    st.logs.push(clean);
+    if (st.logs.length > LOG_RING_MAX) st.logs.splice(0, st.logs.length - LOG_RING_MAX);
+  }
+
+  private stop(st: SidecarState, why: string): void {
+    if (st.restartTimer) { clearTimeout(st.restartTimer); st.restartTimer = undefined; }
+    if (st.checkTimer) { clearTimeout(st.checkTimer); st.checkTimer = undefined; }
+    if (st.child) {
+      st.stopping = true;
+      const child = st.child;
+      st.child = undefined;
+      try { child.kill('SIGTERM'); } catch { /* already gone */ }
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 3000).unref?.();
+      this.pushLog(st, `sidecar stopped (${why})`);
+      this.opts.log('info', `[${st.def.type}] ${st.def.name} sidecar stopped (${why})`);
+    }
+    st.bootstrapPercent = null;
+    st.connectedRegion = null;
+  }
+
+  private start(st: SidecarState): void {
+    const def = st.def;
+    const settings = this.settings as OutboundSettings;
+    const binary = def.type === 'tor' ? this.opts.torBinary() : this.opts.psiphonBinary();
+    if (!binary) {
+      st.status = {
+        state: 'down',
+        reason: def.type === 'tor'
+          ? 'Tor binary is not installed on this server (run the panel update / install.sh)'
+          : 'Psiphon binary is not installed on this server (run the panel update / install.sh)',
+        lastCheckAt: new Date().toISOString(),
+      };
+      return;
+    }
+    if (def.type === 'psiphon' && !settings.psiphonBaseConfig) {
+      st.status = {
+        state: 'down',
+        reason: 'Psiphon base config is required: paste a psiphon.config in the outbound settings first',
+        lastCheckAt: new Date().toISOString(),
+      };
+      return;
+    }
+    const localPort = def.localPort as number;
+    const dir = path.join(this.opts.dataDir, def.type, def.id);
+    // Orphan from a crashed panel: our own pid file + cmdline pointing
+    // at this instance's config means it is ours to stop (foreign
+    // processes are never touched).
+    try {
+      const pidFile = path.join(dir, 'sidecar.pid');
+      const stalePid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(stalePid) && stalePid > 1 && stalePid !== process.pid) {
+        const cmdline = fs.readFileSync(`/proc/${stalePid}/cmdline`, 'utf8');
+        if (cmdline.includes(dir)) {
+          process.kill(stalePid, 'SIGTERM');
+          st.status = { state: 'starting', reason: 'Stopping orphaned sidecar from a previous panel run' };
+          setTimeout(() => { if (!st.child) this.start(st); }, 700).unref?.();
+          return;
+        }
+      }
+    } catch { /* no stale pid */ }
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
+      let args: string[];
+      let uid: number | undefined;
+      let gid: number | undefined;
+      if (def.type === 'tor') {
+        const torrcPath = path.join(dir, 'torrc');
+        const cookie = path.join(dir, 'control_auth_cookie');
+        fs.writeFileSync(torrcPath, buildTorrc({
+          country: def.country || 'US', localPort,
+          controlPort: localPort + 1000, dataDir: dir, cookieAuthFile: cookie,
+        }), { mode: 0o600 });
+        try { fs.chmodSync(torrcPath, 0o600); } catch { /* best effort */ }
+        args = ['-f', torrcPath];
+        const ids = typeof process.getuid === 'function' && process.getuid() === 0
+          ? debianTorIds() : null;
+        if (ids) {
+          uid = ids.uid; gid = ids.gid;
+          try {
+            fs.chownSync(dir, uid, gid);
+            fs.chownSync(torrcPath, uid, gid);
+          } catch { /* spawn will surface real permission errors */ }
+        }
+      } else {
+        const cfg = buildPsiphonConfig(
+          settings.psiphonBaseConfig as string, def.country || 'US', localPort, dir,
+        );
+        if (!cfg) {
+          st.status = { state: 'down', reason: 'Psiphon base config is not valid JSON', lastCheckAt: new Date().toISOString() };
+          return;
+        }
+        const cfgPath = path.join(dir, 'psiphon.config');
+        fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+        try { fs.chmodSync(cfgPath, 0o600); } catch { /* best effort */ }
+        args = ['-config', cfgPath];
+      }
+      st.stopping = false;
+      st.bootstrapPercent = def.type === 'tor' ? 0 : null;
+      st.connectedRegion = null;
+      st.status = { state: 'starting', reason: def.type === 'tor' ? 'Tor bootstrapping' : 'Psiphon connecting' };
+      const child = spawn(binary, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+        ...(uid !== undefined ? { uid, gid } : {}),
+      });
+      st.child = child;
+      try {
+        if (child.pid) fs.writeFileSync(path.join(dir, 'sidecar.pid'), String(child.pid), { mode: 0o600 });
+      } catch { /* best effort */ }
+      this.pushLog(st, `sidecar started (SOCKS5 127.0.0.1:${localPort}, exit ${def.country})`);
+      this.opts.log('info', `[${def.type}] ${def.name} sidecar started on 127.0.0.1:${localPort} (exit ${def.country})`);
+      const ingest = (data: Buffer) => {
+        for (const raw of data.toString().split(/\r?\n/)) {
+          const line = raw.trim();
+          if (!line) continue;
+          if (def.type === 'psiphon') {
+            const notice = parsePsiphonNotice(line);
+            if (notice) {
+              if (notice.type === 'AvailableEgressRegions' && notice.regions) {
+                st.availableRegions = notice.regions;
+              }
+              if (notice.type === 'ConnectedServerRegion' && notice.region) {
+                st.connectedRegion = notice.region;
+                this.scheduleCheck(st, 500);
+              }
+              this.pushLog(st, `notice ${notice.type}${notice.region ? ` region=${notice.region}` : ''}`);
+              continue;
+            }
+          } else {
+            const pct = parseTorBootstrap(line);
+            if (pct !== null) {
+              st.bootstrapPercent = pct;
+              if (pct >= 100) this.scheduleCheck(st, 500);
+            }
+          }
+          this.pushLog(st, line);
+        }
+      };
+      child.stdout?.on('data', ingest);
+      child.stderr?.on('data', ingest);
+      child.on('error', (err: Error) => {
+        this.pushLog(st, `spawn error: ${err.message}`);
+        st.status = { state: 'down', reason: `Sidecar failed to start: ${err.message}`, lastCheckAt: new Date().toISOString() };
+      });
+      child.on('exit', (code, signal) => {
+        if (st.child === child) st.child = undefined;
+        if (st.stopping) return;
+        this.pushLog(st, `sidecar exited (code ${code ?? 'null'}, signal ${signal ?? 'none'})`);
+        st.status = {
+          state: 'down',
+          reason: `Sidecar exited (code ${code ?? 'null'}); restarting with backoff. Traffic to this exit fails meanwhile, never direct.`,
+          lastCheckAt: new Date().toISOString(),
+        };
+        this.opts.log('warn', `[${def.type}] ${def.name} sidecar exited (code ${code ?? 'null'}); backoff restart scheduled`);
+        const delay = BACKOFF_MS[Math.min(st.attempts, BACKOFF_MS.length - 1)];
+        st.attempts += 1;
+        st.restartTimer = setTimeout(() => {
+          st.restartTimer = undefined;
+          if (this.settings && def.enabled && (this.usedIds.has(def.id) || st.transient)) {
+            this.start(st);
+          }
+        }, delay);
+        st.restartTimer.unref?.();
+      });
+      this.scheduleCheck(st, 3000);
+    } catch (err: any) {
+      st.status = { state: 'down', reason: `Sidecar setup failed: ${err.message}`, lastCheckAt: new Date().toISOString() };
+      this.pushLog(st, st.status.reason as string);
+    }
+  }
+
+  private scheduleCheck(st: SidecarState, delayMs: number): void {
+    if (st.checkTimer) clearTimeout(st.checkTimer);
+    st.checkTimer = setTimeout(() => {
+      st.checkTimer = undefined;
+      void this.check(st).then(() => {
+        if (st.child) this.scheduleCheck(st, st.status.state === 'ready' ? 120000 : 20000);
+      });
+    }, delayMs);
+    st.checkTimer.unref?.();
+  }
+
+  /** Tor control-port bootstrap query (cookie auth); best effort. */
+  private async torControlBootstrap(st: SidecarState): Promise<number | null> {
+    const dir = path.join(this.opts.dataDir, 'tor', st.def.id);
+    let cookieHex = '';
+    try {
+      cookieHex = fs.readFileSync(path.join(dir, 'control_auth_cookie')).toString('hex');
+    } catch { return null; }
+    const port = (st.def.localPort as number) + 1000;
+    return new Promise((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      let buf = '';
+      const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 4000);
+      socket.on('error', () => { clearTimeout(timer); resolve(null); });
+      socket.on('connect', () => {
+        socket.write(`AUTHENTICATE ${cookieHex}\r\nGETINFO status/bootstrap-phase\r\nQUIT\r\n`);
+      });
+      socket.on('data', (d: Buffer) => { buf += d.toString(); });
+      socket.on('end', () => {
+        clearTimeout(timer);
+        resolve(parseTorBootstrap(buf));
+      });
+    });
+  }
+
+  /** Real exit probe through the sidecar SOCKS. Never direct. */
+  async check(st: SidecarState): Promise<void> {
+    if (st.checking || !st.child) return;
+    st.checking = true;
+    const def = st.def;
+    try {
+      if (def.type === 'tor' && (st.bootstrapPercent ?? 0) < 100) {
+        const pct = await this.torControlBootstrap(st);
+        if (pct !== null) st.bootstrapPercent = pct;
+        if ((st.bootstrapPercent ?? 0) < 100) {
+          st.status = {
+            state: 'starting',
+            reason: `Tor bootstrapping (${st.bootstrapPercent ?? 0}%)`,
+            lastCheckAt: new Date().toISOString(),
+          };
+          return;
+        }
+      }
+      const probe = this.opts.exitCheck || {
+        host: 'ip-api.com', port: 80,
+        path: '/json/?fields=status,countryCode,query',
+      };
+      const res = await socks5HttpGet(def.localPort as number, probe.host, probe.port, probe.path);
+      let exitIp: string | null = null;
+      let exitCountry: string | null = null;
+      try {
+        const json = JSON.parse(res.body);
+        if (typeof json.query === 'string') exitIp = json.query;
+        exitCountry = normalizeCountryCode(json.countryCode);
+      } catch { /* handled below */ }
+      if (!exitIp) throw new Error(`exit check returned no IP (HTTP ${res.status})`);
+      st.attempts = 0;
+      const wanted = normalizeCountryCode(def.country);
+      const regionNote = def.type === 'psiphon' && st.connectedRegion && wanted &&
+        st.connectedRegion !== wanted
+        ? `Psiphon connected region is ${st.connectedRegion}, not ${wanted}. `
+        : '';
+      if (exitCountry && wanted && exitCountry !== wanted) {
+        st.status = {
+          state: 'degraded',
+          reason: `${regionNote}Exit country is ${exitCountry}, not the requested ${wanted} (${def.type === 'tor' ? 'Tor exit country is not guaranteed' : 'region may be unavailable'})`,
+          exitIp, exitCountry, latencyMs: res.latencyMs,
+          lastCheckAt: new Date().toISOString(),
+        };
+      } else {
+        st.status = {
+          state: 'ready',
+          exitIp, exitCountry, latencyMs: res.latencyMs,
+          lastCheckAt: new Date().toISOString(),
+        };
+      }
+    } catch (err: any) {
+      const connected = def.type === 'tor'
+        ? (st.bootstrapPercent ?? 0) >= 100
+        : Boolean(st.connectedRegion);
+      st.status = {
+        state: connected ? 'degraded' : 'starting',
+        reason: connected
+          ? `Exit check failed through the sidecar: ${err.message}. Traffic to this exit fails, never direct.`
+          : def.type === 'tor'
+            ? `Tor bootstrapping (${st.bootstrapPercent ?? 0}%)`
+            : 'Psiphon connecting (no ConnectedServerRegion yet)',
+        exitIp: st.status.exitIp ?? null,
+        exitCountry: st.status.exitCountry ?? null,
+        latencyMs: null,
+        lastCheckAt: new Date().toISOString(),
+      };
+    } finally {
+      st.checking = false;
+    }
+  }
+}
