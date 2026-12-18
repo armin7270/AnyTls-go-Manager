@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.18';
+export const PANEL_VERSION = '1.2.19';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -8034,6 +8034,43 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
   };
 }
 
+
+/**
+ * Server-migration guard (1.2.19): a backup restored on a NEW server must
+ * not keep claiming the old box's identity. The certificate and managed
+ * proxy site do not travel inside the backup, so an "active" SSL state
+ * becomes "pending" (re-point DNS, then Check status / re-issue), an IP
+ * publicHost that is not this server's detected IP is cleared so links
+ * use the new IP, and serverIp is replaced with the detected one. A
+ * domain publicHost is kept: moving the same domain's DNS to the new
+ * server is the normal migration path. Pure + unit-tested.
+ */
+export function sanitizeRestoredServerIdentity(
+  data: AppData,
+  detectedPublicIp: string,
+  now: Date = new Date(),
+): { sslDowngraded: boolean; publicHostCleared: boolean } {
+  const detected = isValidIpv4(detectedPublicIp) ? detectedPublicIp : '';
+  let sslDowngraded = false;
+  let publicHostCleared = false;
+  if (data.ssl?.domain && data.ssl.status === 'active') {
+    data.ssl = {
+      ...data.ssl,
+      status: 'pending',
+      lastError:
+        'Restored from a backup: the certificate does not travel with it. Point the domain DNS to this server, then use Check status or re-issue SSL.',
+      updatedAt: now.toISOString(),
+    };
+    sslDowngraded = true;
+  }
+  if (data.publicHost && isValidIpv4(data.publicHost) && detected && data.publicHost !== detected) {
+    data.publicHost = '';
+    publicHostCleared = true;
+  }
+  if (detected) data.serverIp = detected;
+  return { sslDowngraded, publicHostCleared };
+}
+
 // ---------------------------------------------------------------------------
 // Log redaction (live logs + diagnostic report must never leak secrets)
 // ---------------------------------------------------------------------------
@@ -8354,25 +8391,25 @@ export interface DiagnosticInput {
 }
 
 export const ANTI_LEAK_CHECKLIST_FA: string[] = [
-  'اشتراک تازه را در TipClient اضافه/به‌روز کن و سرور هلند را انتخاب کن.',
+  'اشتراک تازه را در TipClient اضافه/به‌روز کن و سرور خودت را انتخاب کن.',
   'Settings ← Inbound ← Service mode = VPN (نه Proxy و نه System proxy)؛ Strict route را دست نزن.',
   'Settings ← Routing ← Region = Other (سایر)؛ اگر Iran ماند، قانون Sites in Iran / سایت‌های ایران را خاموش کن تا مقصدهای ایرانی Direct نروند و IP ایران دیده نشود.',
   'همان‌جا App-based routing خاموش، Auto selection based on region خاموش، Android services خاموش، Ads and malware خاموش (روشنش تبلیغات را می‌بندد) و Bypass LAN روشن بماند.',
   'Resolve destination خاموش و IPv6 = Off (IPv4 only).',
   'Settings ← DNS: ‏Remote DNS روی tcp://8.8.8.8 (یا https://1.1.1.1/dns-query)، ‏Remote DNS domain strategy = IPv4 only، ‏Turn on fake DNS خاموش، Outbound server resolver روی 1.1.1.1 بماند. Private DNS اندروید هم خاموش/خودکار باشد.',
   'اگر تبلیغ یا ویدیو هنوز گیر کرد: Settings ← Routing ← افزودن قانون با Protocol = QUIC و Outbound if match = Block تا اپ سریع به HTTPS روی TCP برگردد.',
-  'قطع و وصل کن، کش اپ تبلیغاتی را پاک کن و با تست نشت IP/DNS بررسی کن: فقط IP و DNS سرور هلند باید دیده شود.',
+  'قطع و وصل کن، کش اپ تبلیغاتی را پاک کن و با تست نشت IP/DNS بررسی کن: فقط IP و DNS سرور خودت باید دیده شود.',
 ];
 
 export const ANTI_LEAK_CHECKLIST_EN: string[] = [
-  'Add/update the new subscription in TipClient and select the Netherlands server.',
+  'Add/update the new subscription in TipClient and select your own server.',
   'Settings > Inbound > Service mode = VPN (not Proxy, not System proxy); leave Strict route untouched.',
   'Settings > Routing > Region = Other; if it stays Iran, turn off the Sites in Iran rule so Iranian destinations do not go Direct and expose your Iran IP.',
   'Same screen: App-based routing off, Auto selection based on region off, Android services off, Ads and malware off (it blocks ads), Bypass LAN on.',
   'Resolve destination off and IPv6 = Off (IPv4 only).',
   'Settings > DNS: Remote DNS tcp://8.8.8.8 (or https://1.1.1.1/dns-query), Remote DNS domain strategy = IPv4 only, Turn on fake DNS off, Outbound server resolver stays 1.1.1.1. Android Private DNS off/automatic too.',
   'If ads or video still stall: Settings > Routing > add a rule with Protocol = QUIC and Outbound if match = Block so apps fall back to HTTPS over TCP quickly.',
-  'Reconnect, clear the ad app cache, and verify with an IP/DNS leak test: only the Netherlands server IP/DNS should appear.',
+  'Reconnect, clear the ad app cache, and verify with an IP/DNS leak test: only your own server IP/DNS should appear.',
 ];
 
 export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' = 'fa'): string {
