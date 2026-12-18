@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.23';
+export const PANEL_VERSION = '1.2.24';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -85,14 +85,14 @@ export function generateRealityShortId(): string {
  * Clean SNI presets from the original upstream panel (CreateEditModal):
  * SNI was on by default there with cloudflare.com preselected. AnyTLS
  * presents a self-signed certificate, so a clean camouflage SNI plus
- * insecure=1 is what lets TipClient/sing-box connect at all; a config
+ * insecure=1 is what lets TipPro/sing-box connect at all; a config
  * without SNI (or with insecure off) simply never connects.
  */
 export const SNI_PRESETS = ['cloudflare.com', 'speedtest.net', 'yahoo.com', 'zoom.us'] as const;
 export const DEFAULT_SNI: string = SNI_PRESETS[0];
 
 /** SNI scan candidates: upstream presets + well-known clean domains.
- *  A suggestion list only — the scan ranks them, TipClient proves them. */
+ *  A suggestion list only — the scan ranks them, TipPro proves them. */
 export const SNI_SCAN_CANDIDATES: string[] = [
   ...SNI_PRESETS,
   'www.google.com',
@@ -451,7 +451,7 @@ export interface SniRankEntry {
  * score; the server TLS probe is a secondary signal. A candidate the
  * browser cannot reach is rejected no matter how fast the server sees it.
  * This is a suggestion from a scan, never a guarantee — the real proof
- * is connecting in TipClient.
+ * is connecting in TipPro.
  */
 export function rankSniCandidates(
   serverResults: SniProbeResult[],
@@ -673,7 +673,7 @@ export interface StoredConfig {
    * Multi-protocol user group (1.1.1): configs sharing a groupId — or, for
    * legacy rows, the same remark — form ONE subscription containing every
    * protocol side by side (AnyTLS + Hysteria2), so the user picks in
-   * TipClient instead of losing the previous protocol.
+   * TipPro instead of losing the previous protocol.
    */
   groupId?: string;
   /** SSH tunnel account name (1.1.5), e.g. tip-ab12cd34. No shell. */
@@ -4311,7 +4311,7 @@ export function sslPortConflictMessage(
   return (
     `Domain HTTPS needs ports 80 and 443 for Caddy/nginx (443 serves the subscription page), ` +
     `but AnyTLS config ${list} uses a reserved port. Edit that config to a free port such as 8443, ` +
-    `update the subscription in TipClient, then enable SSL again. Nothing was changed and no process was killed.`
+    `update the subscription in TipPro, then enable SSL again. Nothing was changed and no process was killed.`
   );
 }
 
@@ -4635,7 +4635,7 @@ export function formatSslProbeError(
  * string changed, so a recovered state whose certificate was already
  * valid (or whose expiry probe returned null over the public hairpin
  * route) stayed "pending" forever and the share UI fell back to the
- * panel origin, breaking the TipClient import fetch. Now: reachable +
+ * panel origin, breaking the TipPro import fetch. Now: reachable +
  * valid cert = active, always; unreachable keeps the state but records
  * the real reason instead of a stale "recovered" note.
  */
@@ -5323,7 +5323,7 @@ export function validateConfigInput(
 
   // sni — required since 1.0.2. AnyTLS serves a self-signed certificate;
   // without a clean camouflage SNI the client TLS handshake is rejected
-  // (TipClient never connects). Stored legacy configs are migrated to
+  // (TipPro never connects). Stored legacy configs are migrated to
   // DEFAULT_SNI on load instead of being rejected (allowEmptySni).
   // TLS center (1.2.0): certificate source for Hysteria2/Trojan.
   // Missing = 'auto', the exact pre-1.2.0 behaviour.
@@ -5909,7 +5909,7 @@ export function sniLatencyBand(ms: number | null, ok: boolean): SniLatencyBand {
 export function generateAnyTlsLink(params: LinkParams): string {
   const query = new URLSearchParams();
   // Always emit sni + insecure=1: the server certificate is self-signed,
-  // so a link without them cannot connect in TipClient/sing-box.
+  // so a link without them cannot connect in TipPro/sing-box.
   query.set('sni', effectiveSni(params.sni));
   query.set('insecure', '1');
   const qs = query.toString();
@@ -6462,8 +6462,8 @@ function yamlString(value: string): string {
  * the domain is resolved at the server, the final route is the proxy and
  * there is no direct-Iran rule. IPv6 is honestly off (ipv4_only + IPv4 TUN):
  * with no IPv6 egress on the server, IPv6 cannot bypass the tunnel.
- * Note: the TipClient app only takes outbounds/endpoints from a full JSON and
- * builds DNS/routing from its own settings, so TipClient users also need the
+ * Note: the TipPro app only takes outbounds/endpoints from a full JSON and
+ * builds DNS/routing from its own settings, so TipPro users also need the
  * in-app guide; this file is exact for sing-box clients.
  */
 
@@ -6649,7 +6649,7 @@ export function singBoxOutbounds(
     ];
   }
   if (normalizeProtocol(params.protocol) === 'amneziawg') {
-    // TipClient core models AmneziaWG as an ENDPOINT of type "awg"
+    // TipPro core models AmneziaWG as an ENDPOINT of type "awg"
     // (like WireGuard), with the obfuscation parameters in an `awg`
     // block as strings. The full-config builder moves it to
     // endpoints[]; the selector references its tag like any outbound.
@@ -7020,7 +7020,7 @@ export function generateClashMulti(
   const multi = list.length > 1;
   for (const item of list) {
     if (normalizeProtocol(item.protocol) === 'amneziawg') {
-      lines.push('  # AmneziaWG omitted: Mihomo/Clash has no AmneziaWG support (use TipClient or the .conf)');
+      lines.push('  # AmneziaWG omitted: Mihomo/Clash has no AmneziaWG support (use TipPro or the .conf)');
       continue;
     }
     const isHy2 = normalizeProtocol(item.protocol) === 'hysteria2';
@@ -7263,7 +7263,7 @@ export function generateClashMulti(
 // sing-box JSON config (outbounds), or a Clash/Mihomo YAML (proxies).
 // Everything is validated (host/port/credential shape), capped, and
 // converted to sing-box outbounds + direct links so it can merge into
-// the one TipClient profile and the existing clash/direct outputs.
+// the one TipPro profile and the existing clash/direct outputs.
 // Unparseable entries are counted as skipped, never guessed.
 
 export const EXTERNAL_SUB_MAX_ENTRIES = 200;
@@ -8528,7 +8528,7 @@ export interface DiagnosticInput {
 }
 
 export const ANTI_LEAK_CHECKLIST_FA: string[] = [
-  'اشتراک تازه را در TipClient اضافه/به‌روز کن و سرور خودت را انتخاب کن.',
+  'اشتراک تازه را در TipPro اضافه/به‌روز کن و سرور خودت را انتخاب کن.',
   'Settings ← Inbound ← Service mode = VPN (نه Proxy و نه System proxy)؛ Strict route را دست نزن.',
   'Settings ← Routing ← Region = Other (سایر)؛ اگر Iran ماند، قانون Sites in Iran / سایت‌های ایران را خاموش کن تا مقصدهای ایرانی Direct نروند و IP ایران دیده نشود.',
   'همان‌جا App-based routing خاموش، Auto selection based on region خاموش، Android services خاموش، Ads and malware خاموش (روشنش تبلیغات را می‌بندد) و Bypass LAN روشن بماند.',
@@ -8539,7 +8539,7 @@ export const ANTI_LEAK_CHECKLIST_FA: string[] = [
 ];
 
 export const ANTI_LEAK_CHECKLIST_EN: string[] = [
-  'Add/update the new subscription in TipClient and select your own server.',
+  'Add/update the new subscription in TipPro and select your own server.',
   'Settings > Inbound > Service mode = VPN (not Proxy, not System proxy); leave Strict route untouched.',
   'Settings > Routing > Region = Other; if it stays Iran, turn off the Sites in Iran rule so Iranian destinations do not go Direct and expose your Iran IP.',
   'Same screen: App-based routing off, Auto selection based on region off, Android services off, Ads and malware off (it blocks ads), Bypass LAN on.',
@@ -8582,7 +8582,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     pid: 'PID',
     errors: fa ? 'خطاهای اخیر (پاک‌سازی‌شده)' : 'Recent errors (redacted)',
     noErrors: fa ? 'خطای اخیری ثبت نشده' : 'no recent errors',
-    checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (TipClient)' : 'Client anti-leak checklist (TipClient)',
+    checklist: fa ? 'چک‌لیست ضدنشست سمت کلاینت (TipPro)' : 'Client anti-leak checklist (TipPro)',
     ssl: fa ? 'HTTPS دامنه (SSL)' : 'Domain HTTPS (SSL)',
     sslNone: fa ? 'فعال نیست' : 'not active',
     secretPath: fa ? 'مسیر مخفی پنل' : 'Secret panel path',
