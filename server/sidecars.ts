@@ -25,6 +25,7 @@ import {
   normalizeOutboundSettings,
   parsePsiphonNotice,
   parseTorBootstrap,
+  torControlPort,
 } from './core';
 
 export interface SidecarManagerOptions {
@@ -374,7 +375,7 @@ export class LocationSidecars {
         const cookie = path.join(dir, 'control_auth_cookie');
         fs.writeFileSync(torrcPath, buildTorrc({
           country: def.country || 'US', localPort,
-          controlPort: localPort + 1000, dataDir: dir, cookieAuthFile: cookie,
+          controlPort: torControlPort(localPort), dataDir: dir, cookieAuthFile: cookie,
         }), { mode: 0o600 });
         try { fs.chmodSync(torrcPath, 0o600); } catch { /* best effort */ }
         args = ['-f', torrcPath];
