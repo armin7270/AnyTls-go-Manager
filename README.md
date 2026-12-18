@@ -94,21 +94,21 @@ rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/An
   applies updates (standalone only) with automatic backup + fresh clone.
 - In the terminal: `tip-ui` → option 2 (update), 25 (backup), 5 (rollback).
 
-## ضدنشست و TipClient — Anti-Leak & TipClient
+## ضدنشست و TipPro — Anti-Leak & TipPro
 
 لینک `anytls://` به‌تنهایی DNS و مسیریابی را کنترل نمی‌کند؛ کلاینت تصمیم می‌گیرد
 ترافیک و DNS از کجا رد شوند. برای تونل کامل، از صفحه اشتراک هر کاربر
-**کانفیگ کامل sing-box** (پیشنهادی برای TipClient) یا **Clash/Mihomo** را بگیرید:
+**کانفیگ کامل sing-box** (پیشنهادی برای TipPro) یا **Clash/Mihomo** را بگیرید:
 DNS از راه دور داخل تونل، مسیریابی نهایی از پروکسی، بدون rule مستقیم ایران و
-مدیریت صادقانه IPv6/UDP. در TipClient هم Split Tunneling/Per-app را خاموش کنید،
+مدیریت صادقانه IPv6/UDP. در TipPro هم Split Tunneling/Per-app را خاموش کنید،
 منطقه را روی Other بگذارید و بعد از اتصال با تست نشت IP/DNS بررسی کنید؛
 راهنمای قدم‌به‌قدم داخل خود صفحه اشتراک و مودال اشتراک پنل هست.
 
 An `anytls://` link alone does not control DNS or routing — the client decides.
-For a full tunnel, take the **full sing-box config** (recommended for TipClient)
+For a full tunnel, take the **full sing-box config** (recommended for TipPro)
 or **Clash/Mihomo** config from each user's subscription page: remote DNS
 inside the tunnel, final route via proxy, no direct-Iran rules, honest
-IPv6/UDP handling. In TipClient, disable Split Tunneling/Per-app, set Region to
+IPv6/UDP handling. In TipPro, disable Split Tunneling/Per-app, set Region to
 Other, and verify with an IP/DNS leak test after connecting. A step-by-step
 guide lives on the subscription page and in the panel's share modal.
 
@@ -219,7 +219,7 @@ x-ui فقط سرویس پنل را ری‌استارت می‌کند و به ه�
   انقضای گواهی در تنظیمات پنل و `tip-ui` ← SSL دیده می‌شود.
 - **پورت 443 رزرو اشتراک HTTPS است:** کانفیگ AnyTLS نمی‌تواند هم‌زمان روی
   443 باشد. اگر کانفیگی روی 443 دارید، قبل از فعال‌کردن SSL در پنل پورتش را
-  به پورت آزادی مثل **8443** عوض کنید و اشتراک را در TipClient به‌روز کنید؛
+  به پورت آزادی مثل **8443** عوض کنید و اشتراک را در TipPro به‌روز کنید؛
   از 1.0.7 فعال‌سازی SSL با چنین تداخلی قبل از هر تغییری با پیام روشن رد
   می‌شود و هیچ پروسسی کشته نمی‌شود.
 - گواهی IP (گزینه ۶ زیرمنوی SSL در `tip-ui`) کوتاه‌عمر است و با
@@ -310,7 +310,7 @@ the domain **A** record points to this server and ports **80/443 plus the panel 
 in the server and provider firewalls. Certificate status/expiry is shown in
 Settings and in `tip-ui` → SSL. **Port 443 is reserved for the HTTPS
 subscription surface:** an AnyTLS config cannot also use 443. If a config is
-on 443, edit it to a free port such as **8443** and update the TipClient
+on 443, edit it to a free port such as **8443** and update the TipPro
 subscription before enabling SSL; since 1.0.7 SSL setup rejects such a
 conflict before changing anything and never kills a process. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
@@ -321,7 +321,7 @@ short-lived via acme.sh; a domain is always the stable choice.
   WireGuard؛ هر کاربر peer جدا با کلید و IP داخلی اختصاصی خودش
   (پیش‌فرض پورت UDP ‏51820 و زیرشبکه `10.66.0.0/24`، قابل تنظیم در
   بخش WireGuard پنل همراه DNS و MTU و چرخش کلید سرور با رمز فعلی).
-  زیر همان پروفایل و اشتراک واحد کاربر است: در پروفایل TipClient به‌صورت
+  زیر همان پروفایل و اشتراک واحد کاربر است: در پروفایل TipPro به‌صورت
   endpoint کنار بقیه پروتکل‌ها می‌نشیند (AnyTLS پیش‌فرض selector
   می‌ماند) و لینک `wireguard://`، فایل `.conf` و QR استاندارد (اپ
   رسمی WireGuard مستقیم می‌خواند) و خروجی Clash هم دارد. شمارش
@@ -345,7 +345,7 @@ short-lived via acme.sh; a domain is always the stable choice.
 their own keys and dedicated tunnel IP (default UDP 51820,
 `10.66.0.0/24`; port/subnet/DNS/MTU and server-key rotation live in
 the panel's WireGuard section). It sits in the same unified
-profile/subscription: a sing-box endpoint in the TipClient profile
+profile/subscription: a sing-box endpoint in the TipPro profile
 (AnyTLS stays the selector default), `wireguard://` link, standard
 `.conf` download and QR (imported directly by the official WireGuard
 apps) and Clash output. Traffic counting is exact per peer from the
@@ -369,7 +369,7 @@ routed to the endpoint automatically.
   قابل تنظیم در بخش AmneziaWG پنل همراه DNS و MTU و چرخش کلید سرور و
   پارامترها با رمز فعلی). پارامترهای مبهم‌سازی `Jc/Jmin/Jmax/S1/S2/
   H1-H4` هنگام ساخت کلید سرور تصادفی و معتبر تولید می‌شوند. زیر همان
-  پروفایل و اشتراک واحد کاربر است: در اشتراک TipClient به‌صورت
+  پروفایل و اشتراک واحد کاربر است: در اشتراک TipPro به‌صورت
   endpoint نوع `awg` می‌نشیند و فایل `.conf` و QR همان متن `.conf` را
   دارد؛ لینک مستقیم استانداردی برای AmneziaWG نیست و Clash هم آن را
   پشتیبانی نمی‌کند (در خروجی Clash حذف می‌شود، پروکسی جعلی ساخته
@@ -390,7 +390,7 @@ separate peer with their own keys and tunnel IP (default UDP 51821,
 the panel's AmneziaWG section). Obfuscation parameters
 `Jc/Jmin/Jmax/S1/S2/H1-H4` are generated randomly and validly with the
 server key. It sits in the same unified profile/subscription as an
-`awg` endpoint in the TipClient subscription, plus a `.conf` download
+`awg` endpoint in the TipPro subscription, plus a `.conf` download
 and QR of the same `.conf` text; there is no standard AmneziaWG share
 link and Clash does not support it (omitted there, never faked).
 Traffic counting is exact per peer from the kernel, so personal
@@ -510,7 +510,7 @@ columns outright, and always generates fresh credentials.
 | `DELETE /configs/:id` | write | حذف کاربر |
 | `POST /configs/:id/enable` / `/disable` | write | فعال/غیرفعال (تکرارش بی‌اثر و امن است) |
 | `POST /configs/:id/renew` | write | تمدید: `{addDays, addTrafficGB, resetTraffic}` |
-| `GET /configs/:id/subscription` | write | لینک‌های اشتراک (صفحه/TipClient/sing-box/Clash/مستقیم) |
+| `GET /configs/:id/subscription` | write | لینک‌های اشتراک (صفحه/TipPro/sing-box/Clash/مستقیم) |
 
 ```bash
 BASE="https://your-domain:2053/your-secret-path/api/v1"
@@ -587,17 +587,17 @@ anytls://PASSWORD@HOST:PORT?sni=DOMAIN&insecure=1#REMARK
 
 SNI تمیز اجباری است (پیش‌فرض‌ها: `cloudflare.com`، `speedtest.net`،
 `yahoo.com`، `zoom.us`) و `insecure=1` همیشه در خروجی هست، چون گواهی
-anytls خودامضاست و بدون این دو، TipClient/sing-box وصل نمی‌شود. اشتراک
-TipClient مسیرمحور است: `/api/sub/<token>/hiddify`؛ اگر افزودن اشتراک
-timeout داد، لینک مستقیم AnyTLS را در TipClient پیست کنید (fetch اشتراک
+anytls خودامضاست و بدون این دو، TipPro/sing-box وصل نمی‌شود. اشتراک
+TipPro مسیرمحور است: `/api/sub/<token>/hiddify`؛ اگر افزودن اشتراک
+timeout داد، لینک مستقیم AnyTLS را در TipPro پیست کنید (fetch اشتراک
 نیازمند رسیدن گوشی به پورت پنل است).
 
 A clean SNI is required (presets: `cloudflare.com`, `speedtest.net`,
 `yahoo.com`, `zoom.us`) and `insecure=1` is always emitted, because the
-anytls certificate is self-signed and TipClient/sing-box cannot connect
-without both. The TipClient subscription is path-based:
+anytls certificate is self-signed and TipPro/sing-box cannot connect
+without both. The TipPro subscription is path-based:
 `/api/sub/<token>/hiddify`; if subscription import times out, paste the
-direct AnyTLS link into TipClient (subscription fetch needs the phone to
+direct AnyTLS link into TipPro (subscription fetch needs the phone to
 reach the panel port).
 
 ## دستورهای سرویس — Service Commands
@@ -640,11 +640,11 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## نسخه 1.2.12
 
-موتور AmneziaWG روی اینترفیس کرنلی مشترک `tipawg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، پارامترهای مبهم‌سازی تصادفی معتبر، endpoint نوع `awg` در اشتراک واحد TipClient و `.conf`/QR؛ UDP و ممکن است روی اینترنت ایران محدود باشد و پورت UDP باید در فایروال ارائه‌دهنده باز باشد؛ نصب غیرکشنده ابزار و ماژول از PPA رسمی amnezia روی اوبونتو). محلی تست شده؛ تست واقعی سرور/گوشی مانده است.
+موتور AmneziaWG روی اینترفیس کرنلی مشترک `tipawg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، پارامترهای مبهم‌سازی تصادفی معتبر، endpoint نوع `awg` در اشتراک واحد TipPro و `.conf`/QR؛ UDP و ممکن است روی اینترنت ایران محدود باشد و پورت UDP باید در فایروال ارائه‌دهنده باز باشد؛ نصب غیرکشنده ابزار و ماژول از PPA رسمی amnezia روی اوبونتو). محلی تست شده؛ تست واقعی سرور/گوشی مانده است.
 
 ## نسخه 1.2.7
 
-WireGuard کرنلی روی اینترفیس مشترک `tipwg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، لینک/فایل/QR و endpoint در اشتراک واحد TipClient) و outbound اختیاری Tailscale روی sing-box با auth key ماسک‌شده، hostname/Headscale/exit node. با این نسخه نقشه s-ui تمام شد.
+WireGuard کرنلی روی اینترفیس مشترک `tipwg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، لینک/فایل/QR و endpoint در اشتراک واحد TipPro) و outbound اختیاری Tailscale روی sing-box با auth key ماسک‌شده، hostname/Headscale/exit node. با این نسخه نقشه s-ui تمام شد.
 
 ## نسخه 1.2.6
 
@@ -664,23 +664,23 @@ inbound مشترک چندکاربره، اشتراک خارجی و چند آدر
 
 ## نسخه 1.2.2
 
-موتور **ShadowTLS v3** روی هسته sing-box آمد: دست‌دهی TLS سایت واقعی (مقصد از کاتالوگ/اسکن SNI، پیش‌فرض www.microsoft.com) بازپخش می‌شود و داخلش Shadowsocks 2022 با کلید جدا و خودکار روی inbound فقط-لوکال است؛ زیر همان پروفایل واحد کاربر، با شمارش و سقف و انقضا و خروجی اشتراک واحد TipClient و sing-box و Mihomo.
+موتور **ShadowTLS v3** روی هسته sing-box آمد: دست‌دهی TLS سایت واقعی (مقصد از کاتالوگ/اسکن SNI، پیش‌فرض www.microsoft.com) بازپخش می‌شود و داخلش Shadowsocks 2022 با کلید جدا و خودکار روی inbound فقط-لوکال است؛ زیر همان پروفایل واحد کاربر، با شمارش و سقف و انقضا و خروجی اشتراک واحد TipPro و sing-box و Mihomo.
 
 ## نسخه 1.2.1
 
-موتور **TUIC** روی همان هسته sing-box آمد: در فرم ساخت/ویرایش/ساخت گروهی و «افزودن پروتکل به همین کاربر» انتخاب می‌شود؛ هر کاربر پروسس sing-box و پورت UDP جدا با UUID و رمز خودش دارد، TLS از مرکز TLS (خودکار/گواهی پنل/خودامضا با pin مثل Hysteria2 و Trojan)، ALPN ثابت `h3` و congestion control قابل انتخاب با پیش‌فرض `bbr` (گزینه‌های `cubic` و `new_reno`). شمارش nftables روی UDP، سقف حجم و قطع هنگام سقف و انقضا مثل بقیه؛ خروجی‌ها لینک `tuic://`، اشتراک گروهی یک پروفایل واحد TipClient کنار بقیه (AnyTLS پیش‌فرض selector می‌ماند)، sing-box و Mihomo/Clash و صفحه اشتراک کاربر. صادقانه در UI: TUIC روی UDP/QUIC است و اگر UDP اپراتور یا فایروال ارائه‌دهنده بسته باشد کار نمی‌کند؛ پورت UDP باید در فایروال سرور و ارائه‌دهنده باز باشد (`tip-ui` وضعیت و فایروال پورت UDP را نشان می‌دهد) و گزارش تشخیصی بدون راز می‌ماند.
+موتور **TUIC** روی همان هسته sing-box آمد: در فرم ساخت/ویرایش/ساخت گروهی و «افزودن پروتکل به همین کاربر» انتخاب می‌شود؛ هر کاربر پروسس sing-box و پورت UDP جدا با UUID و رمز خودش دارد، TLS از مرکز TLS (خودکار/گواهی پنل/خودامضا با pin مثل Hysteria2 و Trojan)، ALPN ثابت `h3` و congestion control قابل انتخاب با پیش‌فرض `bbr` (گزینه‌های `cubic` و `new_reno`). شمارش nftables روی UDP، سقف حجم و قطع هنگام سقف و انقضا مثل بقیه؛ خروجی‌ها لینک `tuic://`، اشتراک گروهی یک پروفایل واحد TipPro کنار بقیه (AnyTLS پیش‌فرض selector می‌ماند)، sing-box و Mihomo/Clash و صفحه اشتراک کاربر. صادقانه در UI: TUIC روی UDP/QUIC است و اگر UDP اپراتور یا فایروال ارائه‌دهنده بسته باشد کار نمی‌کند؛ پورت UDP باید در فایروال سرور و ارائه‌دهنده باز باشد (`tip-ui` وضعیت و فایروال پورت UDP را نشان می‌دهد) و گزارش تشخیصی بدون راز می‌ماند.
 
 ## نسخه 1.2.0
 
-**مرکز TLS و گواهی** آمد: بخش جدا در پنل (ناوبری کناری و موبایل) با گواهی پنل (دامنه SSL، صادرکننده، صدور/انقضا و روزهای مانده، روش ACME، دامنه‌های گواهی)، فهرست مرکزی قابل ویرایش مقصدها و SNIهای Reality و SNIهای AnyTLS با شمارش استفاده هر گزینه، و انتخاب فعلی TLS/SNI هر کانفیگ یک جا. Hysteria2 و Trojan در فرم ساخت/ویرایش/گروهی منبع TLS را انتخاب می‌کنند: خودکار (همان رفتار قبلی)، فقط گواهی پنل (بدون SSL فعال صادقانه خطا، بدون pin کهنه در خروجی) یا خودامضا با pin (حتی با SSL فعال، با نام از فهرست مرکزی و بازسازی گواهی هنگام تغییر نام). مقصد Reality و SNI AnyTLS از فهرست‌های مرکزی انتخاب می‌شوند؛ انتخاب‌ها در داده کانفیگ ذخیره و در کانفیگ سرور و همه خروجی‌های اشتراک (لینک مستقیم، sing-box/TipClient، Mihomo) اعمال می‌شوند. مهاجرت امن: SSL و کانفیگ و توکن اشتراک موجود دست نمی‌خورد و پیش‌فرض همان رفتار قبلی است.
+**مرکز TLS و گواهی** آمد: بخش جدا در پنل (ناوبری کناری و موبایل) با گواهی پنل (دامنه SSL، صادرکننده، صدور/انقضا و روزهای مانده، روش ACME، دامنه‌های گواهی)، فهرست مرکزی قابل ویرایش مقصدها و SNIهای Reality و SNIهای AnyTLS با شمارش استفاده هر گزینه، و انتخاب فعلی TLS/SNI هر کانفیگ یک جا. Hysteria2 و Trojan در فرم ساخت/ویرایش/گروهی منبع TLS را انتخاب می‌کنند: خودکار (همان رفتار قبلی)، فقط گواهی پنل (بدون SSL فعال صادقانه خطا، بدون pin کهنه در خروجی) یا خودامضا با pin (حتی با SSL فعال، با نام از فهرست مرکزی و بازسازی گواهی هنگام تغییر نام). مقصد Reality و SNI AnyTLS از فهرست‌های مرکزی انتخاب می‌شوند؛ انتخاب‌ها در داده کانفیگ ذخیره و در کانفیگ سرور و همه خروجی‌های اشتراک (لینک مستقیم، sing-box/TipPro، Mihomo) اعمال می‌شوند. مهاجرت امن: SSL و کانفیگ و توکن اشتراک موجود دست نمی‌خورد و پیش‌فرض همان رفتار قبلی است.
 
 ## نسخه 1.1.9
 
-اسم پنل **TipUI** شد (هدر، لاگین، صفحه اشتراک، گزارش تشخیصی، `tip-ui`، عنوان مرورگر و مستندات)؛ نام پروتکل AnyTLS سر جایش ماند و هویت TipsTopNetwork و لوگوی رسمی دست نخورد. هسته sing-box رسمی (SagerNet نسخه v1.14.9 با SHA-256 در نصب‌کننده) به‌عنوان موتور سرور اضافه شد: **Trojan** روی TCP/TLS (گواهی دامنه پنل اگر فعال باشد، وگرنه خودامضا با pin) و **Shadowsocks 2022** با روش 2022-blake3-aes-128-gcm روی TCP+UDP (کلید خودکار، شمارش nftables هر دو روی یک شمارنده). هر دو زیر همان کارت پروفایل و همان اشتراک واحد TipClient با لینک مستقیم و خروجی sing-box و Mihomo، شمارش و سقف و انقضا مثل بقیه. پورت SS2022 باید در فایروال ارائه‌دهنده برای TCP و UDP باز باشد.
+اسم پنل **TipUI** شد (هدر، لاگین، صفحه اشتراک، گزارش تشخیصی، `tip-ui`، عنوان مرورگر و مستندات)؛ نام پروتکل AnyTLS سر جایش ماند و هویت TipsTopNetwork و لوگوی رسمی دست نخورد. هسته sing-box رسمی (SagerNet نسخه v1.14.9 با SHA-256 در نصب‌کننده) به‌عنوان موتور سرور اضافه شد: **Trojan** روی TCP/TLS (گواهی دامنه پنل اگر فعال باشد، وگرنه خودامضا با pin) و **Shadowsocks 2022** با روش 2022-blake3-aes-128-gcm روی TCP+UDP (کلید خودکار، شمارش nftables هر دو روی یک شمارنده). هر دو زیر همان کارت پروفایل و همان اشتراک واحد TipPro با لینک مستقیم و خروجی sing-box و Mihomo، شمارش و سقف و انقضا مثل بقیه. پورت SS2022 باید در فایروال ارائه‌دهنده برای TCP و UDP باز باشد.
 
 ## نسخه 1.1.8
 
-خانواده Xray روی همان هسته کامل شد: VLESS WebSocket و VLESS gRPC و VMess، هرکدام پروسس و پورت TCP و UUID جدا با مسیر/نام سرویس مخفی، شمارش nftables و قطع هنگام سقف و انقضا مثل بقیه، زیر همان کارت پروفایل و همان اشتراک واحد TipClient با لینک مستقیم و خروجی sing-box و Mihomo. صادقانه در UI گفته شده این سه استتار TLS ندارند و Reality برای ایران انتخاب بهتر است. اسکن SNI مخصوص Reality دوطرفه شد (سرور TLS 1.3 و HTTP/2 را بررسی می‌کند، مرورگر مسیر ایران را) با رنگ‌بندی سبز/زرد/قرمز و انتخاب بهترین مقصد؛ چرخش حداقل سه مقصد با سه زیرکانفیگ Reality زیر همان پروفایل و گروه urltest در اشتراک کار می‌کند، چون هر inbound فقط یک dest دارد.
+خانواده Xray روی همان هسته کامل شد: VLESS WebSocket و VLESS gRPC و VMess، هرکدام پروسس و پورت TCP و UUID جدا با مسیر/نام سرویس مخفی، شمارش nftables و قطع هنگام سقف و انقضا مثل بقیه، زیر همان کارت پروفایل و همان اشتراک واحد TipPro با لینک مستقیم و خروجی sing-box و Mihomo. صادقانه در UI گفته شده این سه استتار TLS ندارند و Reality برای ایران انتخاب بهتر است. اسکن SNI مخصوص Reality دوطرفه شد (سرور TLS 1.3 و HTTP/2 را بررسی می‌کند، مرورگر مسیر ایران را) با رنگ‌بندی سبز/زرد/قرمز و انتخاب بهترین مقصد؛ چرخش حداقل سه مقصد با سه زیرکانفیگ Reality زیر همان پروفایل و گروه urltest در اشتراک کار می‌کند، چون هر inbound فقط یک dest دارد.
 
 ## نسخه 1.1.7
 
@@ -688,15 +688,15 @@ inbound مشترک چندکاربره، اشتراک خارجی و چند آدر
 
 ## نسخه 1.1.6
 
-هسته Xray رسمی (XTLS/Xray-core نسخه v26.11.9 با SHA-256 در نصب‌کننده) با VLESS Reality روی TCP اضافه شد: هر کاربر پروسس و پورت TCP جدا با UUID خودش، کلیدهای Reality و shortId امن خودکار، مقصد SNI تمیز با پیش‌فرض www.microsoft.com و اسکن صادقانه، flow از نوع xtls-rprx-vision، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 و SSH در همان یک پروفایل واحد TipClient با خروجی sing-box و Mihomo و لینک vless. قدم بعدی WebSocket و gRPC و VMess روی همان هسته Xray است، قدم‌به‌قدم.
+هسته Xray رسمی (XTLS/Xray-core نسخه v26.11.9 با SHA-256 در نصب‌کننده) با VLESS Reality روی TCP اضافه شد: هر کاربر پروسس و پورت TCP جدا با UUID خودش، کلیدهای Reality و shortId امن خودکار، مقصد SNI تمیز با پیش‌فرض www.microsoft.com و اسکن صادقانه، flow از نوع xtls-rprx-vision، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 و SSH در همان یک پروفایل واحد TipPro با خروجی sing-box و Mihomo و لینک vless. قدم بعدی WebSocket و gRPC و VMess روی همان هسته Xray است، قدم‌به‌قدم.
 
 ## نسخه 1.1.5
 
-موتور SSH (TCP) اضافه شد: برای هر کانفیگ یک sshd جدا روی پورت TCP خودش (جدا از SSH مدیریتی سرور)، حساب تونل بدون شل با قفل‌های امن (فقط فوروارد SOCKS، بدون TTY و فوروارد معکوس)، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 در همان یک پروفایل واحد TipClient با خروجی sing-box و Mihomo و لینک ssh. نصب‌کننده openssh-server را نصب می‌کند و پورت TCP کانفیگ باید در فایروال سرور و ارائه‌دهنده باز باشد. صادقانه: SSH روی TCP است و گیر UDP ایران را ندارد، ولی UDP را رد نمی‌کند. قدم بعدی خانواده Xray قدم‌به‌قدم است: اول VLESS Reality، بعد WebSocket و gRPC و VMess.
+موتور SSH (TCP) اضافه شد: برای هر کانفیگ یک sshd جدا روی پورت TCP خودش (جدا از SSH مدیریتی سرور)، حساب تونل بدون شل با قفل‌های امن (فقط فوروارد SOCKS، بدون TTY و فوروارد معکوس)، شمارش nftables و قطع هنگام سقف مثل بقیه و حضور کنار AnyTLS و Hysteria2 در همان یک پروفایل واحد TipPro با خروجی sing-box و Mihomo و لینک ssh. نصب‌کننده openssh-server را نصب می‌کند و پورت TCP کانفیگ باید در فایروال سرور و ارائه‌دهنده باز باشد. صادقانه: SSH روی TCP است و گیر UDP ایران را ندارد، ولی UDP را رد نمی‌کند. قدم بعدی خانواده Xray قدم‌به‌قدم است: اول VLESS Reality، بعد WebSocket و gRPC و VMess.
 
 ## نسخه 1.1.4
 
-Hysteria2 مبهم‌سازی Salamander گرفت (پیش‌فرض روشن، رمز جدا خودکار، برای کانفیگ‌های موجود یک‌بار با مهاجرت فعال می‌شود) و پرش پورت UDP (بازه پورت + فاصله پرش، redirect در nftables تا شمارش و سقف حجم روی کل بازه کار کند، بازکردن بازه در ufw). همه خروجی‌ها (لینک hysteria2، اشتراک گروهی TipClient/sing-box، Mihomo/Clash) هر دو را حمل می‌کنند و هر دو پروتکل همچنان در یک پروفایل واحدند. بازه UDP باید در فایروال ارائه‌دهنده سرور هم باز شود؛ این‌ها شانس اتصال روی مسیرهای UDP محدودشده را بیشتر می‌کنند ولی تضمین اتصال در ایران نیست.
+Hysteria2 مبهم‌سازی Salamander گرفت (پیش‌فرض روشن، رمز جدا خودکار، برای کانفیگ‌های موجود یک‌بار با مهاجرت فعال می‌شود) و پرش پورت UDP (بازه پورت + فاصله پرش، redirect در nftables تا شمارش و سقف حجم روی کل بازه کار کند، بازکردن بازه در ufw). همه خروجی‌ها (لینک hysteria2، اشتراک گروهی TipPro/sing-box، Mihomo/Clash) هر دو را حمل می‌کنند و هر دو پروتکل همچنان در یک پروفایل واحدند. بازه UDP باید در فایروال ارائه‌دهنده سرور هم باز شود؛ این‌ها شانس اتصال روی مسیرهای UDP محدودشده را بیشتر می‌کنند ولی تضمین اتصال در ایران نیست.
 
 ## نسخه 1.1.3
 
@@ -710,10 +710,10 @@ Hysteria2 مبهم‌سازی Salamander گرفت (پیش‌فرض روشن، ر
 
 - شاخه چندپروتکلی، قدم ۱: **Hysteria2** کنار AnyTLS. در فرم ساخت/ویرایش/گروهی پروتکل انتخاب می‌شود؛ کانفیگ‌های قبلی AnyTLS می‌مانند.
 - باینری رسمی HyNetworks/hysteria نسخه v2.14.1 با SHA-256 در نصب‌کننده pin شده؛ هر کاربر پروسس و پورت UDP جدا، شمارش واقعی nftables روی UDP، سقف حجم و قطع هنگام سقف.
-- خروجی‌ها: لینک `hysteria2://`، sing-box کامل ضدنشست، Mihomo/Clash، اشتراک TipClient و صفحه اشتراک کاربر. اسکن SNI مخصوص AnyTLS است.
+- خروجی‌ها: لینک `hysteria2://`، sing-box کامل ضدنشست، Mihomo/Clash، اشتراک TipPro و صفحه اشتراک کاربر. اسکن SNI مخصوص AnyTLS است.
 - پورت UDP کانفیگ Hysteria2 باید در فایروال سرور و ارائه‌دهنده باز باشد (گزینه فایروال در `tip-ui`).
 
 ## نسخه 1.0.9
 
-- اشتراک TipClient دیگر به `dns-bootstrap` ارجاع نمی‌دهد؛ TipClient بخش DNS را هنگام وارد کردن دور می‌اندازد و قبلاً با خطای «domain resolver not found: dns-bootstrap» رد می‌شد. فرمت sing-box کامل برای پیست دستی سر جایش است.
+- اشتراک TipPro دیگر به `dns-bootstrap` ارجاع نمی‌دهد؛ TipPro بخش DNS را هنگام وارد کردن دور می‌اندازد و قبلاً با خطای «domain resolver not found: dns-bootstrap» رد می‌شد. فرمت sing-box کامل برای پیست دستی سر جایش است.
 - قدم‌های زنده صدور SSL مثل x-ui در پنل و `tip-ui`: بررسی DNS، سایت پروکسی، درخواست ACME و چالش، انتظار صدور با تایمر واقعی، نصب روی پنل و اشتراک و بررسی نهایی، همراه لاگ قابل کپی و صادرکننده/تاریخ صدور/انقضا/دامنه‌های گواهی.
