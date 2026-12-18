@@ -1,5 +1,19 @@
 # Changelog — تغییرات
 
+## 1.2.18 — 2026-12-18
+
+- **Psiphon base config is now automatic**: the panel supplies a
+  built-in base config (public placeholder channel/sponsor IDs +
+  Psiphon's public signed remote server list) and the core fetches
+  current server entries itself. The admin pastes nothing; the old
+  mandatory field confused users (a VLESS config was pasted into
+  it). Pasting a custom base config remains optional/advanced and
+  the UI now says so in FA/EN.
+- **Psiphon ListenInterface fix**: it is an interface name, not an
+  IP; `127.0.0.1` made the official core die with "no such network
+  interface" (verified locally against the pinned binary). Now
+  `lo`, loopback only.
+
 ## 1.2.17 — 2026-12-18
 
 - **Panel version alignment fix**: `PANEL_VERSION` in
