@@ -50,8 +50,8 @@ function cfg(overrides: Partial<StoredConfig> = {}): StoredConfig {
   };
 }
 
-test('1.2.6 version', () => {
-  assert.equal(PANEL_VERSION, '1.2.6');
+test('panel version is 1.2.7 (token API from 1.2.6)', () => {
+  assert.equal(PANEL_VERSION, '1.2.7');
 });
 
 test('token creation stores only the hash; raw token verifies once', () => {

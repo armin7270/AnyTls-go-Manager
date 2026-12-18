@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.6';
+export const PANEL_VERSION = '1.2.7';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -486,7 +486,7 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard';
 /** TUIC congestion control (1.2.1); bbr is the sensible default. */
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 export const TUIC_CONGESTIONS: TuicCongestion[] = ['bbr', 'cubic', 'new_reno'];
@@ -498,7 +498,8 @@ export const TUIC_ALPN = ['h3'] as const;
 export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
     value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess' ||
-    value === 'trojan' || value === 'ss2022' || value === 'tuic' || value === 'shadowtls'
+    value === 'trojan' || value === 'ss2022' || value === 'tuic' || value === 'shadowtls' ||
+    value === 'wireguard'
     ? value
     : 'anytls';
 }
@@ -512,10 +513,10 @@ export function isSingBoxProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
   return v === 'trojan' || v === 'ss2022' || v === 'tuic' || v === 'shadowtls';
 }
-/** UDP-only protocols (own UDP port, nft/ufw UDP rules): Hysteria2 + TUIC. */
+/** UDP-only protocols (own UDP port, ufw UDP rules): Hysteria2 + TUIC + WireGuard. */
 export function isUdpProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' || v === 'tuic';
+  return v === 'hysteria2' || v === 'tuic' || v === 'wireguard';
 }
 /** UUID-credential protocols (client UUID stored in password). */
 export function isUuidProtocol(p: unknown): boolean {
@@ -524,11 +525,11 @@ export function isUuidProtocol(p: unknown): boolean {
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : 10;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : v === 'tuic' ? 10 : 11;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : v === 'wireguard' ? 'WireGuard' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -557,7 +558,7 @@ export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 're
  */
 export const SHARED_INBOUND_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
-  'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic',
+  'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'wireguard',
 ];
 export function isSharedInboundProtocol(p: unknown): boolean {
   return SHARED_INBOUND_PROTOCOLS.includes(normalizeProtocol(p));
@@ -716,6 +717,19 @@ export interface StoredConfig {
   extraHosts?: string[];
   /** External subscriptions merged into this config's subscription. */
   externalSubs?: ExternalSub[];
+  /** WireGuard (1.2.7): per-user peer on the one kernel interface.
+   *  Client private key is a client credential (delivered only inside
+   *  that user's subscription / .conf / QR); the server key lives in
+   *  AppData.wireguard and never leaves the server. */
+  wgPrivateKey?: string;
+  wgPublicKey?: string;
+  wgPresharedKey?: string;
+  /** Dedicated tunnel address with /32, e.g. 10.66.0.2/32. */
+  wgAddress?: string;
+  /** Last `wg show transfer` counters for exact per-peer accounting. */
+  wgLastRxBytes?: number | null;
+  wgLastTxBytes?: number | null;
+  wgLastHandshakeAt?: string | null;
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -770,6 +784,9 @@ export interface AppData {
   outboundSettings?: OutboundSettings;
   /** API access tokens (1.2.6); only SHA-256 hashes are stored. */
   apiTokens?: ApiTokenRecord[];
+  /** WireGuard server (1.2.7): one kernel interface, one peer per user.
+   *  Missing on pre-1.2.7 data = defaults, no key until first use. */
+  wireguard?: WireGuardSettings;
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -1154,7 +1171,7 @@ export function buildApiStats(configs: StoredConfig[], now: Date = new Date()): 
 // core config is byte-identical to 1.2.4.
 // ---------------------------------------------------------------------------
 
-export type OutboundType = 'direct' | 'socks' | 'http' | 'warp';
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale';
 export const DIRECT_OUTBOUND_ID = 'direct';
 export const OUTBOUNDS_MAX = 16;
 export const ROUTING_RULES_MAX = 64;
@@ -1186,6 +1203,19 @@ export interface OutboundDef {
   /** WARP reserved bytes (3 values 0-255), when the account provides them. */
   reserved?: number[];
   mtu?: number;
+  /** Tailscale (1.2.7) auth key. Write-only: stored server-side, masked
+   *  in every API view/log/report, never sent back to the browser. */
+  authKey?: string;
+  /** Tailscale node hostname (tailnet device name). */
+  hostname?: string;
+  /** Coordination server URL (Headscale); empty = Tailscale SaaS. */
+  controlUrl?: string;
+  /** Exit node name or tailnet IP to egress through. */
+  exitNode?: string;
+  acceptRoutes?: boolean;
+  advertiseExitNode?: boolean;
+  /** CIDRs advertised into the tailnet as reachable via this node. */
+  advertiseRoutes?: string[];
 }
 
 /** Sniffed application protocols a routing rule can match. */
@@ -1284,6 +1314,39 @@ function normalizeReserved(value: unknown): number[] | null {
   return parts.map(Number);
 }
 
+/** Tailscale/Headscale auth key shape: opaque, no whitespace/control. */
+export function isValidTailscaleAuthKey(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length >= 8 && v.trim().length <= 256 &&
+    !/[\s\u0000-\u001f\u007f]/.test(v.trim());
+}
+export function normalizeTailscaleHostname(v: unknown): string | null {
+  if (typeof v !== 'string' || !v.trim()) return null;
+  const h = v.trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(h) ? h : null;
+}
+export function normalizeTailscaleControlUrl(v: unknown): string | null {
+  if (typeof v !== 'string' || !v.trim()) return null;
+  try {
+    const u = new URL(v.trim());
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+    if (u.protocol !== 'https:' && !(local && u.protocol === 'http:')) return null;
+    if (u.username || u.password || u.search || u.hash) return null;
+    return u.toString().replace(/\/$/, '');
+  } catch { return null; }
+}
+function cleanAdvertiseRoutes(raw: unknown): string[] | null {
+  if (raw === undefined || raw === null || raw === '') return [];
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[\s,]+/).filter(Boolean) : null;
+  if (!list || list.length > 16) return null;
+  const out: string[] = [];
+  for (const item of list) {
+    const cidr = normalizeIpRule(item);
+    if (!cidr) return null;
+    if (!out.includes(cidr)) out.push(cidr);
+  }
+  return out;
+}
+
 /**
  * Sanitizes one stored outbound; null when it cannot work at all (missing
  * host/key). Used by migration so old/hand-edited data never breaks boot:
@@ -1292,7 +1355,7 @@ function normalizeReserved(value: unknown): number[] | null {
 function sanitizeOutbound(raw: unknown): OutboundDef | null {
   if (!isPlainObject(raw) || !validOutboundId(raw.id)) return null;
   const type = raw.type;
-  if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp') return null;
+  if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale') return null;
   if (type === 'direct') {
     return { id: DIRECT_OUTBOUND_ID, name: 'Direct', type, enabled: true };
   }
@@ -1319,6 +1382,28 @@ function sanitizeOutbound(raw: unknown): OutboundDef | null {
       ...(localAddress6 ? { localAddress6 } : {}),
       ...(reserved ? { reserved } : {}),
       mtu: Number.isInteger(mtu) && mtu >= 576 && mtu <= 1500 ? mtu : WARP_DEFAULT_MTU,
+    };
+  }
+  if (type === 'tailscale') {
+    if (!isValidTailscaleAuthKey(raw.authKey)) return null;
+    const hostname = raw.hostname ? normalizeTailscaleHostname(raw.hostname) : undefined;
+    if (raw.hostname && !hostname) return null;
+    const controlUrl = raw.controlUrl ? normalizeTailscaleControlUrl(raw.controlUrl) : undefined;
+    if (raw.controlUrl && !controlUrl) return null;
+    const exitNode = typeof raw.exitNode === 'string' ? raw.exitNode.trim().toLowerCase() : '';
+    if (exitNode && !isValidHost(exitNode)) return null;
+    const advertiseRoutes = cleanAdvertiseRoutes(raw.advertiseRoutes);
+    if (!advertiseRoutes) return null;
+    if (exitNode && raw.advertiseExitNode === true) return null;
+    return {
+      id: raw.id, name, type, enabled,
+      authKey: (raw.authKey as string).trim(),
+      ...(hostname ? { hostname } : {}),
+      ...(controlUrl ? { controlUrl } : {}),
+      ...(exitNode ? { exitNode } : {}),
+      acceptRoutes: raw.acceptRoutes === true,
+      advertiseExitNode: raw.advertiseExitNode === true,
+      ...(advertiseRoutes.length ? { advertiseRoutes } : {}),
     };
   }
   const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
@@ -1424,8 +1509,8 @@ export function validateOutboundSettingsInput(
   for (const raw of input.outbounds as unknown[]) {
     if (!isPlainObject(raw)) return fail('Each outbound must be an object', 'outbounds');
     const type = raw.type;
-    if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp') {
-      return fail('Outbound type must be direct, socks, http or warp', 'outbounds');
+    if (type !== 'direct' && type !== 'socks' && type !== 'http' && type !== 'warp' && type !== 'tailscale') {
+      return fail('Outbound type must be direct, socks, http, warp or tailscale', 'outbounds');
     }
     let id = typeof raw.id === 'string' ? raw.id.trim() : '';
     if (type === 'direct') {
@@ -1496,6 +1581,44 @@ export function validateOutboundSettingsInput(
         ...(localAddress6 ? { localAddress6 } : {}),
         ...(reserved ? { reserved } : {}),
         mtu,
+      });
+      continue;
+    }
+    if (type === 'tailscale') {
+      const authKey = keepSecret(raw.authKey, prior?.authKey).trim();
+      if (!isValidTailscaleAuthKey(authKey)) {
+        return fail(`Tailscale outbound "${name}": auth key is required (create one in the Tailscale/Headscale admin; it is stored write-only)`, 'outbounds');
+      }
+      let hostname: string | undefined;
+      if (typeof raw.hostname === 'string' && raw.hostname.trim()) {
+        hostname = normalizeTailscaleHostname(raw.hostname) || undefined;
+        if (!hostname) return fail(`Tailscale outbound "${name}": hostname must be a single DNS label (a-z, 0-9, -)`, 'outbounds');
+      }
+      let controlUrl: string | undefined;
+      if (typeof raw.controlUrl === 'string' && raw.controlUrl.trim()) {
+        controlUrl = normalizeTailscaleControlUrl(raw.controlUrl) || undefined;
+        if (!controlUrl) return fail(`Tailscale outbound "${name}": control URL must be an https URL (Headscale), without credentials/query`, 'outbounds');
+      }
+      const exitNode = typeof raw.exitNode === 'string' ? raw.exitNode.trim().toLowerCase() : '';
+      if (exitNode && !isValidHost(exitNode)) {
+        return fail(`Tailscale outbound "${name}": exit node must be a device name or tailnet IP`, 'outbounds');
+      }
+      const advertiseExitNode = raw.advertiseExitNode === true;
+      if (exitNode && advertiseExitNode) {
+        return fail(`Tailscale outbound "${name}": choose either using an exit node or advertising as one, not both`, 'outbounds');
+      }
+      const advertiseRoutes = cleanAdvertiseRoutes(raw.advertiseRoutes);
+      if (!advertiseRoutes) {
+        return fail(`Tailscale outbound "${name}": advertise routes must be at most 16 CIDRs such as 192.168.1.0/24`, 'outbounds');
+      }
+      outbounds.push({
+        id, name, type, enabled: raw.enabled !== false, authKey,
+        ...(hostname ? { hostname } : {}),
+        ...(controlUrl ? { controlUrl } : {}),
+        ...(exitNode ? { exitNode } : {}),
+        acceptRoutes: raw.acceptRoutes === true,
+        advertiseExitNode,
+        ...(advertiseRoutes.length ? { advertiseRoutes } : {}),
       });
       continue;
     }
@@ -1586,7 +1709,11 @@ export function validateOutboundSettingsInput(
 export function isOutboundRoutingActive(settings?: OutboundSettings | null): boolean {
   if (!settings) return false;
   const s = normalizeOutboundSettings(settings);
-  return s.defaultOutboundId !== DIRECT_OUTBOUND_ID || s.rules.some((r) => r.enabled);
+  return (
+    s.defaultOutboundId !== DIRECT_OUTBOUND_ID ||
+    s.rules.some((r) => r.enabled) ||
+    s.outbounds.some((o) => o.type === 'tailscale' && o.enabled)
+  );
 }
 
 /** Secrets that must be masked in logs/diagnostics. */
@@ -1596,6 +1723,7 @@ export function outboundSecrets(settings?: OutboundSettings | null): string[] {
   for (const o of settings.outbounds || []) {
     if (o.password) out.push(o.password);
     if (o.privateKey) out.push(o.privateKey);
+    if (o.authKey) out.push(o.authKey);
   }
   return out;
 }
@@ -1608,9 +1736,384 @@ export function outboundSummary(settings?: OutboundSettings | null): string {
   return `default=${def ? `${def.name} (${def.type})` : 'Direct (direct)'} rules=${activeRules}`;
 }
 
+
+// ---------------------------------------------------------------------------
+// WireGuard server (1.2.7): ONE kernel interface (tipwg0), one peer per
+// user config, under the same unified profile/subscription as every other
+// protocol. Clean-room TipUI design:
+// - The server keypair + UDP port + tunnel subnet + DNS + MTU live in
+//   AppData.wireguard; each user config carries its own client keypair,
+//   preshared key and dedicated /32 tunnel address.
+// - All WireGuard configs share inboundId WG_INBOUND_ID and the settings
+//   port, so the existing shared-inbound lifecycle rebuilds the peer set
+//   when a user is created/disabled/expired/deleted — only that peer is
+//   removed, nobody else is cut off.
+// - Traffic is counted EXACTLY per peer from `wg show tipwg0 transfer`
+//   (rx+tx deltas), so the personal cap, first-use expiry and online
+//   indicator work per user like single configs. nftables port counters
+//   are deliberately NOT used for WireGuard (they would double-count and
+//   cannot separate peers on the shared UDP port).
+// - Egress is kernel NAT (masquerade) + forwarding managed by the panel
+//   in its own nftables table; chained/WARP/Tailscale outbound routing
+//   does not apply to kernel WireGuard and the UI says so honestly.
+// - IPv4 tunnel only: AllowedIPs is 0.0.0.0/0 and clients get no IPv6
+//   address, so IPv6 cannot bypass or black-hole inside the tunnel.
+// ---------------------------------------------------------------------------
+
+export const WG_INTERFACE = 'tipwg0';
+export const WG_INBOUND_ID = 'wireguard-tipwg0';
+export const WG_DEFAULT_PORT = 51820;
+export const WG_DEFAULT_SUBNET = '10.66.0.0/24';
+export const WG_DEFAULT_DNS = ['1.1.1.1', '1.0.0.1'];
+export const WG_DEFAULT_MTU = 1420;
+export const WG_ALLOWED_IPS = ['0.0.0.0/0'];
+export const WG_KEEPALIVE_SEC = 25;
+
+export interface WireGuardSettings {
+  /** Shared UDP listen port of the tipwg0 interface. */
+  port: number;
+  /** Private IPv4 tunnel subnet, e.g. 10.66.0.0/24 (server is .1). */
+  subnet: string;
+  /** DNS servers handed to clients (inside the tunnel). */
+  dns: string[];
+  mtu: number;
+  /** Server private key. Server-side only; never sent to UI/API/logs. */
+  serverPrivateKey?: string;
+  serverPublicKey?: string;
+}
+
+export function defaultWireGuardSettings(): WireGuardSettings {
+  return {
+    port: WG_DEFAULT_PORT,
+    subnet: WG_DEFAULT_SUBNET,
+    dns: [...WG_DEFAULT_DNS],
+    mtu: WG_DEFAULT_MTU,
+  };
+}
+
+function ipv4ToNum(ip: string): number {
+  const p = ip.split('.').map(Number);
+  return ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0;
+}
+function numToIpv4(num: number): string {
+  const n = num >>> 0;
+  return `${n >>> 24}.${(n >>> 16) & 0xff}.${(n >>> 8) & 0xff}.${n & 0xff}`;
+}
+
+/** Valid tunnel subnet: private IPv4 CIDR, prefix 16..28, network address. */
+export function normalizeWireGuardSubnet(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(value.trim());
+  if (!m || !isValidIpv4(m[1])) return null;
+  const prefix = Number(m[2]);
+  if (prefix < 16 || prefix > 28) return null;
+  const num = ipv4ToNum(m[1]);
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  if ((num & mask) >>> 0 !== num) return null; // host bits set
+  const a = num >>> 24;
+  const b = (num >>> 16) & 0xff;
+  const isPrivate = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  if (!isPrivate) return null;
+  return `${m[1]}/${prefix}`;
+}
+
+/** Server tunnel address (first host of the subnet) with prefix. */
+export function wireGuardServerAddress(settings: WireGuardSettings): string {
+  const [net, prefix] = settings.subnet.split('/');
+  return `${numToIpv4(ipv4ToNum(net) + 1)}/${prefix}`;
+}
+
+function cleanWireGuardDns(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const v = item.trim();
+    if ((isValidIpv4(v) || isValidIpv6(v)) && !out.includes(v)) out.push(v);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/**
+ * Safe migration for stored WireGuard settings: missing data (every
+ * pre-1.2.7 install/backup) becomes the defaults with NO server key —
+ * the key is generated lazily on first WireGuard use, so upgrading
+ * alone changes nothing on the server. Invalid stored fields fall back
+ * to defaults; a valid stored keypair is preserved untouched.
+ */
+export function normalizeWireGuardSettings(raw: unknown): WireGuardSettings {
+  const d = defaultWireGuardSettings();
+  if (!isPlainObject(raw)) return d;
+  const port = Number(raw.port);
+  const mtu = Number(raw.mtu);
+  const dns = cleanWireGuardDns(raw.dns);
+  const out: WireGuardSettings = {
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : d.port,
+    subnet: normalizeWireGuardSubnet(raw.subnet) || d.subnet,
+    dns: dns.length ? dns : d.dns,
+    mtu: Number.isInteger(mtu) && mtu >= 576 && mtu <= 1500 ? mtu : d.mtu,
+  };
+  if (isValidWireGuardKey(raw.serverPrivateKey)) {
+    out.serverPrivateKey = (raw.serverPrivateKey as string).trim();
+    // Public key is always re-derived so a hand-edited pair cannot
+    // silently diverge from the private key clients must trust.
+    out.serverPublicKey = wireGuardPublicKeyFromPrivate(out.serverPrivateKey) || undefined;
+  }
+  return out;
+}
+
+export interface WireGuardSettingsInput {
+  port: number;
+  subnet: string;
+  dns: string[];
+  mtu: number;
+}
+
+/** Strict validation for the panel API (server key is never an input). */
+export function validateWireGuardSettingsInput(
+  input: unknown,
+): ValidationResult<WireGuardSettingsInput> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object', 'wireguard');
+  const port = Number(input.port ?? WG_DEFAULT_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return fail('WireGuard port must be an integer between 1 and 65535', 'port');
+  }
+  const subnet = normalizeWireGuardSubnet(input.subnet ?? WG_DEFAULT_SUBNET);
+  if (!subnet) {
+    return fail(
+      'WireGuard subnet must be a private IPv4 network such as 10.66.0.0/24 (prefix 16-28)',
+      'subnet',
+    );
+  }
+  const dnsRaw = Array.isArray(input.dns)
+    ? input.dns
+    : typeof input.dns === 'string'
+      ? input.dns.split(/[,\s]+/).filter(Boolean)
+      : WG_DEFAULT_DNS;
+  if (dnsRaw.length < 1 || dnsRaw.length > 4) {
+    return fail('WireGuard DNS must contain 1 to 4 IP addresses', 'dns');
+  }
+  const dns = cleanWireGuardDns(dnsRaw);
+  if (dns.length !== dnsRaw.length) {
+    return fail('WireGuard DNS entries must be valid IP addresses', 'dns');
+  }
+  const mtu = Number(input.mtu ?? WG_DEFAULT_MTU);
+  if (!Number.isInteger(mtu) || mtu < 576 || mtu > 1500) {
+    return fail('WireGuard MTU must be an integer between 576 and 1500', 'mtu');
+  }
+  return { ok: true, value: { port, subnet, dns, mtu } };
+}
+
+export interface WireGuardView {
+  port: number;
+  subnet: string;
+  serverAddress: string;
+  dns: string[];
+  mtu: number;
+  interfaceName: string;
+  serverPublicKey: string | null;
+  hasServerKey: boolean;
+  peerCount: number;
+  activePeerCount: number;
+  counting: 'per-peer';
+}
+
+/** Masked view for the panel API: the server private key never leaves. */
+export function buildWireGuardView(
+  settings: WireGuardSettings | null | undefined,
+  configs: StoredConfig[] = [],
+): WireGuardView {
+  const s = normalizeWireGuardSettings(settings);
+  const peers = configs.filter((c) => normalizeProtocol(c.protocol) === 'wireguard');
+  return {
+    port: s.port,
+    subnet: s.subnet,
+    serverAddress: wireGuardServerAddress(s),
+    dns: s.dns,
+    mtu: s.mtu,
+    interfaceName: WG_INTERFACE,
+    serverPublicKey: s.serverPublicKey || null,
+    hasServerKey: Boolean(s.serverPrivateKey),
+    peerCount: peers.length,
+    activePeerCount: peers.filter((c) => c.status === 'active' && !isExpired(c)).length,
+    counting: 'per-peer',
+  };
+}
+
+/**
+ * Real X25519 keypair in WireGuard encoding (base64, clamped private
+ * scalar exactly like `wg genkey`). Node's X25519 does the same
+ * clamping internally, so the derived public key matches `wg pubkey`.
+ */
+export function generateWireGuardKeyPair(): { privateKey: string; publicKey: string } {
+  const raw = crypto.randomBytes(32);
+  raw[0] &= 248;
+  raw[31] = (raw[31] & 127) | 64;
+  const privateKey = raw.toString('base64');
+  const publicKey = wireGuardPublicKeyFromPrivate(privateKey);
+  if (!publicKey) throw new Error('WireGuard key generation failed');
+  return { privateKey, publicKey };
+}
+
+export function wireGuardPublicKeyFromPrivate(privateKey: unknown): string | null {
+  if (!isValidWireGuardKey(privateKey)) return null;
+  try {
+    // PKCS#8 DER wrapping of the raw 32-byte scalar. (Node rejects a
+    // JWK OKP private key without the public `x` member, which is
+    // exactly what we are trying to derive.)
+    const der = Buffer.concat([
+      Buffer.from('302e020100300506032b656e04220420', 'hex'),
+      Buffer.from((privateKey as string).trim(), 'base64'),
+    ]);
+    const priv = crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+    const pub = crypto.createPublicKey(priv).export({ format: 'jwk' }) as { x?: string };
+    if (!pub.x) return null;
+    return Buffer.from(pub.x, 'base64url').toString('base64');
+  } catch {
+    return null;
+  }
+}
+
+export function generateWireGuardPresharedKey(): string {
+  return crypto.randomBytes(32).toString('base64');
+}
+
+/** True when addr is a usable host /32 inside the settings subnet. */
+export function isValidWireGuardAddress(
+  settings: WireGuardSettings,
+  addr: unknown,
+): addr is string {
+  if (typeof addr !== 'string') return false;
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/32$/.exec(addr.trim());
+  if (!m || !isValidIpv4(m[1])) return false;
+  const [net, prefixRaw] = settings.subnet.split('/');
+  const prefix = Number(prefixRaw);
+  const base = ipv4ToNum(net);
+  const num = ipv4ToNum(m[1]);
+  const size = 2 ** (32 - prefix);
+  // .0 network, .1 server, last = broadcast: peers start at .2.
+  return num >= base + 2 && num <= base + size - 2;
+}
+
+/**
+ * Next free dedicated tunnel address, or null when the subnet is full.
+ * Deterministic lowest-free so addresses stay stable and auditable.
+ */
+export function allocateWireGuardAddress(
+  settings: WireGuardSettings,
+  configs: StoredConfig[],
+  excludeId?: string,
+): string | null {
+  const used = new Set<string>();
+  for (const c of configs) {
+    if (c.id === excludeId) continue;
+    if (normalizeProtocol(c.protocol) !== 'wireguard') continue;
+    const ip = (c.wgAddress || '').split('/')[0];
+    if (ip) used.add(ip);
+  }
+  const [net, prefixRaw] = settings.subnet.split('/');
+  const prefix = Number(prefixRaw);
+  const base = ipv4ToNum(net);
+  const size = 2 ** (32 - prefix);
+  for (let host = 2; host <= size - 2; host++) {
+    const ip = numToIpv4(base + host);
+    if (!used.has(ip)) return `${ip}/32`;
+  }
+  return null;
+}
+
+export interface WireGuardPeer {
+  publicKey: string;
+  presharedKey?: string;
+  address: string;
+  remark?: string;
+}
+
+/**
+ * Server interface config for `wg syncconf tipwg0 <file>` (mode 600:
+ * contains the server private key + preshared keys). Address/MTU/NAT
+ * are applied by the panel with ip/nft so syncconf can swap peers
+ * without dropping the interface or existing sessions.
+ */
+export function buildWireGuardServerConfig(
+  settings: WireGuardSettings,
+  peers: WireGuardPeer[],
+): string {
+  const lines = [
+    '# TipUI WireGuard server (tipwg0) — managed by the panel, do not edit',
+    '[Interface]',
+    `PrivateKey = ${settings.serverPrivateKey || ''}`,
+    `ListenPort = ${settings.port}`,
+    '',
+  ];
+  for (const peer of peers) {
+    if (peer.remark) lines.push(`# ${peer.remark.replace(/[\r\n]/g, ' ').slice(0, 64)}`);
+    lines.push('[Peer]', `PublicKey = ${peer.publicKey}`);
+    if (peer.presharedKey) lines.push(`PresharedKey = ${peer.presharedKey}`);
+    lines.push(`AllowedIPs = ${peer.address}`, '');
+  }
+  return lines.join('\n');
+}
+
+/** Parse `wg show <iface> transfer` (pubkey \t rx \t tx per line). */
+export function parseWireGuardTransfer(
+  output: string,
+): Record<string, { rxBytes: number; txBytes: number }> {
+  const out: Record<string, { rxBytes: number; txBytes: number }> = {};
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length !== 3 || !isValidWireGuardKey(parts[0])) continue;
+    const rx = Number(parts[1]);
+    const tx = Number(parts[2]);
+    if (!Number.isFinite(rx) || !Number.isFinite(tx) || rx < 0 || tx < 0) continue;
+    out[parts[0]] = { rxBytes: rx, txBytes: tx };
+  }
+  return out;
+}
+
+/** Parse `wg show <iface> latest-handshakes` (pubkey \t unix-seconds). */
+export function parseWireGuardHandshakes(output: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length !== 2 || !isValidWireGuardKey(parts[0])) continue;
+    const ts = Number(parts[1]);
+    if (Number.isFinite(ts) && ts > 0) out[parts[0]] = ts;
+  }
+  return out;
+}
+
+/**
+ * Apply one peer's cumulative kernel counters to a config: exact
+ * per-user rx+tx delta, first-use clock, online signal and history.
+ * Counter resets (interface recreated / peer re-added) count from the
+ * new baseline via counterDelta instead of going negative or double.
+ */
+export function applyWireGuardTraffic(
+  cfg: StoredConfig,
+  rxBytes: number,
+  txBytes: number,
+  now: Date = new Date(),
+): number {
+  const delta =
+    counterDelta(rxBytes, cfg.wgLastRxBytes) + counterDelta(txBytes, cfg.wgLastTxBytes);
+  cfg.wgLastRxBytes = rxBytes;
+  cfg.wgLastTxBytes = txBytes;
+  if (delta > 0) {
+    cfg.trafficUsedBytes += delta;
+    markTrafficUse(cfg, delta, now);
+    cfg.trafficHistory = [
+      ...(cfg.trafficHistory || []),
+      { t: now.toISOString(), usedBytes: cfg.trafficUsedBytes },
+    ].slice(-72);
+  }
+  return delta;
+}
+
 // --- Engine support matrix (honest per-core capabilities) ------------------
 
-export type OutboundEngine = 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd';
+export type OutboundEngine = 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel';
 export interface OutboundEngineSupport {
   protocol: ConfigProtocol;
   /** Shared-inbound variant (AnyTLS on sing-box instead of anytls-go). */
@@ -1620,6 +2123,8 @@ export interface OutboundEngineSupport {
   chain: boolean;
   /** WARP/WireGuard egress applies. */
   warp: boolean;
+  /** Tailscale endpoint egress applies (sing-box only, 1.2.7). */
+  tailscale: boolean;
   domainRouting: boolean;
   ipRouting: boolean;
   /** Sniffed protocols this engine can route on. */
@@ -1634,27 +2139,28 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
   if (isSingBoxProtocol(p) || (p === 'anytls' && shared)) {
     return {
       protocol: p, shared: p === 'anytls' ? shared : false, engine: 'sing-box',
-      chain: true, warp: true, domainRouting: true, ipRouting: true,
+      chain: true, warp: true, tailscale: true, domainRouting: true, ipRouting: true,
       protocolRouting: [...ROUTING_PROTOCOLS], networkRouting: true, directOnly: false,
     };
   }
   if (isXrayProtocol(p)) {
     return {
       protocol: p, shared: false, engine: 'xray',
-      chain: true, warp: true, domainRouting: true, ipRouting: true,
+      chain: true, warp: true, tailscale: false, domainRouting: true, ipRouting: true,
       protocolRouting: ['http', 'tls', 'quic', 'bittorrent'], networkRouting: true, directOnly: false,
     };
   }
   if (p === 'hysteria2') {
     return {
       protocol: p, shared: false, engine: 'hysteria2',
-      chain: true, warp: false, domainRouting: true, ipRouting: true,
+      chain: true, warp: false, tailscale: false, domainRouting: true, ipRouting: true,
       protocolRouting: [], networkRouting: true, directOnly: false,
     };
   }
   return {
-    protocol: p, shared: false, engine: p === 'ssh' ? 'sshd' : 'anytls-go',
-    chain: false, warp: false, domainRouting: false, ipRouting: false,
+    protocol: p, shared: false,
+    engine: p === 'ssh' ? 'sshd' : p === 'wireguard' ? 'wireguard-kernel' : 'anytls-go',
+    chain: false, warp: false, tailscale: false, domainRouting: false, ipRouting: false,
     protocolRouting: [], networkRouting: false, directOnly: true,
   };
 }
@@ -1663,7 +2169,7 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
 export function outboundEngineMatrix(): OutboundEngineSupport[] {
   const protocols: ConfigProtocol[] = [
     'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
-    'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh',
+    'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh', 'wireguard',
   ];
   return [
     outboundEngineSupport('anytls', false),
@@ -1672,9 +2178,10 @@ export function outboundEngineMatrix(): OutboundEngineSupport[] {
   ];
 }
 
-export interface OutboundViewEntry extends Omit<OutboundDef, 'password' | 'privateKey'> {
+export interface OutboundViewEntry extends Omit<OutboundDef, 'password' | 'privateKey' | 'authKey'> {
   hasPassword: boolean;
   hasPrivateKey: boolean;
+  hasAuthKey: boolean;
 }
 export interface OutboundView {
   outbounds: OutboundViewEntry[];
@@ -1689,8 +2196,8 @@ export function buildOutboundView(settings?: OutboundSettings | null): OutboundV
   const s = normalizeOutboundSettings(settings);
   return {
     outbounds: s.outbounds.map((o) => {
-      const { password, privateKey, ...rest } = o;
-      return { ...rest, hasPassword: Boolean(password), hasPrivateKey: Boolean(privateKey) };
+      const { password, privateKey, authKey, ...rest } = o;
+      return { ...rest, hasPassword: Boolean(password), hasPrivateKey: Boolean(privateKey), hasAuthKey: Boolean(authKey) };
     }),
     defaultOutboundId: s.defaultOutboundId,
     rules: s.rules,
@@ -1721,7 +2228,7 @@ function effectiveOutbounds(
         ? outboundEngineSupport('hysteria2')
         : outboundEngineSupport('anytls');
   const list = s.outbounds.filter(
-    (o) => o.enabled && (o.type !== 'warp' || support.warp) && (support.chain || o.type === 'direct'),
+    (o) => o.enabled && (o.type !== 'warp' || support.warp) && (o.type !== 'tailscale' || support.tailscale) && (support.chain || o.type === 'direct'),
   );
   const ids = new Set(list.map((o) => o.id));
   const defaultId = ids.has(s.defaultOutboundId) ? s.defaultOutboundId : DIRECT_OUTBOUND_ID;
@@ -1738,9 +2245,16 @@ function effectiveOutbounds(
   // targets, direct): an unused WARP endpoint would otherwise start
   // handshaking on every core for no reason.
   const usedIds = new Set([DIRECT_OUTBOUND_ID, defaultId, ...rules.map((r) => r.outboundId)]);
+  // A Tailscale endpoint is always emitted on sing-box: the automatic
+  // 100.64.0.0/10 tailnet route must work even when it is neither the
+  // default nor a rule target. (WARP stays unused-until-selected.)
+  for (const o of list) if (o.type === 'tailscale') usedIds.add(o.id);
+  const emitted = list.filter((o) => usedIds.has(o.id));
   return {
-    list: list.filter((o) => usedIds.has(o.id)), defaultId, rules,
-    active: defaultId !== DIRECT_OUTBOUND_ID || rules.length > 0,
+    list: emitted, defaultId, rules,
+    active:
+      defaultId !== DIRECT_OUTBOUND_ID || rules.length > 0 ||
+      emitted.some((o) => o.type === 'tailscale'),
   };
 }
 
@@ -1748,8 +2262,16 @@ function outboundTag(id: string): string {
   return id === DIRECT_OUTBOUND_ID ? 'direct' : id;
 }
 
-/** sing-box outbounds/endpoints/route for the server config. */
-export function buildSingBoxOutboundParts(settings?: OutboundSettings | null): {
+/** sing-box outbounds/endpoints/route for the server config.
+ *  opts.tailscaleStateRoot: directory under which each Tailscale
+ *  endpoint keeps its node state. The server passes an absolute path
+ *  plus a per-inbound suffix so several sing-box processes never share
+ *  (and corrupt) one node identity — each inbound joins as its own
+ *  tailnet device, which the UI states honestly. */
+export function buildSingBoxOutboundParts(
+  settings?: OutboundSettings | null,
+  opts: { tailscaleStateRoot?: string } = {},
+): {
   outbounds: Array<Record<string, unknown>>;
   endpoints?: Array<Record<string, unknown>>;
   route: Record<string, unknown>;
@@ -1772,6 +2294,19 @@ export function buildSingBoxOutboundParts(settings?: OutboundSettings | null): {
         ...(o.username ? { username: o.username } : {}),
         ...(o.password ? { password: o.password } : {}),
         ...(o.type === 'socks' ? { version: '5' } : {}),
+      });
+    } else if (o.type === 'tailscale') {
+      const root = (opts.tailscaleStateRoot || 'tailscale-state').replace(/\/+$/, '');
+      endpoints.push({
+        type: 'tailscale', tag: outboundTag(o.id),
+        state_directory: `${root}/${o.id}`,
+        auth_key: o.authKey,
+        ...(o.hostname ? { hostname: o.hostname } : {}),
+        ...(o.controlUrl ? { control_url: o.controlUrl } : {}),
+        accept_routes: Boolean(o.acceptRoutes),
+        ...(o.exitNode ? { exit_node: o.exitNode } : {}),
+        ...(o.advertiseExitNode ? { advertise_exit_node: true } : {}),
+        ...(o.advertiseRoutes?.length ? { advertise_routes: o.advertiseRoutes } : {}),
       });
     } else {
       endpoints.push({
@@ -1802,6 +2337,13 @@ export function buildSingBoxOutboundParts(settings?: OutboundSettings | null): {
     if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, outbound: tag });
     if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
       routeRules.push({ network: rule.network, outbound: tag });
+    }
+  }
+  // Tailnet addresses (100.64.0.0/10) are "private" to the reject rule
+  // below; when a Tailscale endpoint is in use they must reach it.
+  for (const o of eff.list) {
+    if (o.type === 'tailscale') {
+      routeRules.push({ ip_cidr: ['100.64.0.0/10'], outbound: outboundTag(o.id) });
     }
   }
   routeRules.push({ ip_is_private: true, action: 'reject' });
@@ -2938,6 +3480,8 @@ export interface NormalizedConfigInput {
   extraHosts: string[];
   /** External subscriptions merged into this config's outputs (1.2.4). */
   externalSubs: Array<{ id?: string; name: string; url: string; enabled: boolean }>;
+  /** WireGuard (1.2.7) requested tunnel address /32; undefined = auto. */
+  wgAddress?: string;
 }
 
 export function validateConfigInput(
@@ -2957,8 +3501,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls'].includes(input.protocol as string)) {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic' or 'shadowtls'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard'].includes(input.protocol as string)) {
+      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls' or 'wireguard'", 'protocol');
     }
     protocol = input.protocol as ConfigProtocol;
   }
@@ -3029,15 +3573,15 @@ export function validateConfigInput(
       }
       sni = input.sni.trim().toLowerCase();
     }
-  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022') {
-    // SSH/WS/gRPC/VMess/SS2022 have no user-chosen SNI.
+  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022' || protocol === 'wireguard') {
+    // SSH/WS/gRPC/VMess/SS2022/WireGuard have no user-chosen SNI.
     sni = '';
   } else if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic' || protocol === 'wireguard') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless' || protocol === 'shadowtls') {
@@ -3185,12 +3729,19 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
+  let wgAddress: string | undefined;
+  if (protocol === 'wireguard' && input.wgAddress !== undefined && input.wgAddress !== null && input.wgAddress !== '') {
+    if (typeof input.wgAddress !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}\/32$/.test(input.wgAddress.trim()) || !isValidIpv4(input.wgAddress.trim().split('/')[0])) {
+      return fail('wgAddress must be an IPv4 /32 such as 10.66.0.2/32 (leave empty to auto-assign)', 'wgAddress');
+    }
+    wgAddress = input.wgAddress.trim();
+  }
   const extraHostsChecked = validateExtraHosts(input.extraHosts);
   if (!extraHostsChecked.ok) return fail(extraHostsChecked.error || 'invalid extraHosts', 'extraHosts');
   const externalSubsChecked = validateExternalSubs(input.externalSubs);
   if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress } };
 }
 
 // ---------------------------------------------------------------------------
@@ -3463,6 +4014,13 @@ export interface LinkParams {
   /** TUIC congestion control; missing = bbr. */
   congestionControl?: TuicCongestion;
   shadowtlsInnerKey?: string;
+  /** WireGuard (1.2.7) client credential + server peer data. */
+  wgPrivateKey?: string;
+  wgServerPublicKey?: string;
+  wgPresharedKey?: string;
+  wgAddress?: string;
+  wgDns?: string[];
+  wgMtu?: number;
   /** Extra addresses for the same config (1.2.4); expanded by
    *  expandLinkParamsHosts into one entry per address. */
   extraHosts?: string[];
@@ -3811,6 +4369,7 @@ export function buildSingBoxServerConfig(opts: {
   certFile?: string; keyFile?: string; serverName?: string;
   uuid?: string; congestionControl?: TuicCongestion; shadowtlsInnerKey?: string; shadowtlsInnerPort?: number; handshakeServer?: string;
   outboundSettings?: OutboundSettings | null;
+  tailscaleStateRoot?: string;
 }): Record<string, unknown> {
   const users = opts.users?.length
     ? opts.users
@@ -3820,7 +4379,7 @@ export function buildSingBoxServerConfig(opts: {
     return { log:{level:'warn',timestamp:true}, inbounds:[
       { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
       { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
-    ], ...buildSingBoxOutboundParts(opts.outboundSettings) };
+    ], ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }) };
   }
   const inbound: Record<string, unknown> =
     opts.protocol === 'tuic'
@@ -3873,7 +4432,7 @@ export function buildSingBoxServerConfig(opts: {
   return {
     log: { level: 'warn', timestamp: true },
     inbounds: [inbound],
-    ...buildSingBoxOutboundParts(opts.outboundSettings),
+    ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }),
   };
 }
 
@@ -3884,6 +4443,50 @@ export function generateShadowTlsLink(params: LinkParams): string {
   query.set('inner_method', SHADOWTLS_INNER_METHOD);
   return `shadowtls://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
+/** WireGuard share link (de-facto wireguard:// form). The private key
+ *  is the userinfo, like every other protocol's credential link. */
+export function generateWireGuardLink(params: LinkParams): string {
+  const query = new URLSearchParams();
+  if (params.wgServerPublicKey) query.set('publickey', params.wgServerPublicKey);
+  if (params.wgPresharedKey) query.set('presharedkey', params.wgPresharedKey);
+  if (params.wgAddress) query.set('address', params.wgAddress);
+  query.set('allowedips', WG_ALLOWED_IPS.join(','));
+  if (params.wgDns?.length) query.set('dns', params.wgDns.join(','));
+  query.set('mtu', String(params.wgMtu || WG_DEFAULT_MTU));
+  query.set('persistentkeepalive', String(WG_KEEPALIVE_SEC));
+  return (
+    `wireguard://${encodeURIComponent(params.wgPrivateKey || '')}@${hostForUrl(params.host)}:${params.port}` +
+    `?${query.toString()}#${encodeURIComponent(params.remark)}`
+  );
+}
+
+/** Standard WireGuard client .conf (also the QR payload: the official
+ *  WireGuard apps import exactly this text from a QR code). */
+export function generateWireGuardClientConfig(params: LinkParams): string {
+  const endpoint = isValidIpv6(params.host) ? `[${params.host}]:${params.port}` : `${params.host}:${params.port}`;
+  const lines = [
+    `# ${params.remark.replace(/[\r\n]/g, ' ').slice(0, 64)} — TipUI WireGuard`,
+    '[Interface]',
+    `PrivateKey = ${params.wgPrivateKey || ''}`,
+    `Address = ${params.wgAddress || ''}`,
+  ];
+  if (params.wgDns?.length) lines.push(`DNS = ${params.wgDns.join(', ')}`);
+  lines.push(
+    `MTU = ${params.wgMtu || WG_DEFAULT_MTU}`,
+    '',
+    '[Peer]',
+    `PublicKey = ${params.wgServerPublicKey || ''}`,
+  );
+  if (params.wgPresharedKey) lines.push(`PresharedKey = ${params.wgPresharedKey}`);
+  lines.push(
+    `Endpoint = ${endpoint}`,
+    `AllowedIPs = ${WG_ALLOWED_IPS.join(', ')}`,
+    `PersistentKeepalive = ${WG_KEEPALIVE_SEC}`,
+    '',
+  );
+  return lines.join('\n');
+}
+
 export function generateDirectLink(params: LinkParams): string {
   const p = normalizeProtocol(params.protocol);
   return p === 'hysteria2' ? generateHysteria2Link(params)
@@ -3896,6 +4499,7 @@ export function generateDirectLink(params: LinkParams): string {
     : p === 'ss2022' ? generateSs2022Link(params)
     : p === 'tuic' ? generateTuicLink(params)
     : p === 'shadowtls' ? generateShadowTlsLink(params)
+    : p === 'wireguard' ? generateWireGuardLink(params)
     : generateAnyTlsLink(params);
 }
 
@@ -4133,6 +4737,34 @@ export function singBoxOutbounds(
       ...direct,
     ];
   }
+  if (normalizeProtocol(params.protocol) === 'wireguard') {
+    // sing-box models WireGuard as an ENDPOINT, not an outbound; the
+    // full-config builder moves it to endpoints[] and the selector /
+    // route final reference its tag like any outbound.
+    return [
+      {
+        type: 'wireguard',
+        tag: tagBase,
+        mtu: params.wgMtu || WG_DEFAULT_MTU,
+        address: [params.wgAddress || ''],
+        private_key: params.wgPrivateKey || '',
+        peers: [
+          {
+            address: params.host,
+            port: params.port,
+            public_key: params.wgServerPublicKey || '',
+            ...(params.wgPresharedKey ? { pre_shared_key: params.wgPresharedKey } : {}),
+            allowed_ips: [...WG_ALLOWED_IPS],
+            persistent_keepalive_interval: WG_KEEPALIVE_SEC,
+          },
+        ],
+        ...(options.hiddify
+          ? {}
+          : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
   if (normalizeProtocol(params.protocol) === 'ssh') {
     return [
       {
@@ -4261,13 +4893,23 @@ export function generateSingBoxFullMulti(
   // Our own entries stay first (AnyTLS is the selector default);
   // external entries follow inside the same one profile.
   const allSelectorTags = [...selectorTags, ...extraTags.filter((tag) => !selectorTags.includes(tag))];
+  // WireGuard (and any external endpoint) belongs in endpoints[], not
+  // outbounds[] — sing-box rejects it there. Selector tags reference
+  // endpoint tags exactly like outbound tags.
+  const isEndpoint = (o: Record<string, unknown>) => o.type === 'wireguard' || o.type === 'tailscale';
+  const endpoints = [
+    ...memberOutbounds.filter(isEndpoint),
+    ...extras.filter((e) => isEndpoint(e) && !selectorTags.includes(e.tag as string)),
+  ];
+  const plainOutbounds = memberOutbounds.filter((o) => !isEndpoint(o));
+  const plainExtras = extras.filter((e) => !isEndpoint(e));
   const outbounds =
     list.length === 1 && extras.length === 0
-      ? [...memberOutbounds, { type: 'direct', tag: 'direct' }]
+      ? [...plainOutbounds, { type: 'direct', tag: 'direct' }]
       : [
           { type: 'selector', tag: 'proxy', outbounds: allSelectorTags, default: allSelectorTags[0] },
-          ...memberOutbounds,
-          ...extras.filter((e) => !selectorTags.includes(e.tag as string)),
+          ...plainOutbounds,
+          ...plainExtras.filter((e) => !selectorTags.includes(e.tag as string)),
           { type: 'direct', tag: 'direct' },
         ];
   return {
@@ -4296,6 +4938,7 @@ export function generateSingBoxFullMulti(
       final: 'dns-remote',
       strategy: 'ipv4_only',
     },
+    ...(endpoints.length ? { endpoints } : {}),
     inbounds: [
       {
         type: 'tun',
@@ -4555,6 +5198,21 @@ export function generateClashMulti(
         `    cipher: ${SHADOWTLS_INNER_METHOD}`,`    password: ${yamlString(item.shadowtlsInnerKey || '')}`,'    udp: false',
         '    plugin: shadow-tls','    plugin-opts:',`      host: ${yamlString(effectiveSni(item.sni || DEFAULT_REALITY_SNI))}`,
         `      password: ${yamlString(item.password)}`,'      version: 3',
+      );
+    } else if (proto === 'wireguard') {
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        '    type: wireguard',
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    ip: ${yamlString((item.wgAddress || '').split('/')[0])}`,
+        `    private-key: ${yamlString(item.wgPrivateKey || '')}`,
+        `    public-key: ${yamlString(item.wgServerPublicKey || '')}`,
+        ...(item.wgPresharedKey ? [`    pre-shared-key: ${yamlString(item.wgPresharedKey)}`] : []),
+        `    allowed-ips: [${WG_ALLOWED_IPS.map((x) => yamlString(x)).join(', ')}]`,
+        `    persistent-keepalive: ${WG_KEEPALIVE_SEC}`,
+        `    mtu: ${item.wgMtu || WG_DEFAULT_MTU}`,
+        '    udp: true',
       );
     } else if (isSsh) {
       lines.push(
@@ -4837,12 +5495,33 @@ export function outboundFromLink(link: string): Array<Record<string, unknown>> |
         },
       ];
     }
+    case 'wireguard': {
+      const privateKey = user;
+      const publicKey = q.get('publickey') || q.get('public_key') || '';
+      const address = q.get('address') || '';
+      if (!isValidWireGuardKey(privateKey) || !isValidWireGuardKey(publicKey)) return null;
+      if (!/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(address) || !isValidIpv4(address.split('/')[0])) return null;
+      const preshared = q.get('presharedkey') || q.get('pre_shared_key') || '';
+      if (preshared && !isValidWireGuardKey(preshared)) return null;
+      const mtu = Number(q.get('mtu') || WG_DEFAULT_MTU);
+      return [{
+        type: 'wireguard', tag: name,
+        mtu: Number.isInteger(mtu) && mtu >= 576 && mtu <= 1500 ? mtu : WG_DEFAULT_MTU,
+        address: [address], private_key: privateKey,
+        peers: [{
+          address: host, port, public_key: publicKey,
+          ...(preshared ? { pre_shared_key: preshared } : {}),
+          allowed_ips: [...WG_ALLOWED_IPS],
+          persistent_keepalive_interval: WG_KEEPALIVE_SEC,
+        }],
+      }];
+    }
     default:
       return null;
   }
 }
 
-const EXTERNAL_LINK_SCHEMES = ['anytls', 'hysteria2', 'hy2', 'vless', 'vmess', 'trojan', 'ss', 'tuic', 'ssh', 'shadowtls'];
+const EXTERNAL_LINK_SCHEMES = ['anytls', 'hysteria2', 'hy2', 'vless', 'vmess', 'trojan', 'ss', 'tuic', 'ssh', 'shadowtls', 'wireguard'];
 
 /** Minimal Clash proxies YAML subset: flat fields + one nested level. */
 export function parseClashProxies(text: string): Array<Record<string, unknown>> {
@@ -5200,6 +5879,7 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       expireOnFirstUse: raw.expireOnFirstUse,
       trafficResetDays: raw.trafficResetDays,
       extraHosts: raw.extraHosts,
+      wgAddress: raw.wgAddress,
       externalSubs: Array.isArray(raw.externalSubs)
         ? raw.externalSubs.map((s: any) => ({ id: s?.id, name: s?.name, url: s?.url, enabled: s?.enabled }))
         : undefined,
@@ -5313,6 +5993,15 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
           ? raw.inboundTrafficUsedBytes
           : undefined,
       extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
+      wgPrivateKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey) ? (raw.wgPrivateKey as string).trim() : undefined,
+      wgPublicKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey)
+        ? wireGuardPublicKeyFromPrivate(raw.wgPrivateKey) || undefined
+        : undefined,
+      wgPresharedKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPresharedKey) ? (raw.wgPresharedKey as string).trim() : undefined,
+      wgAddress: v.protocol === 'wireguard' ? v.wgAddress : undefined,
+      wgLastRxBytes: v.protocol === 'wireguard' && typeof raw.wgLastRxBytes === 'number' && Number.isFinite(raw.wgLastRxBytes) ? raw.wgLastRxBytes : undefined,
+      wgLastTxBytes: v.protocol === 'wireguard' && typeof raw.wgLastTxBytes === 'number' && Number.isFinite(raw.wgLastTxBytes) ? raw.wgLastTxBytes : undefined,
+      wgLastHandshakeAt: v.protocol === 'wireguard' && typeof raw.wgLastHandshakeAt === 'string' && Number.isFinite(new Date(raw.wgLastHandshakeAt).getTime()) ? raw.wgLastHandshakeAt : undefined,
       externalSubs: v.externalSubs.length
         ? v.externalSubs.map((s, i) => {
             const rawSub = Array.isArray(raw.externalSubs)
@@ -5387,6 +6076,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
   };
 
   if (!Array.isArray((data as any).configs)) return fail('Backup configs must be an array');
+  const backupWireGuard = normalizeWireGuardSettings((data as any).wireguard);
   const configs: StoredConfig[] = [];
   const seenIds = new Set<string>();
   const seenPorts = new Set<string>();
@@ -5394,6 +6084,19 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
     const normalized = normalizeStoredConfig(rawCfg);
     if (!normalized.ok) return fail(normalized.error || 'Invalid config in backup', normalized.field);
     const cfg = normalized.value;
+    if (normalizeProtocol(cfg.protocol) === 'wireguard') {
+      // Heal to the one kernel interface identity (hand-edited or
+      // pre-1.2.7-shaped rows): shared inbound + settings port; an
+      // address outside the tunnel subnet is dropped and reallocated
+      // on first start instead of breaking the whole restore.
+      cfg.inboundId = WG_INBOUND_ID;
+      cfg.port = backupWireGuard.port;
+      cfg.sni = '';
+      cfg.sniList = [];
+      if (cfg.wgAddress && !isValidWireGuardAddress(backupWireGuard, cfg.wgAddress)) {
+        cfg.wgAddress = undefined;
+      }
+    }
     if (seenIds.has(cfg.id)) return fail(`Duplicate config id in backup: ${cfg.id}`);
     // Shared inbound members legitimately share protocol+port (1.2.4);
     // anything else on the same L4 port is still a hard conflict.
@@ -5411,6 +6114,14 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       return fail(`Duplicate config port in backup: ${cfg.port}`);
     }
     if (!isUdpProtocol(cfg.protocol) && cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
+    if (normalizeProtocol(cfg.protocol) === 'wireguard') {
+      if (cfg.wgAddress && configs.some((c) => c.wgAddress === cfg.wgAddress)) {
+        return fail(`Duplicate WireGuard tunnel address in backup: ${cfg.wgAddress}`);
+      }
+      if (cfg.wgPublicKey && configs.some((c) => c.wgPublicKey === cfg.wgPublicKey)) {
+        return fail('Duplicate WireGuard peer key in backup');
+      }
+    }
     seenIds.add(cfg.id);
     seenPorts.add(portKey);
     configs.push(cfg);
@@ -5458,6 +6169,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       tlsCenter: normalizeTlsCenter((data as any).tlsCenter, configs),
       outboundSettings: normalizeOutboundSettings((data as any).outboundSettings),
       apiTokens: normalizeApiTokens((data as any).apiTokens),
+      wireguard: backupWireGuard,
       settings,
       configs,
       auditLog,
@@ -5510,6 +6222,10 @@ export function redactLogText(text: string, secrets: string[] = []): string {
   out = out.replace(/((?:privateKey|private_key|secretKey|realityPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_+/=-]+/gi, '$1******');
   out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
   out = out.replace(/\btipui_[A-Za-z0-9_-]{16,}/g, 'tipui_******');
+  out = out.replace(/\btskey-[A-Za-z0-9_-]+/g, 'tskey-******');
+  out = out.replace(/((?:authKey|auth_key|wgPrivateKey|wgPresharedKey|serverPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_+/=-]+/gi, '$1******');
+  out = out.replace(/(wireguard:\/\/)[^@\s/]+@/gi, '$1******@');
+  out = out.replace(/\b(PrivateKey|PresharedKey)(\s*=\s*)\S+/gi, '$1$2******');
 
   out = out.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (m, a, b) => {
     if (m === '0.0.0.0' || m === '127.0.0.1') return m;
@@ -5745,6 +6461,17 @@ export interface DiagnosticInput {
   panelUrlMasked?: string;
   subscriptionUrl?: string;
   processes: DiagnosticProcess[];
+  /** WireGuard interface summary (1.2.7); never carries keys. */
+  wireguard?: {
+    installed: boolean;
+    interfaceUp: boolean;
+    port: number;
+    subnet: string;
+    peerCount: number;
+    activePeerCount: number;
+  } | null;
+  /** Tailscale outbound names only (auth keys never leave). */
+  tailscaleOutbounds?: string[];
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
 }
@@ -5884,6 +6611,14 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     `${L.traffic}: ${ta.enabled ? L.trafficOn : L.trafficOff}, method=${ta.method}` +
       `${ta.lastSyncAt ? `, ${L.lastSync}: ${ta.lastSyncAt}` : ''}${ta.error ? `, error: ${ta.error}` : ''}`,
   );
+  if (input.wireguard) {
+    lines.push(
+      `WireGuard (${WG_INTERFACE}): installed=${input.wireguard.installed ? L.yes : L.no} up=${input.wireguard.interfaceUp ? L.yes : L.no} port=${input.wireguard.port}/udp subnet=${input.wireguard.subnet} peers=${input.wireguard.activePeerCount}/${input.wireguard.peerCount} counting=per-peer`,
+    );
+  }
+  if (input.tailscaleOutbounds?.length) {
+    lines.push(`Tailscale outbounds: ${input.tailscaleOutbounds.join(', ')} (auth key masked)`);
+  }
   lines.push('');
   lines.push(`-- ${L.processes} --`);
   if (input.processes.length === 0) {

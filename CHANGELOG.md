@@ -1,5 +1,72 @@
 # Changelog — تغییرات
 
+## 1.2.7 — 2026-12-18
+
+- **WireGuard kernel interface (roadmap step 4, final s-ui step)**:
+  one shared kernel interface `tipwg0` for every WireGuard user,
+  clean-room TipUI design. Each user is a separate peer with their
+  own X25519 keypair, preshared key and dedicated tunnel /32
+  (auto-allocated lowest-free or chosen in the form), under the same
+  unified profile/subscription as every other protocol: the Hiddify
+  sing-box profile carries it as an endpoint beside AnyTLS (selector
+  default unchanged), plus `wireguard://` link, standard `.conf`
+  download and QR (the official WireGuard apps import that text),
+  Clash/Mihomo and direct outputs. Traffic is counted **exactly per
+  peer** from the kernel (`wg show tipwg0 transfer` rx+tx deltas,
+  reset-safe), so the personal traffic cap, first-use expiry, online
+  indicator, disable and delete apply per user — deleting/disabling
+  one peer syncs the interface with `wg syncconf` and never cuts the
+  others. Panel section (FA/EN, dark/light) manages UDP port
+  (default 51820), tunnel subnet (default 10.66.0.0/24), DNS and MTU,
+  and server-key rotation (current password required; clients must
+  refresh). The server private key never leaves the server; peer
+  private/preshared keys are masked in API views, logs and the
+  diagnostic report. Egress is kernel NAT masquerade + forwarding in
+  the panel's own nftables table (`inet tipui_wg`: no peer-to-peer,
+  no private/LAN destinations, peers cannot reach the panel/SSH
+  through the tunnel); chained/WARP/Tailscale outbound routing does
+  not apply to kernel WireGuard and the UI says so. IPv4 tunnel only
+  (`AllowedIPs 0.0.0.0/0`). The installer adds `wireguard-tools` +
+  `iproute2` and persists IPv4 forwarding; no interface, NAT rule or
+  server key is created until the first WireGuard user, so upgrading
+  alone changes nothing. The UDP port must also be opened in the
+  provider firewall. Missing tools/root/kernel module or a foreign
+  UDP occupant fail honestly — the panel never kills foreign
+  processes.
+- **Tailscale endpoint outbound (optional)**: a new outbound type in
+  the 1.2.5 outbounds section, applied as a sing-box `tailscale`
+  endpoint on sing-box engines only (Trojan/SS2022/TUIC/ShadowTLS/
+  shared AnyTLS; Xray/Hysteria2/AnyTLS-single/SSH/WireGuard honestly
+  stay without it, shown in the engine matrix). Auth key is
+  write-only (masked `hasAuthKey`, empty keeps the stored key, masked
+  in logs/diagnostics), with node hostname, Headscale control URL
+  (https only, empty = Tailscale SaaS), exit node **or** advertise as
+  exit node, accept-routes and advertised subnet routes. Each
+  sing-box inbound joins the tailnet as its own device with its own
+  state directory under the data dir; the 100.64.0.0/10 tailnet range
+  is routed to the endpoint automatically, before the private-IP
+  reject.
+- **Migration/backup**: pre-1.2.7 data gets inert WireGuard defaults
+  (no key, no interface) and existing profiles/processes are
+  untouched; backups round-trip WireGuard settings/peers and the
+  Tailscale outbound, hand-edited WireGuard rows heal to the shared
+  interface identity, and duplicate peer addresses/keys are rejected.
+  With this the s-ui roadmap is complete; AmneziaWG stays a separate
+  future step and was not started.
+- Verified locally: new unit tests
+  (`tests/wireguard-tailscale.test.ts`: keypair derivation against
+  the published WireGuard vector, unique IP allocation, settings/
+  input validation, per-peer counting, link/.conf/Hiddify/Clash
+  outputs, Tailscale validation + masking + sing-box endpoint,
+  migration and backup healing, secret-free diagnostics), full unit
+  suite, lint, build, shell syntax, an isolated panel smoke with
+  stub `wg`/`ip`/`nft` binaries (create WireGuard users, settings,
+  subscription outputs, disable/delete peer sync, Tailscale outbound
+  save + masked API), and `sing-box check` on the generated
+  Tailscale/WireGuard configs. Real WireGuard traffic on the server
+  and phone (provider UDP firewall, Hiddify + official WireGuard
+  app) and a real tailnet join still pending Armin's test.
+
 ## 1.2.6 — 2026-12-18
 
 - **Token API (roadmap step 3)**: programmatic access for bots and

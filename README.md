@@ -1,11 +1,11 @@
 # TipsTopNetwork TipUI
 
-پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 و WireGuard زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
-Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, ShadowTLS, SSH
-and Hysteria2 under one user profile and one subscription. The AnyTLS core
+Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, ShadowTLS, SSH,
+Hysteria2 and WireGuard under one user profile and one subscription. The AnyTLS core
 is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
@@ -290,6 +290,52 @@ subscription before enabling SSL; since 1.0.7 SSL setup rejects such a
 conflict before changing anything and never kills a process. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
 
+## WireGuard و Tailscale — WireGuard & Tailscale (از 1.2.7)
+
+- **WireGuard کرنلی:** یک اینترفیس مشترک `tipwg0` برای همه کاربران
+  WireGuard؛ هر کاربر peer جدا با کلید و IP داخلی اختصاصی خودش
+  (پیش‌فرض پورت UDP ‏51820 و زیرشبکه `10.66.0.0/24`، قابل تنظیم در
+  بخش WireGuard پنل همراه DNS و MTU و چرخش کلید سرور با رمز فعلی).
+  زیر همان پروفایل و اشتراک واحد کاربر است: در پروفایل Hiddify به‌صورت
+  endpoint کنار بقیه پروتکل‌ها می‌نشیند (AnyTLS پیش‌فرض selector
+  می‌ماند) و لینک `wireguard://`، فایل `.conf` و QR استاندارد (اپ
+  رسمی WireGuard مستقیم می‌خواند) و خروجی Clash هم دارد. شمارش
+  ترافیک دقیق per-peer از کرنل است، پس سقف حجم و انقضا و غیرفعال‌کردن
+  شخصی اعمال می‌شود و حذف یک کاربر بقیه را قطع نمی‌کند. خروجی NAT
+  مستقیم است و مسیریابی outbound روی آن اعمال نمی‌شود؛ تونل فقط
+  IPv4 است. نصب‌کننده `wireguard-tools` و `iproute2` را نصب و
+  IPv4 forwarding را فعال می‌کند، ولی تا ساخت اولین کاربر WireGuard
+  هیچ اینترفیس/کلیدی ساخته نمی‌شود. **پورت UDP باید در فایروال
+  ارائه‌دهنده/VPS هم باز باشد.**
+- **Tailscale (اختیاری):** در بخش خروجی‌ها یک outbound از نوع
+  Tailscale بسازید: auth key فقط نوشتنی است (هرگز به مرورگر
+  برنمی‌گردد و در لاگ/گزارش ماسک است)، hostname نود، آدرس Headscale
+  (خالی = خود Tailscale)، exit node یا تبلیغ به‌عنوان exit node،
+  accept-routes و مسیرهای تبلیغی. فقط روی موتورهای sing-box اعمال
+  می‌شود و هر inbound به‌عنوان دستگاه جدا وارد tailnet می‌شود؛
+  بازه `100.64.0.0/10` خودکار به همین endpoint مسیریابی می‌شود.
+
+**WireGuard & Tailscale (since 1.2.7):** one shared kernel interface
+`tipwg0` for every WireGuard user — each user is a separate peer with
+their own keys and dedicated tunnel IP (default UDP 51820,
+`10.66.0.0/24`; port/subnet/DNS/MTU and server-key rotation live in
+the panel's WireGuard section). It sits in the same unified
+profile/subscription: a sing-box endpoint in the Hiddify profile
+(AnyTLS stays the selector default), `wireguard://` link, standard
+`.conf` download and QR (imported directly by the official WireGuard
+apps) and Clash output. Traffic counting is exact per peer from the
+kernel, so personal cap/expiry/disable apply and deleting one user
+never cuts the others. Egress is direct NAT (outbound routing does
+not apply); IPv4 tunnel only. The installer adds `wireguard-tools` +
+`iproute2` and enables IPv4 forwarding, but no interface/key exists
+until the first WireGuard user. **Open the UDP port in the provider
+firewall too.** Tailscale is an optional outbound type: write-only
+auth key (masked everywhere), node hostname, Headscale control URL
+(empty = Tailscale SaaS), exit node or advertise-as-exit,
+accept-routes and advertised routes; sing-box engines only, each
+inbound joins the tailnet as its own device, and `100.64.0.0/10` is
+routed to the endpoint automatically.
+
 ## API توکنی — Token API (از 1.2.6)
 
 برای ربات تلگرام یا پنل فروش: در **تنظیمات ← API و توکن دسترسی** توکن
@@ -434,6 +480,26 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## نسخه 1.2.7
+
+WireGuard کرنلی روی اینترفیس مشترک `tipwg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، لینک/فایل/QR و endpoint در اشتراک واحد Hiddify) و outbound اختیاری Tailscale روی sing-box با auth key ماسک‌شده، hostname/Headscale/exit node. با این نسخه نقشه s-ui تمام شد؛ AmneziaWG قدم جدا و آینده است.
+
+## نسخه 1.2.6
+
+API توکنی برای ربات/پنل فروش: توکن فقط با هش ذخیره، اسکوپ خواندن/نوشتن، انقضا و ابطال، rate-limit و audit، زیر مسیر مخفی پنل.
+
+## نسخه 1.2.5
+
+خروجی‌های زنجیره‌ای SOCKS/HTTP و WARP و قوانین مسیریابی دامنه/IP/پروتکل با ماتریس صادقانه موتورها.
+
+## نسخه 1.2.4
+
+inbound مشترک چندکاربره، اشتراک خارجی و چند آدرس، اصلاح کش بررسی آپدیت و اصلاح ShadowTLS/TUIC روی سرور واقعی.
+
+## نسخه 1.2.3
+
+شروع انقضا از اولین استفاده، ریست خودکار حجم، گروه کاربر، کاربر آنلاین و آمار تفکیکی و بکاپ/ری‌استور داخل پنل.
 
 ## نسخه 1.2.2
 

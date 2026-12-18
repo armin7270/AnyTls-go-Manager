@@ -236,7 +236,19 @@ echo ""
 echo -e "${CYAN}Step 1/5: Updating system packages and installing dependencies...${NC}"
 apt-get update -y -q
 # nftables is required for real per-config traffic accounting.
-apt-get install -y -q curl wget git ufw tar build-essential unzip nftables openssh-server
+# wireguard-tools + iproute2 power the kernel WireGuard engine (1.2.7,
+# interface tipwg0); the panel creates NAT/forwarding in its own
+# nftables table (inet tipui_wg) when the first WireGuard user exists.
+apt-get install -y -q curl wget git ufw tar build-essential unzip nftables openssh-server wireguard-tools iproute2
+# IPv4 forwarding for WireGuard NAT: persisted + applied, idempotent.
+# (No interface or NAT rule is created here; unused installs stay clean.)
+mkdir -p /etc/sysctl.d
+printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/99-tipui-wireguard.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Could not enable net.ipv4.ip_forward now; WireGuard NAT needs it (persisted in /etc/sysctl.d/99-tipui-wireguard.conf).${NC}"
+modprobe wireguard >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Kernel WireGuard module not loadable yet; the panel will report it honestly when a WireGuard user is created.${NC}"
+if command -v wg >/dev/null 2>&1; then
+    echo -e "${GREEN}WireGuard tools installed: $(wg --version 2>/dev/null | head -n 1)${NC}"
+fi
 
 echo -e "${CYAN}Step 2/5: Installing Node.js (v20 LTS)...${NC}"
 if ! command -v node &> /dev/null || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 18 ]; then

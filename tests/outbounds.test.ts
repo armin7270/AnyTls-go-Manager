@@ -71,8 +71,8 @@ function settings(): OutboundSettings {
   return checked.value;
 }
 
-test('1.2.5 version and factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.6');
+test('panel version 1.2.7; factory default is direct-only, routing inactive', () => {
+  assert.equal(PANEL_VERSION, '1.2.7');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -188,7 +188,7 @@ test('engine matrix is honest: anytls-go/sshd direct, hysteria no warp/protocol'
   assert.deepEqual(hy.protocolRouting, []);
   assert.deepEqual(outboundEngineSupport('vless').protocolRouting, ['http', 'tls', 'quic', 'bittorrent']);
   assert.equal(outboundEngineSupport('trojan').protocolRouting.length, 9);
-  assert.equal(outboundEngineMatrix().length, 12);
+  assert.equal(outboundEngineMatrix().length, 13); // + WireGuard kernel row (1.2.7)
 });
 
 test('factory settings reproduce the 1.2.4 core configs exactly', () => {

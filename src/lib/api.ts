@@ -30,6 +30,7 @@ import type {
   ApiTokensResponse,
   CreateApiTokenResponse,
   ApiTokenScope,
+  WireGuardView,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -310,6 +311,24 @@ export const api = {
     return apiRequest<OutboundView>('/api/outbounds', {
       method: 'PUT',
       body: JSON.stringify(payload),
+    });
+  },
+
+  async getWireGuard(): Promise<WireGuardView> {
+    return apiRequest<WireGuardView>('/api/wireguard');
+  },
+
+  async updateWireGuard(payload: { port: number; subnet: string; dns: string[]; mtu: number }): Promise<WireGuardView> {
+    return apiRequest<WireGuardView>('/api/wireguard', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async rotateWireGuardKey(currentPassword: string): Promise<WireGuardView> {
+    return apiRequest<WireGuardView>('/api/wireguard/rotate-key', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword }),
     });
   },
 

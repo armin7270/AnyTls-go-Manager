@@ -85,6 +85,7 @@ import type {
   UpdateCheckResponse,
   PanelUpdateState,
   ApiTokenView,
+  WireGuardView,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -1191,6 +1192,9 @@ function ProtocolField({
           <button type="button" role="radio" aria-checked={protocol === 'shadowtls'} className={`tab-btn flex-1 ${protocol === 'shadowtls' ? 'active' : ''}`} onClick={() => setProtocol('shadowtls')}>
             {t('protocolShadowtls')}
           </button>
+          <button type="button" role="radio" aria-checked={protocol === 'wireguard'} className={`tab-btn flex-1 ${protocol === 'wireguard' ? 'active' : ''}`} onClick={() => setProtocol('wireguard')}>
+            {t('protocolWireguard')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1216,6 +1220,9 @@ function ProtocolField({
       )}
       {protocol === 'shadowtls' && (
         <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('protocolShadowtlsNote')}</p>
+      )}
+      {protocol === 'wireguard' && (
+        <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('protocolWireguardNote')}</p>
       )}
     </div>
   );
@@ -1460,6 +1467,7 @@ function ConfigFormModal({
   );
   const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? crypto.randomUUID());
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
+  const [wgAddress, setWgAddress] = useState(editing?.wgAddress ?? '');
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
   const [sharedJoinId, setSharedJoinId] = useState('');
   const [extraHostsText, setExtraHostsText] = useState((editing?.extraHosts ?? []).join('\n'));
@@ -1485,9 +1493,9 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (!joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic'].includes(protocol)) && c.id !== editing?.id))
+    else if (protocol !== 'wireguard' && !joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic', 'wireguard'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic', 'wireguard'].includes(protocol)) && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
-    if (!password) nextErrors.password = t('errPassword');
+    if (protocol !== 'wireguard' && !password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if ((protocol === 'anytls' || protocol === 'vless' || protocol === 'shadowtls') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
@@ -1518,6 +1526,7 @@ function ConfigFormModal({
         protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? tlsSource : undefined,
       tuicUuid: protocol === 'tuic' ? tuicUuid.trim() : undefined,
       tuicCongestion: protocol === 'tuic' ? tuicCongestion : undefined,
+      wgAddress: protocol === 'wireguard' && wgAddress.trim() ? wgAddress.trim() : undefined,
       sniList:
         protocol === 'anytls' || (protocol === 'vless' && !editing)
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1635,7 +1644,7 @@ function ConfigFormModal({
             </select>
             {joinTarget && (
               <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>
-                {t('sharedJoinNote')} {t('sharedCountingNote')}
+                {t('sharedJoinNote')} {(joinTarget.protocol ?? 'anytls') === 'wireguard' ? t('wgCountingNote') : t('sharedCountingNote')}
                 {(joinTarget.protocol ?? 'anytls') === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''} {t('refreshSubAfterJoin')}
               </span>
             )}
@@ -1644,7 +1653,7 @@ function ConfigFormModal({
         {editingShared && (
           <p className="text-sm leading-7 rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
             <Users size={15} className="inline ms-1" />
-            {t('sharedInbound')} · {t('sharedInboundUsers', { count: editing?.sharedInbound?.memberCount ?? 0 })} — {t('sharedPrimaryNote')} {t('sharedCountingNote')}
+            {t('sharedInbound')} · {t('sharedInboundUsers', { count: editing?.sharedInbound?.memberCount ?? 0 })} — {t('sharedPrimaryNote')} {editing?.sharedInbound?.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}
           </p>
         )}
         {converting && (
@@ -1676,13 +1685,24 @@ function ConfigFormModal({
           </Field>
           <Field label={t('fieldPort')} error={errors.port}>
             <span className="flex gap-2">
-              <input className="input mono" dir="ltr" inputMode="numeric" value={port} disabled={Boolean(joinTarget) || editingShared} onChange={(e) => setPort(e.target.value)} />
+              <input className="input mono" dir="ltr" inputMode="numeric" value={port} disabled={Boolean(joinTarget) || editingShared || protocol === 'wireguard'} onChange={(e) => setPort(e.target.value)} />
               <button type="button" className="btn btn-sm" onClick={() => setPort(String(suggestFreePort(configs)))}>
                 <Dices size={15} />
                 {t('suggestPort')}
               </button>
             </span>
           </Field>
+          {protocol === 'wireguard' ? (
+            <Field label={t('wgAddressField')}>
+              <input className="input mono" dir="ltr" value={wgAddress} onChange={(e) => setWgAddress(e.target.value)} placeholder="10.66.0.2/32" />
+              <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('wgAddressHint')}</span>
+              {editing?.wgPublicKey && (
+                <span className="block text-xs mono break-all mt-1" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
+                  {t('wgPublicKey')}: {editing.wgPublicKey}
+                </span>
+              )}
+            </Field>
+          ) : (
           <Field label={t('fieldPassword')} error={errors.password}>
             <span className="flex gap-2">
               <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
@@ -1698,6 +1718,7 @@ function ConfigFormModal({
               </button>
             </span>
           </Field>
+          )}
           {protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? (
             <TlsSourceField
               ssl={ssl}
@@ -1775,7 +1796,7 @@ function ConfigFormModal({
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('externalSubsNote')}</span>
           </Field>
         </div>
-        <InsecureField insecure={insecure} setInsecure={setInsecure} />
+        {protocol !== 'wireguard' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
 
         {serverError && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
@@ -1906,7 +1927,7 @@ function BulkCreateModal({
           <span className="text-sm font-semibold leading-7">
             {t('sharedBulk')}
             <span className="block text-xs font-normal" style={{ color: 'var(--muted)' }}>
-              {t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
+              {protocol === 'wireguard' ? t('protocolWireguardNote') : t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
             </span>
           </span>
         </label>
@@ -1918,7 +1939,7 @@ function BulkCreateModal({
             <input className="input" value={prefix} onChange={(e) => setPrefix(e.target.value)} />
           </Field>
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
-            <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} onChange={(e) => setStartPort(e.target.value)} />
+            <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} disabled={protocol === 'wireguard'} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
           {protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? (
             <TlsSourceField
@@ -1976,7 +1997,7 @@ function BulkCreateModal({
         {protocol === 'tuic' && (
           <TuicOptionsField congestion={tuicCongestion} setCongestion={setTuicCongestion} />
         )}
-        <InsecureField insecure={insecure} setInsecure={setInsecure} />
+        {protocol !== 'wireguard' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
         {error && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
             {error}
@@ -2100,16 +2121,36 @@ function QrShareModal({
   const { t, toast, copyText } = useUi();
   const [tab, setTab] = useState<'anytls' | 'singbox' | 'clash'>('anytls');
   const [qrDataUrl, setQrDataUrl] = useState('');
-  const link = generateAnyTlsLink(config, host);
+  const isWireGuard = config.protocol === 'wireguard';
+  const [wgConf, setWgConf] = useState('');
+  const [wgLink, setWgLink] = useState('');
+  const [wgFormats, setWgFormats] = useState<{ singbox: string; clash: string }>({ singbox: '', clash: '' });
+  useEffect(() => {
+    if (!isWireGuard) return;
+    let alive = true;
+    // Peer private key never rides the admin config view; the intended
+    // subscription surface is where the client config lives.
+    api.getSub(config.subToken).then((info) => {
+      if (!alive) return;
+      setWgConf(info.wireguard?.conf || '');
+      setWgLink((info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || '');
+    }).catch(() => undefined);
+    api.getSubFormat(config.subToken, 'singbox').then((text) => { if (alive) setWgFormats((f) => ({ ...f, singbox: text })); }).catch(() => undefined);
+    api.getSubFormat(config.subToken, 'clash').then((text) => { if (alive) setWgFormats((f) => ({ ...f, clash: text })); }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [isWireGuard, config.subToken]);
+  const link = isWireGuard ? wgLink : generateAnyTlsLink(config, host);
+  const qrPayload = isWireGuard ? wgConf : link;
   const contents: Record<typeof tab, string> = {
-    anytls: link,
-    singbox: generateSingBoxJson(config, host),
-    clash: generateClashYaml(config, host),
+    anytls: isWireGuard ? wgConf : link,
+    singbox: isWireGuard ? wgFormats.singbox : generateSingBoxJson(config, host),
+    clash: isWireGuard ? wgFormats.clash : generateClashYaml(config, host),
   };
 
   useEffect(() => {
+    if (!qrPayload) { setQrDataUrl(''); return; }
     let alive = true;
-    QRCode.toDataURL(link, { width: 512, margin: 2 })
+    QRCode.toDataURL(qrPayload, { width: 512, margin: 2 })
       .then((url) => {
         if (alive) setQrDataUrl(url);
       })
@@ -2117,7 +2158,7 @@ function QrShareModal({
     return () => {
       alive = false;
     };
-  }, [link]);
+  }, [qrPayload]);
 
   const rotate = () => {
     askConfirm({
@@ -2165,7 +2206,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : config.protocol === 'wireguard' ? 'WireGuard .conf' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -2197,6 +2238,15 @@ function QrShareModal({
           </button>
         </div>
 
+        {isWireGuard && (
+          <div className="w-full flex flex-col gap-2">
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('wgQrNote')} {t('wgCountingNote')}</p>
+            <a className="btn btn-sm w-full" href={`${subOriginOf(sslDomain)}/api/sub/${config.subToken}?format=wireguard-conf`} download>
+              <Download size={15} />
+              {t('wgConfDownload')}
+            </a>
+          </div>
+        )}
         {config.groupId && (
           <p className="text-sm font-semibold w-full" style={{ color: 'var(--accent)' }}>
             {t('groupSubNote')}
@@ -3952,6 +4002,7 @@ const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   shadowtls: 'ShadowTLS',
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
+  wireguard: 'WireGuard',
 };
 
 function protocolDetail(config: AnyTlsConfig): string {
@@ -3966,6 +4017,7 @@ function protocolDetail(config: AnyTlsConfig): string {
   if (config.protocol === 'ss2022') return 'TCP+UDP · 2022-blake3-aes-128-gcm';
   if (config.protocol === 'tuic') return `UDP/QUIC · h3 · ${config.tuicCongestion || 'bbr'}${config.sni ? ` · ${config.sni}` : ''}`;
   if (config.protocol === 'shadowtls') return `TCP · v3 · ${config.sni || 'www.microsoft.com'}`;
+  if (config.protocol === 'wireguard') return `UDP · tipwg0${config.wgAddress ? ` · ${config.wgAddress}` : ''}`;
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -3986,6 +4038,10 @@ function addProtocolLabelKey(proto: ConfigProtocol) {
                 ? 'addSs2022Protocol'
                 : proto === 'tuic'
                   ? 'addTuicProtocol'
+                  : proto === 'shadowtls'
+                    ? 'addShadowtlsProtocol'
+                    : proto === 'wireguard'
+                      ? 'addWireguardProtocol'
             : proto === 'hysteria2'
               ? 'addHysteriaProtocol'
               : 'addAnytlsProtocol';
@@ -4007,7 +4063,7 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
       onClick: () => actions.onToggle(config),
       cls: isOn ? 'on' : '',
     },
-    ...(config.sharedInbound
+    ...(config.sharedInbound && proto !== 'wireguard'
       ? [{ key: 'unshare', label: t('sharedUnshare'), icon: <Users size={15} />, onClick: () => actions.onUnshare(config) }]
       : []),
     ...(config.externalSubs?.length
@@ -4020,7 +4076,7 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
       <div className="flex items-center gap-2 min-w-0 flex-wrap">
         <span className={`badge proto-badge proto-${proto}`}>{PROTOCOL_LABEL[proto]}</span>
         {config.sharedInbound && (
-          <span className="badge badge-blue" title={t('sharedCountingNote')}>
+          <span className="badge badge-blue" title={config.sharedInbound.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}>
             <Users size={12} className="inline ms-1" />
             {t('sharedInbound')} · {t('sharedInboundUsers', { count: config.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(config.sharedInbound.totalUsedBytes) })}
           </span>
@@ -4046,9 +4102,15 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
         </p>
       )}
       <div className="flex items-center gap-3 flex-wrap">
-        <span className="text-xs" style={{ color: 'var(--muted)' }}>
-          {t('password')}: <PasswordCell config={config} />
-        </span>
+        {proto === 'wireguard' ? (
+          <span className="text-xs mono" dir="ltr" style={{ color: 'var(--muted)' }}>
+            {config.wgAddress || ''} · {t('wgLastHandshake')}: {config.wgLastHandshakeAt ? new Date(config.wgLastHandshakeAt).toLocaleString() : t('wgNever')}
+          </span>
+        ) : (
+          <span className="text-xs" style={{ color: 'var(--muted)' }}>
+            {t('password')}: <PasswordCell config={config} />
+          </span>
+        )}
         <span className="text-xs" style={{ color: 'var(--muted)' }}>
           {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
         </span>
@@ -4597,7 +4659,9 @@ function TlsCenterSection({ onOpenSettings }: { onOpenSettings: () => void }) {
 interface OutboundDraft extends OutboundEntry {
   password: string;
   privateKey: string;
+  authKey: string;
   reservedText: string;
+  advertiseRoutesText: string;
 }
 interface RoutingRuleDraft extends RoutingRule {
   domainsText: string;
@@ -4625,7 +4689,9 @@ function OutboundsSection() {
         ...o,
         password: '',
         privateKey: '',
+        authKey: '',
         reservedText: o.reserved ? o.reserved.join(',') : '',
+        advertiseRoutesText: (o.advertiseRoutes || []).join('\n'),
       })),
     );
     setDefaultId(next.defaultOutboundId);
@@ -4672,6 +4738,13 @@ function OutboundsSection() {
       localAddress6: o.localAddress6 || '',
       reserved: o.reservedText.trim(),
       mtu: o.mtu || '',
+      authKey: o.authKey,
+      hostname: o.hostname || '',
+      controlUrl: o.controlUrl || '',
+      exitNode: o.exitNode || '',
+      acceptRoutes: Boolean(o.acceptRoutes),
+      advertiseExitNode: Boolean(o.advertiseExitNode),
+      advertiseRoutes: o.advertiseRoutesText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
     })),
     defaultOutboundId: defaultId,
     rules: rules.map((r) => ({
@@ -4699,6 +4772,10 @@ function OutboundsSection() {
         endpointPort: o.endpointPort || '', localAddress: o.localAddress || '',
         localAddress6: o.localAddress6 || '',
         reserved: o.reserved ? o.reserved.join(',') : '', mtu: o.mtu || '',
+        authKey: '', hostname: o.hostname || '', controlUrl: o.controlUrl || '',
+        exitNode: o.exitNode || '', acceptRoutes: Boolean(o.acceptRoutes),
+        advertiseExitNode: Boolean(o.advertiseExitNode),
+        advertiseRoutes: o.advertiseRoutes || [],
       })),
       defaultOutboundId: view.defaultOutboundId,
       rules: view.rules,
@@ -4724,13 +4801,17 @@ function OutboundsSection() {
   const patchRule = (id: string, patch: Partial<RoutingRuleDraft>) =>
     setRules((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
 
-  const addOutbound = (type: 'socks' | 'http' | 'warp') => {
+  const addOutbound = (type: 'socks' | 'http' | 'warp' | 'tailscale') => {
     const id = 'ob-' + Math.random().toString(36).slice(2, 10);
     const base: OutboundDraft = {
-      id, name: '', type, enabled: true, hasPassword: false, hasPrivateKey: false,
-      password: '', privateKey: '', reservedText: '',
+      id, name: '', type, enabled: true, hasPassword: false, hasPrivateKey: false, hasAuthKey: false,
+      password: '', privateKey: '', authKey: '', reservedText: '', advertiseRoutesText: '',
+      hostname: '', controlUrl: '', exitNode: '', acceptRoutes: true,
+      advertiseExitNode: false, advertiseRoutes: [],
     };
-    if (type === 'warp') {
+    if (type === 'tailscale') {
+      Object.assign(base, { name: 'Tailscale' });
+    } else if (type === 'warp') {
       Object.assign(base, {
         name: 'WARP', endpointHost: 'engage.cloudflareclient.com', endpointPort: 2408,
         localAddress: '172.16.0.2/32', mtu: 1280,
@@ -4775,7 +4856,8 @@ function OutboundsSection() {
     type === 'direct' ? t('obTypeDirect')
       : type === 'socks' ? t('obTypeSocks')
         : type === 'http' ? t('obTypeHttp')
-          : t('obTypeWarp');
+          : type === 'tailscale' ? t('obTypeTailscale')
+            : t('obTypeWarp');
   const outboundName = (o: OutboundDraft) => (o.type === 'direct' ? t('obDirectName') : o.name || typeLabel(o.type));
 
   return (
@@ -4931,6 +5013,42 @@ function OutboundsSection() {
                         <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obWarpHint')}</p>
                       </>
                     )}
+                    {o.type === 'tailscale' && (
+                      <>
+                        <Field label={t('obTsAuthKey')}>
+                          <input
+                            className="input mono" dir="ltr" type="password" autoComplete="new-password"
+                            value={o.authKey}
+                            placeholder={o.hasAuthKey ? t('obSecretKeep') : 'tskey-…'}
+                            onChange={(e) => patchOutbound(o.id, { authKey: e.target.value })}
+                          />
+                          <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('obTsAuthKeyHint')}</span>
+                        </Field>
+                        <Field label={t('obTsHostname')}>
+                          <input className="input mono" dir="ltr" value={o.hostname || ''} onChange={(e) => patchOutbound(o.id, { hostname: e.target.value })} placeholder="tipui-nl" />
+                        </Field>
+                        <Field label={t('obTsControlUrl')}>
+                          <input className="input mono" dir="ltr" value={o.controlUrl || ''} onChange={(e) => patchOutbound(o.id, { controlUrl: e.target.value })} placeholder="https://headscale.example.com" />
+                        </Field>
+                        <Field label={t('obTsExitNode')}>
+                          <input className="input mono" dir="ltr" value={o.exitNode || ''} onChange={(e) => patchOutbound(o.id, { exitNode: e.target.value })} placeholder="exit-node / 100.x.y.z" />
+                        </Field>
+                        <Field label={t('obTsAdvertiseRoutes')}>
+                          <textarea className="input mono" dir="ltr" rows={2} value={o.advertiseRoutesText} onChange={(e) => patchOutbound(o.id, { advertiseRoutesText: e.target.value })} placeholder={'192.168.1.0/24'} />
+                        </Field>
+                        <div className="flex flex-col gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold">
+                            <input type="checkbox" checked={Boolean(o.acceptRoutes)} onChange={(e) => patchOutbound(o.id, { acceptRoutes: e.target.checked })} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
+                            {t('obTsAcceptRoutes')}
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold">
+                            <input type="checkbox" checked={Boolean(o.advertiseExitNode)} onChange={(e) => patchOutbound(o.id, { advertiseExitNode: e.target.checked })} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
+                            {t('obTsAdvertiseExit')}
+                          </label>
+                        </div>
+                        <p className="text-xs leading-6 sm:col-span-2" style={{ color: 'var(--muted)' }}>{t('obTsHint')}</p>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -4944,6 +5062,9 @@ function OutboundsSection() {
               </button>
               <button type="button" className="btn btn-sm" onClick={() => addOutbound('warp')}>
                 <Plus size={15} />{t('obAddWarp')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => addOutbound('tailscale')}>
+                <Plus size={15} />{t('obAddTailscale')}
               </button>
             </div>
           </section>
@@ -5089,6 +5210,7 @@ function OutboundsSection() {
                       <>
                         <span className={`badge ${e.chain ? 'badge-green' : 'badge-red'}`}>{t('obEngineChain')}</span>
                         <span className={`badge ${e.warp ? 'badge-green' : 'badge-red'}`}>{t('obEngineWarp')}</span>
+                        <span className={`badge ${e.tailscale ? 'badge-green' : 'badge-red'}`}>{t('obEngineTailscale')}</span>
                         <span className={`badge ${e.domainRouting && e.ipRouting ? 'badge-green' : 'badge-red'}`}>{t('obEngineDomainIp')}</span>
                         <span className={`badge ${e.protocolRouting.length ? 'badge-green' : 'badge-red'}`}>
                           {t('obEngineProtocol')}{e.protocolRouting.length ? `: ${e.protocolRouting.join('/')}` : ''}
@@ -5102,6 +5224,158 @@ function OutboundsSection() {
             <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('obEngineNote')}</p>
           </section>
         </>
+      )}
+    </div>
+  );
+}
+
+function WireGuardIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />
+      <path d="M8.5 12.5l2.5 2.5 4.5-5" />
+    </svg>
+  );
+}
+
+function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
+  const { t, lang, toast, copyText } = useUi();
+  const [view, setView] = useState<WireGuardView | null>(null);
+  const [port, setPort] = useState('51820');
+  const [subnet, setSubnet] = useState('10.66.0.0/24');
+  const [dns, setDns] = useState('1.1.1.1, 1.0.0.1');
+  const [mtu, setMtu] = useState('1420');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const apply = useCallback((next: WireGuardView) => {
+    setView(next);
+    setPort(String(next.port));
+    setSubnet(next.subnet);
+    setDns(next.dns.join(', '));
+    setMtu(String(next.mtu));
+  }, []);
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      apply(await api.getWireGuard());
+      setError('');
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }, [apply, t]);
+  useEffect(() => { void load(); }, [load]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const next = await api.updateWireGuard({
+        port: Number(port),
+        subnet: subnet.trim(),
+        dns: dns.split(/[,\n]/).map((x) => x.trim()).filter(Boolean),
+        mtu: Number(mtu),
+      });
+      apply(next);
+      toast(t('wgSaved'));
+      await onChanged();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const rotate = async () => {
+    if (!currentPassword) return toast(t('currentPassword'), 'error');
+    setBusy(true);
+    try {
+      apply(await api.rotateWireGuardKey(currentPassword));
+      setCurrentPassword('');
+      toast(t('wgRotated'));
+      await onChanged();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4 min-w-0">
+      <section className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1 className="flex items-center gap-2"><WireGuardIcon />{t('wgSectionTitle')}</h1>
+          <p className="subtitle">{t('wgSectionHint')}</p>
+        </div>
+        <button type="button" className="btn" onClick={() => void load()} disabled={busy}>
+          <RefreshCw size={16} className={busy ? 'spin' : ''} />
+          {t('refresh')}
+        </button>
+      </section>
+      {error && (
+        <div className="card p-4 flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--error)' }} role="alert">
+          <AlertTriangle size={18} style={{ color: 'var(--error)' }} />
+          <p className="text-sm font-semibold flex-1 min-w-0">{error}</p>
+          <button type="button" className="btn btn-sm" onClick={() => void load()}>{t('retry')}</button>
+        </div>
+      )}
+      {!view && !error && (
+        <section className="card p-6 flex items-center gap-3">
+          <Loader2 size={18} className="spin" />
+          <span className="text-sm font-semibold">{t('loading')}</span>
+        </section>
+      )}
+      {view && (
+        <section className="card p-4 flex flex-col gap-4 min-w-0">
+          <div className="flex flex-wrap gap-2">
+            <span className={`badge ${view.installed ? 'badge-green' : 'badge-red'}`}>{view.installed ? t('wgInstalled') : t('wgNotInstalled')}</span>
+            <span className={`badge ${view.interfaceUp ? 'badge-green' : 'badge-amber'}`}>{view.interfaceUp ? t('wgInterfaceUp') : t('wgInterfaceDown')}</span>
+            <span className="badge badge-blue mono" dir="ltr">{view.interfaceName} · {view.serverAddress} · UDP {view.port}</span>
+            <span className="badge">{t('wgPeers')}: <span className="mono" dir="ltr">{formatNumber(view.activePeerCount, lang)}/{formatNumber(view.peerCount, lang)}</span></span>
+          </div>
+          <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('protocolWireguardNote')} {t('wgCountingNote')}</p>
+          <div className="grid sm:grid-cols-2 gap-3 min-w-0">
+            <Field label={t('wgPort')}>
+              <input className="input mono" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
+            </Field>
+            <Field label={t('wgSubnet')}>
+              <input className="input mono" dir="ltr" value={subnet} onChange={(e) => setSubnet(e.target.value)} placeholder="10.66.0.0/24" />
+            </Field>
+            <Field label={t('wgDns')}>
+              <input className="input mono" dir="ltr" value={dns} onChange={(e) => setDns(e.target.value)} placeholder="1.1.1.1, 1.0.0.1" />
+            </Field>
+            <Field label={t('wgMtu')}>
+              <input className="input mono" dir="ltr" inputMode="numeric" value={mtu} onChange={(e) => setMtu(e.target.value)} />
+            </Field>
+          </div>
+          {view.serverPublicKey && (
+            <Field label={t('wgServerPublicKey')}>
+              <span className="flex gap-2">
+                <input className="input mono text-xs" dir="ltr" readOnly value={view.serverPublicKey} />
+                <button type="button" className="btn btn-sm" onClick={() => copyText(view.serverPublicKey || '')}>
+                  <Copy size={15} />{t('copy')}
+                </button>
+              </span>
+            </Field>
+          )}
+          <button type="button" className="btn btn-primary w-full" onClick={() => void save()} disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {t('wgSave')}
+          </button>
+          <div className="rounded-2xl p-3 flex flex-col gap-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
+            <p className="text-sm font-bold">{t('wgRotateKey')}</p>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('wgRotateHint')}</p>
+            <Field label={t('currentPassword')}>
+              <input className="input mono" dir="ltr" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+            </Field>
+            <button type="button" className="btn btn-danger w-full" onClick={() => void rotate()} disabled={busy || !currentPassword}>
+              <KeyRound size={16} />
+              {t('wgRotateKey')}
+            </button>
+          </div>
+        </section>
       )}
     </div>
   );
@@ -5363,10 +5637,10 @@ function Dashboard({
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard') => {
     setNavSection(id);
-    if (id === 'logs' || id === 'tls' || id === 'outbounds') {
+    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -5382,7 +5656,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.6';
+    : 'v1.2.7';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -5472,7 +5746,15 @@ function Dashboard({
   };
 
   const actions: ConfigActions = {
-    onCopyLink: (config) => void copyText(generateAnyTlsLink(config, host)),
+    onCopyLink: (config) => {
+      if (config.protocol === 'wireguard') {
+        void api.getSub(config.subToken)
+          .then((info) => copyText((info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || ''))
+          .catch((err) => toast(errorMessage(err, t), 'error'));
+        return;
+      }
+      void copyText(generateAnyTlsLink(config, host));
+    },
     onQr: (config) => setModal({ kind: 'qr', config }),
     onShare: (config) => setModal({ kind: 'qr', config }),
     onRenew: (config) => setModal({ kind: 'renew', config }),
@@ -5525,7 +5807,7 @@ function Dashboard({
     onUnshare: (config) =>
       setConfirm({
         title: t('sharedUnshare'),
-        message: `${config.remark} — ${t('sharedCountingNote')}`,
+        message: `${config.remark} — ${config.sharedInbound?.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}`,
         confirmLabel: t('sharedUnshare'),
         onConfirm: async () => {
           try {
@@ -5605,6 +5887,10 @@ function Dashboard({
         <button type="button" className={`side-nav-item ${navSection === 'outbounds' ? 'active' : ''}`} onClick={() => goSection('outbounds')}>
           <span className="nav-icon"><Route size={18} /></span>
           {t('navOutbounds')}
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'wireguard' ? 'active' : ''}`} onClick={() => goSection('wireguard')}>
+          <span className="nav-icon"><WireGuardIcon /></span>
+          {t('navWireguard')}
         </button>
         <button type="button" className="side-nav-item" onClick={() => setModal({ kind: 'create' })}>
           <span className="nav-icon"><Plus size={18} /></span>
@@ -5704,6 +5990,8 @@ function Dashboard({
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
         ) : navSection === 'outbounds' ? (
           <OutboundsSection />
+        ) : navSection === 'wireguard' ? (
+          <WireGuardSection onChanged={onReload} />
         ) : (
           <>
         <section className="card page-head">
@@ -6057,6 +6345,10 @@ function Dashboard({
           <Route size={17} />
           {t('navOutbounds')}
         </button>
+        <button type="button" className={navSection === 'wireguard' ? 'active' : ''} onClick={() => goSection('wireguard')}>
+          <WireGuardIcon size={17} />
+          {t('navWireguard')}
+        </button>
         <button type="button" onClick={() => setModal({ kind: 'settings' })}>
           <Settings size={17} />
           {t('settings')}
@@ -6306,10 +6598,11 @@ function SubPage({ token }: { token: string }) {
     return () => window.clearInterval(id);
   }, [load]);
 
+  const qrPayload = info?.wireguard?.conf || info?.link || '';
   useEffect(() => {
-    if (!info?.link) return;
+    if (!qrPayload) return;
     let alive = true;
-    QRCode.toDataURL(info.link, { width: 512, margin: 2 })
+    QRCode.toDataURL(qrPayload, { width: 512, margin: 2 })
       .then((url) => {
         if (alive) setQrDataUrl(url);
       })
@@ -6317,7 +6610,7 @@ function SubPage({ token }: { token: string }) {
     return () => {
       alive = false;
     };
-  }, [info?.link]);
+  }, [qrPayload]);
 
   const copyFormat = async (format: 'singbox' | 'clash') => {
     try {
@@ -6426,7 +6719,7 @@ function SubPage({ token }: { token: string }) {
 
             {info.sharedInbound && (
               <p className="w-full text-sm leading-7 rounded-2xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
-                {t('sharedInbound')} · {t('sharedInboundUsers', { count: info.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(info.sharedInbound.totalUsedBytes) })} — {t('sharedCountingNote')}
+                {t('sharedInbound')} · {t('sharedInboundUsers', { count: info.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(info.sharedInbound.totalUsedBytes) })} — {info.sharedInbound.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}
               </p>
             )}
             {Boolean(info.externalSubs?.length) && (
@@ -6524,9 +6817,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : m.protocol === 'tuic' ? 'TUIC/UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS/TCP' : m.protocol === 'trojan' ? 'Trojan/TCP' : m.protocol === 'ss2022' ? 'SS2022/TCP+UDP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : m.protocol === 'tuic' ? 'TUIC/UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS/TCP' : m.protocol === 'wireguard' ? 'WireGuard/UDP' : m.protocol === 'trojan' ? 'Trojan/TCP' : m.protocol === 'ss2022' ? 'SS2022/TCP+UDP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : info.protocol === 'tuic' ? 'TUIC · UDP' : info.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : info.protocol === 'trojan' ? 'Trojan · TCP' : info.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : info.protocol === 'tuic' ? 'TUIC · UDP' : info.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : info.protocol === 'wireguard' ? 'WireGuard · UDP' : info.protocol === 'trojan' ? 'Trojan · TCP' : info.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -6575,10 +6868,11 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : m.protocol === 'tuic' ? 'TUIC · UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : m.protocol === 'trojan' ? 'Trojan · TCP' : m.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : m.protocol === 'tuic' ? 'TUIC · UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : m.protocol === 'wireguard' ? 'WireGuard · UDP' : m.protocol === 'trojan' ? 'Trojan · TCP' : m.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}
+                        {m.wgAddress ? ` · ${m.wgAddress}` : ''}
                         {m.certMode ? ` · ${m.certMode === 'pinSHA256' ? t('certPin') : t('certDomain')}` : ''}
                       </span>
                       <span className={`badge ${m.status === 'active' ? 'badge-green' : 'badge-red'}`} style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -6605,6 +6899,21 @@ function SubPage({ token }: { token: string }) {
               <Link2 size={16} />
               {t('copyDirectLink')}
             </button>
+            {info.wireguard?.conf && (
+              <>
+                <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
+                  {t('wgQrNote')} {t('wgCountingNote')}{info.wireguard.address ? ` · ${info.wireguard.address}` : ''}
+                </p>
+                <a className="btn w-full" href={`${window.location.origin}/api/sub/${token}?format=wireguard-conf`} download>
+                  <Download size={16} />
+                  {t('wgConfDownload')}
+                </a>
+                <button type="button" className="btn w-full" onClick={() => copyText(info.wireguard?.conf || '')}>
+                  <Copy size={16} />
+                  WireGuard .conf
+                </button>
+              </>
+            )}
             <a
               className="btn w-full"
               href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}

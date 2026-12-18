@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard';
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';
@@ -51,7 +51,7 @@ export interface TlsCenterView {
 // Outbounds + routing (1.2.5). Secrets are write-only: the API returns
 // hasPassword/hasPrivateKey instead of values; sending an empty secret
 // keeps the stored one.
-export type OutboundType = 'direct' | 'socks' | 'http' | 'warp';
+export type OutboundType = 'direct' | 'socks' | 'http' | 'warp' | 'tailscale';
 export type RoutingProtocol =
   | 'http' | 'tls' | 'quic' | 'dns' | 'bittorrent' | 'ssh' | 'rdp' | 'ntp' | 'stun';
 
@@ -65,7 +65,14 @@ export interface OutboundEntry {
   username?: string;
   hasPassword: boolean;
   hasPrivateKey: boolean;
+  hasAuthKey: boolean;
   peerPublicKey?: string;
+  hostname?: string;
+  controlUrl?: string;
+  exitNode?: string;
+  acceptRoutes?: boolean;
+  advertiseExitNode?: boolean;
+  advertiseRoutes?: string[];
   endpointHost?: string;
   endpointPort?: number;
   localAddress?: string;
@@ -88,9 +95,10 @@ export interface RoutingRule {
 export interface OutboundEngineSupport {
   protocol: ConfigProtocol;
   shared: boolean;
-  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd';
+  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel';
   chain: boolean;
   warp: boolean;
+  tailscale: boolean;
   domainRouting: boolean;
   ipRouting: boolean;
   protocolRouting: RoutingProtocol[];
@@ -187,6 +195,9 @@ export interface AnyTlsConfig {
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
   shadowtlsInnerKey?: string;
+  wgPublicKey?: string;
+  wgAddress?: string;
+  wgLastHandshakeAt?: string | null;
   userGroup?: string;
   expireOnFirstUse?: boolean;
   firstUsedAt?: string | null;
@@ -219,7 +230,27 @@ export interface SharedInboundInfo {
   memberCount: number;
   activeMemberCount: number;
   totalUsedBytes: number;
-  counting: 'shared';
+  counting: 'shared' | 'per-peer';
+}
+
+/** WireGuard server view (1.2.7); server private key never leaves. */
+export interface WireGuardView {
+  port: number;
+  subnet: string;
+  serverAddress: string;
+  dns: string[];
+  mtu: number;
+  interfaceName: string;
+  serverPublicKey: string | null;
+  hasServerKey: boolean;
+  peerCount: number;
+  activePeerCount: number;
+  counting: 'per-peer';
+  installed?: boolean;
+  interfaceUp?: boolean;
+  countingNote?: string;
+  restarted?: boolean;
+  readdressed?: number;
 }
 
 export interface SslState {
@@ -278,6 +309,8 @@ export interface ConfigsResponse {
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
   singboxInstalled?: boolean;
+  wireguardInstalled?: boolean;
+  wireguard?: WireGuardView;
   onlineCount?: number;
   protocolStats?: Array<{protocol:string;configs:number;online:number;usedBytes:number}>;
 }
@@ -304,6 +337,7 @@ export interface ConfigPayload {
   hopIntervalSec?: number;
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
+  wgAddress?: string;
   userGroup?: string;
   expireOnFirstUse?: boolean;
   trafficResetDays?: number;
@@ -402,6 +436,8 @@ export interface ServerStatus {
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
   singboxInstalled?: boolean;
+  wireguardInstalled?: boolean;
+  wireguard?: WireGuardView;
   hysteriaVersion?: string;
   xrayVersion?: string;
   singboxVersion?: string;
@@ -519,12 +555,19 @@ export interface SubInfo {
     certMode?: string;
     tlsSource?: TlsSource;
     tuicCongestion?: TuicCongestion;
+    wgAddress?: string;
   }>;
   sharedInbound?: {
     memberCount: number;
     totalUsedBytes: number;
-    counting: 'shared';
+    counting: 'shared' | 'per-peer';
     note: string;
+  } | null;
+  wireguard?: {
+    address: string | null;
+    port: number;
+    conf: string | null;
+    confUrl: string;
   } | null;
   externalSubs?: Array<{
     name: string;
