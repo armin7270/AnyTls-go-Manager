@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.5';
+export const PANEL_VERSION = '1.2.6';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -768,6 +768,8 @@ export interface AppData {
   tlsCenter?: TlsCenter;
   /** Chained/WARP outbounds + routing rules (1.2.5); missing = direct. */
   outboundSettings?: OutboundSettings;
+  /** API access tokens (1.2.6); only SHA-256 hashes are stored. */
+  apiTokens?: ApiTokenRecord[];
   settings: {
     firewallAuto: boolean;
     trafficAccounting: boolean;
@@ -778,6 +780,356 @@ export interface AppData {
   migrations?: string[];
 }
 
+
+
+
+// ---------------------------------------------------------------------------
+// Token API (1.2.6): programmatic access for bots / reseller panels.
+//
+// Design (clean-room, TipUI's own):
+// - A token is `tipui_` + 32 random bytes (base64url). It is shown to the
+//   admin exactly once at creation; only its SHA-256 hash is stored, so a
+//   leaked data file or backup never contains a usable token. Hashing a
+//   256-bit random secret with plain SHA-256 is safe (no dictionary to
+//   attack); comparison is timing-safe over the hashes.
+// - Scopes: 'read' (status/profiles/config lists, no secrets) and 'write'
+//   (create/delete/enable/disable/renew + subscription links, which carry
+//   the user's sub token and therefore need write). Write implies read.
+// - Optional expiry in days; revocation deletes the record. The server
+//   adds per-token/IP rate limiting and audit entries on top of this.
+// - Public views below NEVER carry config passwords, sub tokens, obfs /
+//   Reality / inner keys or external-sub URLs.
+// ---------------------------------------------------------------------------
+
+export type ApiTokenScope = 'read' | 'write';
+export const API_TOKEN_PREFIX = 'tipui_';
+export const API_TOKENS_MAX = 20;
+/** Default per-token request budget; server may override via env. */
+export const API_RATE_LIMIT_PER_MIN = 120;
+export const API_AUTH_FAIL_LIMIT_PER_MIN = 20;
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  /** SHA-256 hex of the raw token. The raw token is never stored. */
+  tokenHash: string;
+  /** Non-secret identifier shown in the UI, e.g. tipui_ab12…wxyz. */
+  tokenHint: string;
+  scopes: ApiTokenScope[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface ApiTokenView extends Omit<ApiTokenRecord, 'tokenHash'> {
+  expired: boolean;
+}
+
+export function hashApiToken(raw: string): string {
+  return crypto.createHash('sha256').update(String(raw), 'utf8').digest('hex');
+}
+
+export function apiTokenHint(raw: string): string {
+  const clean = String(raw || '');
+  if (clean.length <= 14) return API_TOKEN_PREFIX + '…';
+  return `${clean.slice(0, 10)}…${clean.slice(-4)}`;
+}
+
+export interface ApiTokenInput {
+  name: string;
+  scopes: ApiTokenScope[];
+  expiresInDays: number; // 0 = never expires
+}
+
+export function validateApiTokenInput(input: unknown): ValidationResult<ApiTokenInput> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object');
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (name.length < 1 || name.length > 48 || /[\u0000-\u001f\u007f]/.test(name)) {
+    return fail('name must be between 1 and 48 characters', 'name');
+  }
+  let scopes: ApiTokenScope[] = ['read'];
+  if (input.scopes !== undefined && input.scopes !== null) {
+    if (!Array.isArray(input.scopes) || input.scopes.length < 1 || input.scopes.length > 2) {
+      return fail("scopes must be a non-empty array containing 'read' and/or 'write'", 'scopes');
+    }
+    const cleaned: ApiTokenScope[] = [];
+    for (const scope of input.scopes) {
+      if (scope !== 'read' && scope !== 'write') {
+        return fail("scopes entries must be 'read' or 'write'", 'scopes');
+      }
+      if (!cleaned.includes(scope)) cleaned.push(scope);
+    }
+    scopes = cleaned;
+  }
+  // Write implies read, stored explicitly so the UI/audit stay honest.
+  if (scopes.includes('write') && !scopes.includes('read')) scopes = ['read', 'write'];
+  let expiresInDays = 0;
+  if (input.expiresInDays !== undefined && input.expiresInDays !== null) {
+    if (
+      typeof input.expiresInDays !== 'number' ||
+      !Number.isInteger(input.expiresInDays) ||
+      input.expiresInDays < 0 ||
+      input.expiresInDays > 3650
+    ) {
+      return fail('expiresInDays must be an integer between 0 (never) and 3650', 'expiresInDays');
+    }
+    expiresInDays = input.expiresInDays;
+  }
+  return { ok: true, value: { name, scopes, expiresInDays } };
+}
+
+/** Creates a token + its stored record. `token` is returned ONCE. */
+export function createApiToken(
+  input: ApiTokenInput,
+  now: Date = new Date(),
+): { token: string; record: ApiTokenRecord } {
+  const token = API_TOKEN_PREFIX + crypto.randomBytes(32).toString('base64url');
+  return {
+    token,
+    record: {
+      id: 'tok-' + crypto.randomBytes(6).toString('hex'),
+      name: input.name,
+      tokenHash: hashApiToken(token),
+      tokenHint: apiTokenHint(token),
+      scopes: [...input.scopes],
+      createdAt: now.toISOString(),
+      lastUsedAt: null,
+      expiresAt:
+        input.expiresInDays > 0
+          ? new Date(now.getTime() + input.expiresInDays * 86400000).toISOString()
+          : null,
+    },
+  };
+}
+
+export function isApiTokenExpired(
+  record: Pick<ApiTokenRecord, 'expiresAt'>,
+  now: Date = new Date(),
+): boolean {
+  return Boolean(record.expiresAt && new Date(record.expiresAt).getTime() <= now.getTime());
+}
+
+/**
+ * Verifies a presented bearer token against stored hashes (timing-safe,
+ * every record checked so timing does not reveal which one matched).
+ * Returns the record, or null for unknown/expired/malformed tokens.
+ */
+export function verifyApiToken(
+  records: ApiTokenRecord[] | undefined,
+  presented: unknown,
+  now: Date = new Date(),
+): ApiTokenRecord | null {
+  if (typeof presented !== 'string') return null;
+  const raw = presented.trim();
+  if (!raw.startsWith(API_TOKEN_PREFIX) || raw.length < API_TOKEN_PREFIX.length + 32 || raw.length > 128) {
+    return null;
+  }
+  const presentedHash = Buffer.from(hashApiToken(raw), 'hex');
+  let matched: ApiTokenRecord | null = null;
+  for (const record of records || []) {
+    try {
+      const stored = Buffer.from(record.tokenHash || '', 'hex');
+      if (stored.length === presentedHash.length && crypto.timingSafeEqual(stored, presentedHash)) {
+        matched = record;
+      }
+    } catch {
+      /* malformed stored hash: never matches */
+    }
+  }
+  if (!matched || isApiTokenExpired(matched, now)) return null;
+  return matched;
+}
+
+export function apiTokenHasScope(
+  record: Pick<ApiTokenRecord, 'scopes'>,
+  scope: ApiTokenScope,
+): boolean {
+  if (scope === 'read') return record.scopes.includes('read') || record.scopes.includes('write');
+  return record.scopes.includes('write');
+}
+
+export function buildApiTokenView(record: ApiTokenRecord, now: Date = new Date()): ApiTokenView {
+  const { tokenHash: _tokenHash, ...view } = record;
+  return { ...view, scopes: [...record.scopes], expired: isApiTokenExpired(record, now) };
+}
+
+/** Safe migration / backup normalization: drop malformed or duplicate rows. */
+export function normalizeApiTokens(raw: unknown): ApiTokenRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ApiTokenRecord[] = [];
+  const seenIds = new Set<string>();
+  const seenHashes = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 48) : '';
+    const tokenHash = typeof item.tokenHash === 'string' ? item.tokenHash.trim().toLowerCase() : '';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seenIds.has(id)) continue;
+    if (!name || /[\u0000-\u001f\u007f]/.test(name)) continue;
+    if (!/^[0-9a-f]{64}$/.test(tokenHash) || seenHashes.has(tokenHash)) continue;
+    const scopesRaw = Array.isArray(item.scopes) ? item.scopes : [];
+    const scopes: ApiTokenScope[] = [];
+    for (const scope of scopesRaw) {
+      if ((scope === 'read' || scope === 'write') && !scopes.includes(scope)) scopes.push(scope);
+    }
+    if (scopes.length === 0) continue;
+    if (scopes.includes('write') && !scopes.includes('read')) scopes.unshift('read');
+    const createdAt =
+      typeof item.createdAt === 'string' && !Number.isNaN(Date.parse(item.createdAt))
+        ? item.createdAt
+        : new Date(0).toISOString();
+    const lastUsedAt =
+      typeof item.lastUsedAt === 'string' && !Number.isNaN(Date.parse(item.lastUsedAt))
+        ? item.lastUsedAt
+        : null;
+    const expiresAt =
+      typeof item.expiresAt === 'string' && !Number.isNaN(Date.parse(item.expiresAt))
+        ? item.expiresAt
+        : null;
+    const tokenHint =
+      typeof item.tokenHint === 'string' && item.tokenHint.length <= 32
+        ? item.tokenHint
+        : API_TOKEN_PREFIX + '…';
+    seenIds.add(id);
+    seenHashes.add(tokenHash);
+    out.push({ id, name, tokenHash, tokenHint, scopes, createdAt, lastUsedAt, expiresAt });
+    if (out.length >= API_TOKENS_MAX) break;
+  }
+  return out;
+}
+
+// --- Public (secret-free) views for the token API ---------------------------
+
+export interface PublicConfigView {
+  id: string;
+  remark: string;
+  protocol: ConfigProtocol;
+  port: number;
+  status: ConfigStatus;
+  groupId: string | null;
+  userGroup: string | null;
+  tags: string[];
+  trafficLimitGB: number;
+  trafficUsedBytes: number;
+  trafficRemainingBytes: number | null;
+  expireDays: number;
+  expireAt: string | null;
+  daysRemaining: number | null;
+  expireOnFirstUse: boolean;
+  waitingFirstUse: boolean;
+  createdAt: string;
+  online: boolean;
+  processStatus: string | null;
+  sharedInbound: boolean;
+  sharedMemberCount: number;
+}
+
+export function buildPublicConfigView(
+  cfg: StoredConfig,
+  opts: { online?: boolean; processStatus?: string | null; sharedMemberCount?: number; now?: Date } = {},
+): PublicConfigView {
+  const now = opts.now || new Date();
+  const summary = subscriptionSummary(cfg, now);
+  const sharedMemberCount = Math.max(1, opts.sharedMemberCount || 1);
+  return {
+    id: cfg.id,
+    remark: cfg.remark,
+    protocol: normalizeProtocol(cfg.protocol),
+    port: cfg.port,
+    status: cfg.status,
+    groupId: cfg.groupId || null,
+    userGroup: cfg.userGroup || null,
+    tags: [...(cfg.tags || [])],
+    trafficLimitGB: cfg.trafficLimitGB,
+    trafficUsedBytes: summary.trafficUsedBytes,
+    trafficRemainingBytes: summary.trafficRemainingBytes,
+    expireDays: cfg.expireDays,
+    expireAt: cfg.expireAt,
+    daysRemaining: summary.daysRemaining,
+    expireOnFirstUse: Boolean(cfg.expireOnFirstUse),
+    waitingFirstUse: Boolean(summary.waitingFirstUse),
+    createdAt: cfg.createdAt,
+    online: Boolean(opts.online),
+    processStatus: opts.processStatus ?? null,
+    sharedInbound: sharedMemberCount > 1,
+    sharedMemberCount,
+  };
+}
+
+export interface PublicProfileView {
+  profileId: string;
+  remark: string;
+  userGroup: string | null;
+  configIds: string[];
+  protocols: ConfigProtocol[];
+  status: SubscriptionStatus;
+  trafficUsedBytes: number;
+  trafficLimitBytes: number | null;
+  trafficRemainingBytes: number | null;
+  daysRemaining: number | null;
+  onlineCount: number;
+}
+
+/** One entry per user profile (config group). Carries no sub token. */
+export function buildPublicProfilesView(
+  configs: StoredConfig[],
+  now: Date = new Date(),
+): PublicProfileView[] {
+  const groups = new Map<string, StoredConfig[]>();
+  for (const cfg of configs) {
+    const key = configGroupKey(cfg);
+    groups.set(key, [...(groups.get(key) || []), cfg]);
+  }
+  const profiles: PublicProfileView[] = [];
+  for (const members of groups.values()) {
+    const sorted = [...members].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
+    const summary = subscriptionGroupSummary(sorted, now);
+    profiles.push({
+      profileId: sorted[0].groupId || sorted[0].id,
+      remark: sorted[0].remark,
+      userGroup: sorted.find((m) => m.userGroup)?.userGroup || null,
+      configIds: sorted.map((m) => m.id),
+      protocols: sorted.map((m) => normalizeProtocol(m.protocol)),
+      status: summary.status,
+      trafficUsedBytes: summary.trafficUsedBytes,
+      trafficLimitBytes: summary.trafficLimitBytes,
+      trafficRemainingBytes: summary.trafficRemainingBytes,
+      daysRemaining: summary.daysRemaining,
+      onlineCount: sorted.filter((m) => isRecentlyOnline(m, now)).length,
+    });
+  }
+  return profiles.sort((a, b) => a.remark.localeCompare(b.remark));
+}
+
+export interface ApiStatsView {
+  totalConfigs: number;
+  activeConfigs: number;
+  disabledConfigs: number;
+  expiredConfigs: number;
+  totalProfiles: number;
+  onlineCount: number;
+  trafficUsedBytes: number;
+  expiringWithin7Days: number;
+  protocolStats: ReturnType<typeof protocolTrafficStats>;
+}
+
+export function buildApiStats(configs: StoredConfig[], now: Date = new Date()): ApiStatsView {
+  const profileKeys = new Set(configs.map((c) => configGroupKey(c)));
+  return {
+    totalConfigs: configs.length,
+    activeConfigs: configs.filter((c) => c.status === 'active' && !isExpired(c, now)).length,
+    disabledConfigs: configs.filter((c) => c.status === 'disabled').length,
+    expiredConfigs: configs.filter((c) => c.status === 'expired' || isExpired(c, now)).length,
+    totalProfiles: profileKeys.size,
+    onlineCount: configs.filter((c) => isRecentlyOnline(c, now)).length,
+    trafficUsedBytes: configs.reduce((sum, c) => sum + Math.max(0, c.trafficUsedBytes || 0), 0),
+    expiringWithin7Days: configs.filter((c) => {
+      const days = daysRemaining(c.expireAt, now);
+      return c.status === 'active' && days !== null && days >= 0 && days <= 7;
+    }).length,
+    protocolStats: protocolTrafficStats(configs, now),
+  };
+}
 
 
 // ---------------------------------------------------------------------------
@@ -5105,6 +5457,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       ssl: normalizeSslState((data as any).ssl),
       tlsCenter: normalizeTlsCenter((data as any).tlsCenter, configs),
       outboundSettings: normalizeOutboundSettings((data as any).outboundSettings),
+      apiTokens: normalizeApiTokens((data as any).apiTokens),
       settings,
       configs,
       auditLog,
@@ -5156,6 +5509,7 @@ export function redactLogText(text: string, secrets: string[] = []): string {
   out = out.replace(/(obfs[-_]?password\s*[:=]\s*)[^\s,;&"']+/gi, '$1******');
   out = out.replace(/((?:privateKey|private_key|secretKey|realityPrivateKey)"?\s*[:=]\s*"?)[A-Za-z0-9_+/=-]+/gi, '$1******');
   out = out.replace(/\/sub\/[A-Za-z0-9._~-]{8,}/g, '/sub/******');
+  out = out.replace(/\btipui_[A-Za-z0-9_-]{16,}/g, 'tipui_******');
 
   out = out.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (m, a, b) => {
     if (m === '0.0.0.0' || m === '127.0.0.1') return m;

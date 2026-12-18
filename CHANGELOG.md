@@ -1,5 +1,33 @@
 # Changelog — تغییرات
 
+## 1.2.6 — 2026-12-18
+
+- **Token API (roadmap step 3)**: programmatic access for bots and
+  reseller panels, designed clean-room for TipUI. Tokens are created and
+  revoked in Settings (current admin password required, FA/EN,
+  dark/light, brand navy tokens); the raw `tipui_…` token is shown
+  exactly once and only its SHA-256 hash is stored, so data files and
+  backups never contain a usable token. Scopes are `read` (status,
+  profiles and config lists with no passwords/sub tokens/keys) and
+  `write` (create/delete/enable/disable/renew users, subscription
+  links), with optional expiry in days, max 20 tokens, per-token rate
+  limiting (default 120/min, `TIP_API_RATE_LIMIT_PER_MIN` override),
+  failed-auth throttling and audit entries for every mutation. The v1
+  API (`Authorization: Bearer`) lives under the panel's secret base
+  path like the admin API and never on the public 443 subscription
+  surface; with no token created it stays closed. User creation shares
+  the exact panel code path (validation, grouping, shared-inbound
+  join, process start). Migration is behaviour-preserving: existing
+  data gets an empty token list and nothing else changes; backups
+  round-trip token hashes and pre-1.2.6 backups restore with the API
+  closed. Raw tokens are masked in live logs/diagnostics.
+- Verified locally: unit tests (token hash/verify/scope/expiry,
+  normalization, secret-free public views, profiles/stats, backup
+  round-trip, log redaction), lint, build, shell syntax, and an
+  isolated panel smoke (login, token create/list/revoke, 401/403/404/
+  429 paths, create/disable/enable/renew/subscription/delete user,
+  audit entries, hash-only data file). Server/phone test still pending.
+
 ## 1.2.5 — 2026-12-18
 
 - **Outbounds + routing (roadmap step 2)**: a dedicated FA/EN panel

@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('1.2.5 version and factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.5');
+  assert.equal(PANEL_VERSION, '1.2.6');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);

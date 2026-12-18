@@ -28,6 +28,7 @@ import {
   Gauge,
   History,
   Infinity as InfinityIcon,
+  KeyRound,
   LayoutGrid,
   Link2,
   List,
@@ -83,6 +84,7 @@ import type {
   SubInfo,
   UpdateCheckResponse,
   PanelUpdateState,
+  ApiTokenView,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -2389,6 +2391,231 @@ function ProcessLogsModal({
 /* Settings + install guide                                            */
 /* ------------------------------------------------------------------ */
 
+/* Token API (1.2.6): create/list/revoke API tokens in Settings. The raw
+   token is shown exactly once; the server stores only its hash. */
+function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) => void }) {
+  const { t, toast, lang, copyText } = useUi();
+  const [tokens, setTokens] = useState<ApiTokenView[] | null>(null);
+  const [apiBasePath, setApiBasePath] = useState('/api/v1');
+  const [rateLimit, setRateLimit] = useState(120);
+  const [name, setName] = useState('');
+  const [scope, setScope] = useState<'read' | 'write'>('read');
+  const [expiryDays, setExpiryDays] = useState('0');
+  const [password, setPassword] = useState('');
+  const [createdToken, setCreatedToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await api.getApiTokens();
+      setTokens(res.apiTokens);
+      setApiBasePath(res.apiBasePath);
+      setRateLimit(res.rateLimitPerMin);
+    } catch {
+      setTokens([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const create = async () => {
+    setError('');
+    if (!name.trim()) return setError(t('apiTokenName'));
+    if (!password) return setError(t('currentPassword'));
+    const days = Number(expiryDays);
+    if (!Number.isInteger(days) || days < 0 || days > 3650) return setError(t('apiTokenExpiryDays'));
+    setBusy(true);
+    try {
+      const res = await api.createApiToken({
+        currentPassword: password,
+        name: name.trim(),
+        scopes: scope === 'write' ? ['read', 'write'] : ['read'],
+        expiresInDays: days,
+      });
+      setCreatedToken(res.token);
+      setName('');
+      setPassword('');
+      await refresh();
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = (token: ApiTokenView) => {
+    if (!password) return setError(t('currentPassword'));
+    askConfirm({
+      title: t('apiTokenRevoke'),
+      message: `${token.name} (${token.tokenHint}) — ${t('apiTokenRevokeConfirm')}`,
+      confirmLabel: t('apiTokenRevoke'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.revokeApiToken(token.id, password);
+          setPassword('');
+          toast(t('apiTokenRevoke'));
+          await refresh();
+        } catch (err) {
+          setError(errorMessage(err, t));
+        }
+      },
+    });
+  };
+
+  const apiBaseUrl = `${window.location.origin}${apiBasePath}`;
+
+  return (
+    <div
+      className="rounded-[20px] p-4 flex flex-col gap-3"
+      style={{
+        background: 'var(--surface2)',
+        border: '1px solid var(--border)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+      }}
+    >
+      <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+        {t('apiTokensHint')}
+      </p>
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="badge badge-blue">
+          {t('apiBaseUrl')}:{' '}
+          <span className="mono" dir="ltr">
+            {apiBaseUrl}
+          </span>
+        </span>
+        <button type="button" className="btn btn-sm" onClick={() => copyText(apiBaseUrl)}>
+          <Copy size={14} />
+          {t('copy')}
+        </button>
+        <span className="badge">{t('apiRateLimit', { count: formatNumber(rateLimit, lang) })}</span>
+      </div>
+
+      {createdToken && (
+        <div
+          className="rounded-[16px] p-3 flex flex-col gap-2"
+          style={{ background: 'var(--surface)', border: '1px solid var(--accent)' }}
+          role="alert"
+        >
+          <p className="text-sm font-bold" style={{ color: 'var(--connecting)' }}>
+            {t('apiTokenCreatedOnce')}
+          </p>
+          <div className="flex gap-2 items-stretch">
+            <pre
+              className="mono text-xs p-3 rounded-xl overflow-x-auto flex-1 break-all whitespace-pre-wrap"
+              dir="ltr"
+              style={{ background: 'var(--input-bg)', border: '1px solid var(--border)' }}
+            >
+              {createdToken}
+            </pre>
+            <button type="button" className="btn btn-sm self-center" onClick={() => copyText(createdToken)}>
+              <Copy size={14} />
+              {t('copy')}
+            </button>
+          </div>
+          <button type="button" className="btn btn-sm self-start" onClick={() => setCreatedToken('')}>
+            {t('apiTokenDismiss')}
+          </button>
+        </div>
+      )}
+
+      {tokens === null ? (
+        <Loader2 size={18} className="spin" />
+      ) : tokens.length === 0 ? (
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>
+          {t('apiTokensEmpty')}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {tokens.map((token) => (
+            <li
+              key={token.id}
+              className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2 text-sm"
+              style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}
+            >
+              <span className="font-bold">{token.name}</span>
+              <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+                {token.tokenHint}
+              </span>
+              <span className={token.scopes.includes('write') ? 'badge badge-amber' : 'badge badge-blue'}>
+                {token.scopes.includes('write') ? 'read+write' : 'read'}
+              </span>
+              {token.expired ? (
+                <span className="badge badge-red">{t('apiTokenExpired')}</span>
+              ) : (
+                <span className="badge">
+                  {t('apiTokenExpires')}:{' '}
+                  {token.expiresAt ? formatDate(token.expiresAt, lang) : t('apiTokenNoExpiry')}
+                </span>
+              )}
+              <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                {t('apiTokenLastUsed')}:{' '}
+                {token.lastUsedAt ? formatDate(token.lastUsedAt, lang) : t('apiTokenNeverUsed')}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger ms-auto"
+                onClick={() => revoke(token)}
+                disabled={busy}
+              >
+                <Trash2 size={14} />
+                {t('apiTokenRevoke')}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <div className="grid sm:grid-cols-2 gap-4">
+        <Field label={t('apiTokenName')}>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={48} />
+        </Field>
+        <Field label={t('apiTokenScope')}>
+          <select className="input" value={scope} onChange={(e) => setScope(e.target.value as 'read' | 'write')}>
+            <option value="read">{t('apiScopeRead')}</option>
+            <option value="write">{t('apiScopeWrite')}</option>
+          </select>
+        </Field>
+        <Field label={t('apiTokenExpiryDays')}>
+          <input
+            className="input mono"
+            dir="ltr"
+            inputMode="numeric"
+            value={expiryDays}
+            onChange={(e) => setExpiryDays(e.target.value)}
+          />
+        </Field>
+        <Field label={t('currentPassword')}>
+          <input
+            className="input mono"
+            dir="ltr"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Field>
+      </div>
+      <p className="text-xs" style={{ color: 'var(--muted)' }}>
+        {t('apiTokenPasswordHint')}
+      </p>
+      {error && (
+        <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+          {error}
+        </p>
+      )}
+      <button type="button" className="btn btn-primary self-start" onClick={() => void create()} disabled={busy}>
+        {busy && <Loader2 size={16} className="spin" />}
+        <KeyRound size={16} />
+        {t('apiTokenCreate')}
+      </button>
+    </div>
+  );
+}
+
 function SettingsModal({
   status,
   publicHost,
@@ -3320,6 +3547,9 @@ function SettingsModal({
           </div>
         </div>
       )}
+
+      {sectionTitle(<KeyRound size={18} />, t('secApiTokens'))}
+      <ApiTokensSection askConfirm={askConfirm} />
 
       {sectionTitle(<History size={18} />, t('secAudit'))}
       {audit === null ? (
@@ -5152,7 +5382,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.5';
+    : 'v1.2.6';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

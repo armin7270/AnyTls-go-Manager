@@ -162,6 +162,20 @@ import {
   pickLatestPanelVersion,
   panelVersionCheckUrls,
   type ExternalSub,
+  API_TOKENS_MAX,
+  API_RATE_LIMIT_PER_MIN,
+  API_AUTH_FAIL_LIMIT_PER_MIN,
+  validateApiTokenInput,
+  createApiToken,
+  verifyApiToken,
+  apiTokenHasScope,
+  buildApiTokenView,
+  normalizeApiTokens,
+  buildPublicConfigView,
+  buildPublicProfilesView,
+  buildApiStats,
+  type ApiTokenRecord,
+  type ApiTokenScope,
 } from './server/core';
 
 function createZipArchive(options?: any) {
@@ -324,8 +338,9 @@ function freshData(): AppData {
     configs: [],
     tlsCenter: defaultTlsCenter(),
     outboundSettings: defaultOutboundSettings(),
+    apiTokens: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens'],
   };
 }
 
@@ -592,6 +607,23 @@ function normalizeData(data: AppData): boolean {
       changed = true;
       console.warn('[Panel] Migration 1.2.5: outbound settings seeded (direct default, no routing rules).');
       addAudit(data, 'panel.outbounds-migrated', 'Outbound settings seeded: direct default, no rules');
+    }
+  }
+  // 1.2.6 token API migration (safe, behaviour-preserving): pre-1.2.6 data
+  // has no API tokens, so the API starts closed until the admin creates
+  // one in Settings. Malformed stored rows are dropped, never repaired
+  // into a usable token.
+  {
+    const normalized = normalizeApiTokens(d.apiTokens);
+    if (JSON.stringify(d.apiTokens || null) !== JSON.stringify(normalized)) {
+      d.apiTokens = normalized;
+      changed = true;
+    }
+    if (!d.migrations.includes('1.2.6-api-tokens')) {
+      d.migrations.push('1.2.6-api-tokens');
+      changed = true;
+      console.warn('[Panel] Migration 1.2.6: token API ready (no tokens yet; create one in Settings).');
+      addAudit(data, 'panel.api-tokens-migrated', 'Token API ready; no tokens exist until the admin creates one');
     }
   }
   return changed;
@@ -3973,8 +4005,14 @@ async function startServer() {
     return created;
   };
 
-  api.post('/configs', requireAuth, async (req: Request, res: Response) => {
-    const body = req.body || {};
+  // Shared by the admin panel and the token API (1.2.6) so both paths
+  // create users with identical validation, grouping and process start.
+  // actorLabel is '' from the panel, ' via API token "name"' from the API.
+  const createConfigFromBody = async (
+    rawBody: any,
+    actorLabel: string,
+  ): Promise<{ status: number; payload: any; config?: StoredConfig; siblings?: StoredConfig[] }> => {
+    const body = rawBody || {};
     // Shared inbound join (1.2.4): protocol/port/server settings come
     // from the target inbound; the new user keeps own credential,
     // limit, expiry and subscription.
@@ -3982,12 +4020,10 @@ async function startServer() {
     if (typeof body.sharedInboundId === 'string' && body.sharedInboundId) {
       joinTarget = appData.configs.find((c) => c.id === body.sharedInboundId) || null;
       if (!joinTarget) {
-        res.status(404).json({ error: 'Shared inbound target not found', field: 'sharedInboundId' });
-        return;
+        return { status: 404, payload: { error: 'Shared inbound target not found', field: 'sharedInboundId' } };
       }
       if (!isSharedInboundProtocol(joinTarget.protocol)) {
-        res.status(400).json({ error: 'This protocol cannot run as a shared multi-user inbound', field: 'sharedInboundId' });
-        return;
+        return { status: 400, payload: { error: 'This protocol cannot run as a shared multi-user inbound', field: 'sharedInboundId' } };
       }
       body.protocol = normalizeProtocol(joinTarget.protocol);
       body.port = joinTarget.port;
@@ -4003,14 +4039,12 @@ async function startServer() {
     }
     const validated = validateConfigInput(body);
     if (!validated.ok) {
-      res.status(400).json({ error: validated.error, field: validated.field });
-      return;
+      return { status: 400, payload: { error: validated.error, field: validated.field } };
     }
     const joinInboundId = joinTarget ? joinTarget.inboundId || joinTarget.id : undefined;
     const conflict = portConflict(validated.value.port, undefined, validated.value.protocol, validated.value.portRangeEnd, joinInboundId);
     if (conflict) {
-      res.status(409).json({ error: conflict, field: 'port' });
-      return;
+      return { status: 409, payload: { error: conflict, field: 'port' } };
     }
     const groupId = resolveGroupId(validated.value.remark, body.groupId);
     const config = createStoredConfig(validated, groupId);
@@ -4041,7 +4075,7 @@ async function startServer() {
     addAudit(
       appData,
       'config.create',
-      `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}${joinTarget ? ` (shared inbound ${config.port}, ${inboundMembers(config).length} users)` : ''}`,
+      `${config.remark} ${normalizeProtocol(config.protocol)} port ${config.port}${groupId ? ' (group)' : ''}${joinTarget ? ` (shared inbound ${config.port}, ${inboundMembers(config).length} users)` : ''}${actorLabel}`,
     );
     saveData(appData);
     await nftAddConfigRules(config.port, normalizeProtocol(config.protocol), config.portRangeEnd);
@@ -4055,8 +4089,355 @@ async function startServer() {
       config.sniList = [config.sni];
       saveData(appData);
     }
-    res.json({ success: true, config: toAdminConfig(config), siblings: siblings.map(toAdminConfig) });
+    return {
+      status: 201,
+      payload: { success: true, config: toAdminConfig(config), siblings: siblings.map(toAdminConfig) },
+      config,
+      siblings,
+    };
+  };
+
+  api.post('/configs', requireAuth, async (req: Request, res: Response) => {
+    const result = await createConfigFromBody(req.body || {}, '');
+    res.status(result.status === 201 ? 200 : result.status).json(result.payload);
   });
+
+
+  // -------------------------------------------------- Token API (1.2.6)
+  // Admin side: create/list/revoke tokens in Settings. The raw token is
+  // returned exactly once; only its SHA-256 hash is stored (core.ts).
+  // Creating/revoking needs the current admin password, like the secret
+  // path change. Programmatic side: /api/v1/* with
+  // `Authorization: Bearer tipui_…`, read/write scopes, per-token rate
+  // limit and audit entries. The v1 surface lives under the same secret
+  // base path as the admin API (dispatcher below), never on the public
+  // subscription surface.
+  const apiHits = new Map<string, number[]>();
+  const apiAuthFailHits = new Map<string, number[]>();
+  const apiAuthFailAuditAt = new Map<string, number>();
+  const apiRateLimitPerMin = (() => {
+    const raw = Number(process.env.TIP_API_RATE_LIMIT_PER_MIN);
+    return Number.isInteger(raw) && raw >= 1 && raw <= 10000 ? raw : API_RATE_LIMIT_PER_MIN;
+  })();
+
+  const publicConfigView = (cfg: StoredConfig) =>
+    buildPublicConfigView(cfg, {
+      online: isRecentlyOnline(cfg),
+      processStatus: processStatusFor(cfg),
+      sharedMemberCount: inboundMembers(cfg).length,
+    });
+
+  /** Full subscription URLs for a config (carry the sub token: write-only). */
+  const subscriptionUrls = (cfg: StoredConfig) => {
+    const ssl = appData.ssl;
+    let origin: string;
+    if (ssl?.domain && ssl.status === 'active') {
+      origin = `https://${ssl.domain}`;
+    } else {
+      try {
+        origin = new URL(panelPublicUrl()).origin;
+      } catch {
+        origin = `http://${appData.publicHost || cachedServerIp || appData.serverIp}:${appData.panelPort}`;
+      }
+    }
+    const page = `${origin}/sub/${cfg.subToken}`;
+    return {
+      page,
+      hiddify: `${origin}/api/sub/${cfg.subToken}/hiddify`,
+      singbox: `${origin}/api/sub/${cfg.subToken}/singbox`,
+      clash: `${origin}/api/sub/${cfg.subToken}/clash`,
+      direct: `${origin}/api/sub/${cfg.subToken}/direct`,
+    };
+  };
+
+  api.get('/settings/api-tokens', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      apiTokens: (appData.apiTokens || []).map((record) => buildApiTokenView(record)),
+      max: API_TOKENS_MAX,
+      rateLimitPerMin: apiRateLimitPerMin,
+      apiBasePath: `${basePath()}/api/v1`,
+    });
+  });
+
+  api.post('/settings/api-tokens', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+      res.status(400).json({ error: 'Current password is required to create an API token' });
+      return;
+    }
+    if (!verifyAdminPassword(body.currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    const validated = validateApiTokenInput(body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    appData.apiTokens = appData.apiTokens || [];
+    if (appData.apiTokens.length >= API_TOKENS_MAX) {
+      res.status(400).json({ error: `At most ${API_TOKENS_MAX} API tokens; revoke one first` });
+      return;
+    }
+    const { token, record } = createApiToken(validated.value);
+    appData.apiTokens.push(record);
+    addAudit(
+      appData,
+      'api.token-create',
+      `"${record.name}" scopes=${record.scopes.join(',')}${record.expiresAt ? ` expires=${record.expiresAt.slice(0, 10)}` : ' no-expiry'}`,
+    );
+    saveData(appData);
+    // The raw token leaves the server exactly here, exactly once.
+    res.status(201).json({
+      success: true,
+      token,
+      apiToken: buildApiTokenView(record),
+      apiBasePath: `${basePath()}/api/v1`,
+    });
+  });
+
+  api.delete('/settings/api-tokens/:id', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+      res.status(400).json({ error: 'Current password is required to revoke an API token' });
+      return;
+    }
+    if (!verifyAdminPassword(body.currentPassword)) {
+      res.status(400).json({ error: 'Incorrect current password' });
+      return;
+    }
+    const record = (appData.apiTokens || []).find((t) => t.id === req.params.id);
+    if (!record) {
+      res.status(404).json({ error: 'API token not found' });
+      return;
+    }
+    appData.apiTokens = (appData.apiTokens || []).filter((t) => t.id !== record.id);
+    addAudit(appData, 'api.token-revoke', `"${record.name}" (${record.tokenHint})`);
+    saveData(appData);
+    res.json({ success: true });
+  });
+
+  const requireApiToken = (scope: ApiTokenScope) =>
+    (req: Request, res: Response, next: NextFunction): void => {
+      const ip = clientIp(req);
+      const now = Date.now();
+      const failGate = rateLimitExceeded(
+        apiAuthFailHits.get(ip) || [],
+        now,
+        API_AUTH_FAIL_LIMIT_PER_MIN,
+        60_000,
+      );
+      apiAuthFailHits.set(ip, failGate.kept);
+      if (failGate.limited) {
+        res.setHeader('Retry-After', String(failGate.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many failed API authentication attempts. Try again later.',
+          retryAfterSec: failGate.retryAfterSec,
+        });
+        return;
+      }
+      const header = req.headers.authorization || '';
+      const presented = header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+      const record = verifyApiToken(appData.apiTokens, presented);
+      if (!record) {
+        apiAuthFailHits.set(ip, [...failGate.kept, now]);
+        // Audit at most once a minute per IP so a scanner cannot flood
+        // the 200-entry audit log and push real history out.
+        if (now - (apiAuthFailAuditAt.get(ip) || 0) >= 60_000) {
+          apiAuthFailAuditAt.set(ip, now);
+          addAudit(
+            appData,
+            'api.auth-failed',
+            `Failed API auth from ${ip.replace(/^(\d+\.\d+)\.\d+\.\d+$/, '$1.*.*')}`,
+          );
+          saveData(appData);
+        }
+        res.setHeader('WWW-Authenticate', 'Bearer');
+        res.status(401).json({ error: 'Invalid or expired API token' });
+        return;
+      }
+      if (!apiTokenHasScope(record, scope)) {
+        res.status(403).json({ error: `This API token lacks the '${scope}' scope` });
+        return;
+      }
+      const gate = rateLimitExceeded(
+        apiHits.get(`${record.id}:${ip}`) || [],
+        now,
+        apiRateLimitPerMin,
+        60_000,
+      );
+      if (gate.limited) {
+        apiHits.set(`${record.id}:${ip}`, gate.kept);
+        res.setHeader('Retry-After', String(gate.retryAfterSec));
+        res.status(429).json({
+          error: 'API rate limit exceeded. Try again later.',
+          retryAfterSec: gate.retryAfterSec,
+        });
+        return;
+      }
+      apiHits.set(`${record.id}:${ip}`, [...gate.kept, now]);
+      // lastUsedAt is bookkeeping, not worth a disk write per request.
+      if (!record.lastUsedAt || now - Date.parse(record.lastUsedAt) >= 60_000) {
+        record.lastUsedAt = new Date(now).toISOString();
+        saveData(appData);
+      }
+      (req as any).apiToken = record;
+      next();
+    };
+
+  const apiActorLabel = (req: Request): string => {
+    const record = (req as any).apiToken as ApiTokenRecord | undefined;
+    return record ? ` via API token "${record.name}"` : '';
+  };
+
+  api.get('/v1/status', requireApiToken('read'), async (_req: Request, res: Response) => {
+    await expireOverdueConfigs();
+    res.json({
+      panel: 'TipUI',
+      panelVersion: PANEL_VERSION,
+      uptimeSeconds: Math.round(os.uptime()),
+      sslStatus: appData.ssl?.status || 'none',
+      trafficAccounting: {
+        enabled: appData.settings.trafficAccounting,
+        method: trafficState.method,
+        lastSyncAt: trafficState.lastSyncAt,
+      },
+      stats: buildApiStats(appData.configs),
+    });
+  });
+
+  api.get('/v1/profiles', requireApiToken('read'), async (_req: Request, res: Response) => {
+    await expireOverdueConfigs();
+    res.json({ profiles: buildPublicProfilesView(appData.configs) });
+  });
+
+  api.get('/v1/configs', requireApiToken('read'), async (req: Request, res: Response) => {
+    await expireOverdueConfigs();
+    const protocol = typeof req.query.protocol === 'string' ? req.query.protocol : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const userGroup = typeof req.query.userGroup === 'string' ? req.query.userGroup : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const configs = appData.configs.filter((cfg) => {
+      if (protocol && normalizeProtocol(cfg.protocol) !== protocol) return false;
+      if (status && cfg.status !== status) return false;
+      if (userGroup && (cfg.userGroup || '') !== userGroup) return false;
+      if (q && !cfg.remark.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    res.json({ configs: configs.map(publicConfigView) });
+  });
+
+  api.get('/v1/configs/:id', requireApiToken('read'), async (req: Request, res: Response) => {
+    await expireOverdueConfigs();
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    res.json({ config: publicConfigView(cfg) });
+  });
+
+  api.post('/v1/configs', requireApiToken('write'), async (req: Request, res: Response) => {
+    const result = await createConfigFromBody(req.body || {}, apiActorLabel(req));
+    if (!result.config) {
+      res.status(result.status).json(result.payload);
+      return;
+    }
+    res.status(201).json({
+      success: true,
+      config: publicConfigView(result.config),
+      siblings: (result.siblings || []).map(publicConfigView),
+      subscription: subscriptionUrls(result.config),
+    });
+  });
+
+  api.delete('/v1/configs/:id', requireApiToken('write'), async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const label = `${cfg.remark} port ${cfg.port}${apiActorLabel(req)}`;
+    await deleteConfig(cfg);
+    addAudit(appData, 'config.delete', label);
+    saveData(appData);
+    res.json({ success: true });
+  });
+
+  const setConfigEnabledViaApi = async (
+    req: Request,
+    res: Response,
+    enabled: boolean,
+  ): Promise<void> => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    if (enabled) {
+      if (isExpired(cfg)) {
+        res.status(400).json({ error: 'Config is expired; renew it before enabling' });
+        return;
+      }
+      if (cfg.status !== 'active') {
+        await activateConfig(cfg);
+        addAudit(appData, 'config.enable', `${cfg.remark} -> active${apiActorLabel(req)}`);
+        saveData(appData);
+      }
+    } else if (cfg.status === 'active') {
+      await deactivateConfig(cfg, 'disabled');
+      addAudit(appData, 'config.disable', `${cfg.remark} -> disabled${apiActorLabel(req)}`);
+      saveData(appData);
+    }
+    res.json({ success: true, status: cfg.status, config: publicConfigView(cfg) });
+  };
+
+  api.post('/v1/configs/:id/enable', requireApiToken('write'), (req: Request, res: Response) => {
+    void setConfigEnabledViaApi(req, res, true);
+  });
+
+  api.post('/v1/configs/:id/disable', requireApiToken('write'), (req: Request, res: Response) => {
+    void setConfigEnabledViaApi(req, res, false);
+  });
+
+  api.post('/v1/configs/:id/renew', requireApiToken('write'), async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const parsed = parseRenewOptions(req.body || {});
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    applyRenew(cfg, parsed.value);
+    addAudit(
+      appData,
+      'config.renew',
+      `${cfg.remark} +${parsed.value.addDays}d +${parsed.value.addTrafficGB}GB reset=${parsed.value.resetTraffic}${apiActorLabel(req)}`,
+    );
+    saveData(appData);
+    if (cfg.status === 'active' && !isExpired(cfg)) {
+      await activateConfig(cfg);
+    }
+    res.json({ success: true, config: publicConfigView(cfg) });
+  });
+
+  // Subscription links carry the user's sub token, so they need 'write'
+  // even though this is a GET: a read-only token must never leak them.
+  api.get(
+    '/v1/configs/:id/subscription',
+    requireApiToken('write'),
+    (req: Request, res: Response) => {
+      const cfg = appData.configs.find((c) => c.id === req.params.id);
+      if (!cfg) {
+        res.status(404).json({ error: 'Configuration not found' });
+        return;
+      }
+      res.json({ subscription: subscriptionUrls(cfg) });
+    },
+  );
 
   // Add the OTHER protocol to the same user group (1.1.1): the existing
   // config keeps running untouched; the new one joins its subscription.

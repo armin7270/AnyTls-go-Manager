@@ -114,6 +114,35 @@ export interface OutboundSettingsPayload {
   rules: RoutingRule[];
 }
 
+// Token API (1.2.6). The raw token is returned once at creation; list
+// responses carry only the hint/scopes/dates, never the hash or token.
+export type ApiTokenScope = 'read' | 'write';
+
+export interface ApiTokenView {
+  id: string;
+  name: string;
+  tokenHint: string;
+  scopes: ApiTokenScope[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  expired: boolean;
+}
+
+export interface ApiTokensResponse {
+  apiTokens: ApiTokenView[];
+  max: number;
+  rateLimitPerMin: number;
+  apiBasePath: string;
+}
+
+export interface CreateApiTokenResponse {
+  success: boolean;
+  token: string;
+  apiToken: ApiTokenView;
+  apiBasePath: string;
+}
+
 export interface TrafficPoint {
   t: string;
   usedBytes: number;

@@ -11,10 +11,10 @@
    ============================================================ */
 :root,
 [data-theme='dark'] {
-  --bg: #0b1220;
-  --surface: #131c2e;
-  --surface2: #1a2740;
-  --surface-elevated: #1a253b;
+  --bg: #0a1f44;
+  --surface: #163468;
+  --surface2: #1a3a6e;
+  --surface-elevated: #1e4076;
   --text: #e8eef7;
   --muted: #8ca3bf;
   --accent: #2196f3;
@@ -25,8 +25,8 @@
   --error: #ff3344;
   --border: rgba(232, 238, 247, 0.1);
   --divider: rgba(232, 238, 247, 0.08);
-  --glass: rgba(19, 28, 46, 0.78);
-  --glass-strong: rgba(26, 37, 59, 0.88);
+  --glass: rgba(22, 52, 104, 0.78);
+  --glass-strong: rgba(30, 64, 118, 0.88);
   --glass-fill: rgba(255, 255, 255, 0.06);
   --input-bg: rgba(5, 16, 28, 0.42);
   --specular: rgba(255, 255, 255, 0.14);

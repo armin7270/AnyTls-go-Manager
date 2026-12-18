@@ -27,6 +27,9 @@ import type {
   ToggleResponse,
   UpdateCheckResponse,
   PanelUpdateState,
+  ApiTokensResponse,
+  CreateApiTokenResponse,
+  ApiTokenScope,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -307,6 +310,29 @@ export const api = {
     return apiRequest<OutboundView>('/api/outbounds', {
       method: 'PUT',
       body: JSON.stringify(payload),
+    });
+  },
+
+  async getApiTokens(): Promise<ApiTokensResponse> {
+    return apiRequest<ApiTokensResponse>('/api/settings/api-tokens');
+  },
+
+  async createApiToken(payload: {
+    currentPassword: string;
+    name: string;
+    scopes: ApiTokenScope[];
+    expiresInDays: number;
+  }): Promise<CreateApiTokenResponse> {
+    return apiRequest<CreateApiTokenResponse>('/api/settings/api-tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async revokeApiToken(id: string, currentPassword: string): Promise<void> {
+    await apiRequest(`/api/settings/api-tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ currentPassword }),
     });
   },
 

@@ -290,6 +290,57 @@ subscription before enabling SSL; since 1.0.7 SSL setup rejects such a
 conflict before changing anything and never kills a process. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
 
+## API توکنی — Token API (از 1.2.6)
+
+برای ربات تلگرام یا پنل فروش: در **تنظیمات ← API و توکن دسترسی** توکن
+بسازید (ساخت و ابطال رمز فعلی پنل می‌خواهد). توکن خام (`tipui_…`) فقط
+**یک بار** نشان داده می‌شود و روی سرور فقط هش SHA-256 آن ذخیره می‌شود؛
+گم شد، باطلش کنید و تازه بسازید. دسترسی‌ها: `read` (وضعیت و فهرست‌ها،
+بدون هیچ رازی) و `write` (ساخت/حذف/فعال/غیرفعال/تمدید کاربر و لینک
+اشتراک؛ لینک اشتراک چون توکن اشتراک کاربر را دارد فقط با `write`
+داده می‌شود). انقضای اختیاری به روز، حداکثر ۲۰ توکن، سقف پیش‌فرض
+۱۲۰ درخواست در دقیقه برای هر توکن (با `TIP_API_RATE_LIMIT_PER_MIN`
+قابل تنظیم) و ثبت همه عملیات در لاگ عملیات. API زیر همان مسیر مخفی
+پنل است: نشانی پایه = آدرس پنل + `/api/v1` (در تنظیمات نشان داده
+می‌شود) و روی سطح عمومی اشتراک (۴۴۳) باز نمی‌شود. تا وقتی توکنی
+ساخته نشده API بسته است.
+
+| متد و مسیر | دسترسی | کار |
+|---|---|---|
+| `GET /status` | read | نسخه، آپ‌تایم، آمار کلی و پروتکل‌ها |
+| `GET /profiles` | read | فهرست پروفایل‌های کاربر (بدون توکن اشتراک) |
+| `GET /configs?protocol=&status=&userGroup=&q=` | read | فهرست کانفیگ‌ها (بدون رمز/راز) |
+| `GET /configs/:id` | read | یک کانفیگ |
+| `POST /configs` | write | ساخت کاربر (همان بدنه فرم پنل؛ `sharedInboundId` هم پشتیبانی می‌شود) + لینک اشتراک در پاسخ |
+| `DELETE /configs/:id` | write | حذف کاربر |
+| `POST /configs/:id/enable` / `/disable` | write | فعال/غیرفعال (تکرارش بی‌اثر و امن است) |
+| `POST /configs/:id/renew` | write | تمدید: `{addDays, addTrafficGB, resetTraffic}` |
+| `GET /configs/:id/subscription` | write | لینک‌های اشتراک (صفحه/Hiddify/sing-box/Clash/مستقیم) |
+
+```bash
+BASE="https://your-domain:2053/your-secret-path/api/v1"
+TOKEN="tipui_…"   # توکنی که یک بار در تنظیمات دیدید
+curl -s "$BASE/status" -H "Authorization: Bearer $TOKEN"
+curl -s -X POST "$BASE/configs" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"remark":"ali","protocol":"anytls","port":8443,"sni":"cloudflare.com","trafficLimitGB":50,"expireDays":30}'
+```
+
+**Token API (since 1.2.6):** for a Telegram bot or reseller panel,
+create a token in **Settings → API & access tokens** (creating/revoking
+requires the current panel password). The raw token (`tipui_…`) is
+shown **once**; only its SHA-256 hash is stored. Scopes: `read`
+(status/lists, no secrets) and `write` (create/delete/enable/disable/
+renew users and subscription links — links carry the user's sub token,
+so they need `write`). Optional expiry in days, max 20 tokens, default
+120 requests/minute per token (`TIP_API_RATE_LIMIT_PER_MIN` overrides),
+every mutation audited. The API lives under the panel's secret base
+path (base URL = panel address + `/api/v1`, shown in Settings) and
+never on the public 443 subscription surface. With no token created,
+the API is closed. Endpoints are the table above; errors are JSON
+`{error, field?}` with 401 (bad/expired token), 403 (missing scope),
+404, 409 (port conflict) and 429 (rate limit, `Retry-After` set).
+
 ## منوی ترمینال tip-ui — Terminal Menu (tip-ui)
 
 با تایپ **`tip-ui`** در SSH سرور، منوی شماره‌دار انگلیسی (پیش‌فرض، چون
