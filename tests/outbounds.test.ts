@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.17');
+  assert.equal(PANEL_VERSION, '1.2.18');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -442,10 +442,15 @@ test('torrc + psiphon config generation and notice parsing', () => {
   const cfg = buildPsiphonConfig(PSIPHON_BASE, 'DE', 19002, '/data/psiphon/ob-psi-de');
   assert.equal(cfg?.EgressRegion, 'DE');
   assert.equal(cfg?.LocalSocksProxyPort, 19002);
-  assert.equal(cfg?.ListenInterface, '127.0.0.1');
+  assert.equal(cfg?.ListenInterface, 'lo');
   assert.equal(cfg?.DataRootDirectory, '/data/psiphon/ob-psi-de');
   assert.equal(cfg?.PropagationChannelId, 'test-channel');
-  assert.equal(buildPsiphonConfig('nope', 'DE', 1, '/x'), null);
+  // 1.2.18: no pasted base config -> built-in automatic one.
+  const auto = buildPsiphonConfig(null, 'NL', 19003, '/data/psiphon/auto');
+  assert.equal(auto?.PropagationChannelId, 'FFFFFFFFFFFFFFFF');
+  assert.match(String(auto?.RemoteServerListUrl), /server_list_compressed/);
+  assert.equal(auto?.ListenInterface, 'lo');
+  assert.equal(buildPsiphonConfig('nope', 'DE', 19004, '/x')?.EgressRegion, 'DE');
   assert.equal(parseTorBootstrap('[notice] Bootstrapped 85% (conn_pt): Connecting'), 85);
   assert.equal(parseTorBootstrap('250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done'), 100);
   assert.equal(parseTorBootstrap('nothing'), null);
@@ -635,7 +640,7 @@ test('sidecar smoke: enabled tor/psiphon always run and reach ready with real ex
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('sidecar honesty: missing binary / missing psiphon base config = down', async () => {
+test('sidecar honesty: missing binary = down; psiphon base config is automatic', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-'));
   const s = locationSettings();
   const noBinary = new LocationSidecars({
@@ -652,8 +657,8 @@ test('sidecar honesty: missing binary / missing psiphon base config = down', asy
     log: () => {}, mask: (t) => t,
   });
   mgr.reconcile(noBase, LocationSidecars.usedOutboundIds(noBase, ['ob-psi-de']));
-  assert.equal(mgr.runtime()['ob-psi-de']?.state, 'down');
-  assert.match(mgr.runtime()['ob-psi-de']?.reason || '', /base config is required/i);
+  // No pasted base config must NOT be down anymore (automatic base).
+  assert.equal(/base config is required/i.test(mgr.runtime()['ob-psi-de']?.reason || ''), false);
   mgr.stopAll();
   noBinary.stopAll();
   fs.rmSync(dir, { recursive: true, force: true });
