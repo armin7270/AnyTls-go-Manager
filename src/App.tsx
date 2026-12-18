@@ -467,7 +467,7 @@ function Switch({
 }
 
 /** Required clean SNI with the original upstream presets. No off switch:
- *  without SNI the self-signed AnyTLS cert never connects in TipClient. */
+ *  without SNI the self-signed AnyTLS cert never connects in TipPro. */
 function SniField({
   sni,
   setSni,
@@ -2431,7 +2431,7 @@ function QrShareModal({
           )}
           <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}>
             <Share2 size={16} />
-            {t('addToTipClient')}
+            {t('addToTipPro')}
           </a>
           <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
             {t('directAddHint')}
@@ -2464,7 +2464,7 @@ function QrShareModal({
               href={hiddifySubscriptionImportLink(subOriginOf(sslDomain), config.subToken, config.remark)}
             >
               <Share2 size={15} />
-              {t('addSubscriptionToTipClient')}
+              {t('addSubscriptionToTipPro')}
             </a>
             <button type="button" className="btn btn-sm btn-danger flex-1" onClick={rotate}>
               <RotateCcw size={15} />
@@ -7763,15 +7763,15 @@ function SubPage({ token }: { token: string }) {
 
   const apps: Array<{
     name: string;
-    stepsKey: 'appTipClientSteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
+    stepsKey: 'appTipProSteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
     download: string;
     copyLabel: string;
     onCopy: () => void;
   }> = info
     ? [
         {
-          name: 'TipClient',
-          stepsKey: 'appTipClientSteps',
+          name: 'TipPro',
+          stepsKey: 'appTipProSteps',
           download: 'https://github.com/armin7270/TipClient/releases',
           copyLabel: t('copyDirectLink'),
           onCopy: () => void copyText(info.link),
@@ -8016,7 +8016,7 @@ function SubPage({ token }: { token: string }) {
             <h2 className="text-base font-bold self-start">{t('subConnectTitle')}</h2>
             <a className="btn btn-primary w-full" href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}>
               <Share2 size={16} />
-              {t('addToTipClient')}
+              {t('addToTipPro')}
             </a>
             <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
               {t('directAddHint')}
@@ -8060,7 +8060,7 @@ function SubPage({ token }: { token: string }) {
               href={hiddifySubscriptionImportLink(window.location.origin, token, info.remark)}
             >
               <Share2 size={16} />
-              {t('addSubscriptionToTipClient')}
+              {t('addSubscriptionToTipPro')}
             </a>
             <button
               type="button"
