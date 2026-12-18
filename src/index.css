@@ -619,18 +619,17 @@ button.badge:hover { filter: brightness(1.2); }
   position: sticky;
   top: 0;
   z-index: 40;
-  background: var(--glass);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  border-bottom: 1px solid var(--divider);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 6px 20px rgba(2, 8, 23, 0.18);
 }
 .topbar-inner {
   max-width: 1180px;
   margin-inline: auto;
-  padding: 12px 16px;
+  padding: 8px 16px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 @media (min-width: 1100px) {
   .topbar-inner { padding-inline: 24px; }
@@ -809,16 +808,19 @@ button.badge:hover { filter: brightness(1.2); }
 }
 
 /* Profile grouping (1.1.7): one card per user, protocols as compact rows. */
+.profile-card { padding: 14px; }
+.protocol-list { display: flex; flex-direction: column; border-top: 1px solid var(--divider); }
 .protocol-row {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  padding: 0.7rem 0.8rem;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--glass);
+  gap: 0.3rem;
+  padding: 0.5rem 0.15rem;
+  border-bottom: 1px solid var(--divider);
   min-width: 0;
 }
+.protocol-row:last-child { border-bottom: none; }
+.proto-dot { width: 9px; height: 9px; border-radius: 9999px; flex: none; box-shadow: 0 0 8px currentColor; }
+@media (max-width: 560px) { .profile-card { padding: 12px; } }
 .proto-badge { font-weight: 700; white-space: nowrap; }
 .proto-anytls { color: #2196f3; border-color: rgba(33, 150, 243, 0.45); background: rgba(33, 150, 243, 0.12); }
 .proto-vless { color: #8d7cff; border-color: rgba(141, 124, 255, 0.5); background: rgba(141, 124, 255, 0.13); }

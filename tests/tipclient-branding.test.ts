@@ -1,4 +1,4 @@
-// 1.2.10: customer-facing branding is TipClient everywhere; the legacy
+// 1.2.11: customer-facing branding is TipClient everywhere; the legacy
 // technical subscription identifiers (deep-link scheme and format path)
 // stay unchanged for compatibility.
 import { test } from 'node:test';
@@ -9,8 +9,8 @@ import { PANEL_VERSION, buildDiagnosticReport } from '../server/core.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('panel version is 1.2.10', () => {
-  assert.equal(PANEL_VERSION, '1.2.10');
+test('panel version is 1.2.11', () => {
+  assert.equal(PANEL_VERSION, '1.2.11');
 });
 
 test('customer-facing UI texts say TipClient, never the old client name', () => {

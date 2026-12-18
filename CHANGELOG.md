@@ -1,6 +1,18 @@
 # Changelog — تغییرات
 
-## 1.2.10 — 2026-12-18
+## 1.2.11 — 2026-12-18
+
+- **Compact profile cards**: the configs page no longer shows a big
+  card per protocol. Each user is one compact profile card and every
+  engine is a slim divided row inside it (badge, port/detail, used
+  traffic, status dot, expiry and icon actions); per-row password
+  and traffic bars were removed since the profile header already
+  shows total traffic and nearest expiry.
+- **Opaque sticky topbar**: the header background is now solid, so
+  page content no longer shows through or overlaps it while
+  scrolling on mobile.
+
+## 1.2.11 — 2026-12-18
 
 - **TipClient branding**: every customer-facing text, button and guide
   in the panel, subscription page, diagnostic report and `tip-ui`

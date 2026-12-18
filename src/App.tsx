@@ -1664,7 +1664,7 @@ function ConfigFormModal({
             role="alert"
           >
             <p className="font-semibold">{t('protocolConvertWarning')}</p>
-            <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
+            <label className="flex items-center gap-1.5 mt-1 cursor-pointer w-fit">
               <input
                 type="checkbox"
                 checked={confirmConvert}
@@ -4074,65 +4074,51 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
   ];
   return (
     <div className="protocol-row">
-      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+      <div className="flex items-center gap-1.5 min-w-0">
         <span className={`badge proto-badge proto-${proto}`}>{PROTOCOL_LABEL[proto]}</span>
-        {config.sharedInbound && (
-          <span className="badge badge-blue" title={config.sharedInbound.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}>
-            <Users size={12} className="inline ms-1" />
-            {t('sharedInbound')} · {t('sharedInboundUsers', { count: config.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(config.sharedInbound.totalUsedBytes) })}
-          </span>
-        )}
-        {Boolean(config.extraHosts?.length) && (
-          <span className="badge" dir="ltr">+{config.extraHosts?.length} hosts</span>
-        )}
-        {Boolean(config.externalSubs?.length) && (
-          <span className="badge badge-blue">
-            {t('externalSubEntries', { count: (config.externalSubs || []).reduce((a, x) => a + (x.entryCount || 0), 0) })}
-          </span>
-        )}
-        <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+        <span className="mono text-xs truncate min-w-0" dir="ltr" style={{ color: 'var(--muted)' }} title={protocolDetail(config)}>
           :{config.port} · {protocolDetail(config)}
         </span>
         <span className="flex-1" />
-        <StatusBadge status={config.status} />
-        <ProcessBadge config={config} onClick={() => actions.onLogs(config)} />
+        <span className="mono text-xs whitespace-nowrap" dir="ltr" style={{ color: 'var(--muted)' }} title={t('trafficUsed')}>
+          {formatBytes(config.trafficUsedBytes)}
+        </span>
+        <span
+          className="proto-dot"
+          role="img"
+          aria-label={`${t(config.status === 'active' ? 'statusActive' : 'statusDisabled')} · ${config.processStatus || ''}`}
+          title={`${t(config.status === 'active' ? 'statusActive' : 'statusDisabled')}${config.processStatus ? ` · ${config.processStatus}` : ''}`}
+          style={{ background: config.processStatus === 'failed' ? 'var(--error)' : isOn ? 'var(--connected)' : 'var(--muted)' }}
+        />
       </div>
-      {config.processStatus === 'failed' && config.processError && (
-        <p className="text-xs mono break-all" dir="ltr" style={{ color: 'var(--error)', textAlign: 'start' }}>
-          {config.processError}
-        </p>
+      {(config.sharedInbound || Boolean(config.extraHosts?.length) || Boolean(config.externalSubs?.length) || (config.processStatus === 'failed' && config.processError)) && (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {config.sharedInbound && (
+            <span className="badge badge-blue" title={config.sharedInbound.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}>
+              <Users size={12} className="inline ms-1" />
+              {t('sharedInbound')} · {t('sharedInboundUsers', { count: config.sharedInbound.memberCount })} · {t('sharedTotal', { total: formatBytes(config.sharedInbound.totalUsedBytes) })}
+            </span>
+          )}
+          {Boolean(config.extraHosts?.length) && <span className="badge" dir="ltr">+{config.extraHosts?.length} hosts</span>}
+          {Boolean(config.externalSubs?.length) && (
+            <span className="badge badge-blue">{t('externalSubEntries', { count: (config.externalSubs || []).reduce((a, x) => a + (x.entryCount || 0), 0) })}</span>
+          )}
+          {config.processStatus === 'failed' && config.processError && (
+            <span className="text-xs mono break-all" dir="ltr" style={{ color: 'var(--error)', textAlign: 'start' }}>{config.processError}</span>
+          )}
+        </div>
       )}
-      <div className="flex items-center gap-3 flex-wrap">
-        {proto === 'wireguard' ? (
-          <span className="text-xs mono" dir="ltr" style={{ color: 'var(--muted)' }}>
-            {config.wgAddress || ''} · {t('wgLastHandshake')}: {config.wgLastHandshakeAt ? new Date(config.wgLastHandshakeAt).toLocaleString() : t('wgNever')}
-          </span>
-        ) : (
-          <span className="text-xs" style={{ color: 'var(--muted)' }}>
-            {t('password')}: <PasswordCell config={config} />
-          </span>
-        )}
-        <span className="text-xs" style={{ color: 'var(--muted)' }}>
+      <div className="flex items-center gap-1">
+        <span className="text-xs truncate" style={{ color: 'var(--muted)' }}>
           {t('expiresAt')}: <ExpiryText expireAt={config.expireAt} />
         </span>
         <span className="flex-1" />
-        <span className="flex gap-1">
-          {buttons.map((b) => (
-            <button
-              key={b.key}
-              type="button"
-              className={`icon-btn ${b.cls || ''}`}
-              style={{ width: '1.95rem', height: '1.95rem' }}
-              onClick={b.onClick}
-              title={`${b.label} — ${PROTOCOL_LABEL[proto]}`}
-              aria-label={`${b.label} — ${config.remark} ${PROTOCOL_LABEL[proto]}`}
-            >
-              {b.icon}
-            </button>
-          ))}
-        </span>
+        {buttons.map((b) => (
+          <button key={b.key} type="button" className={`icon-btn ${b.cls || ''}`} style={{ width: '1.8rem', height: '1.8rem' }}
+            onClick={b.onClick} title={`${b.label} — ${PROTOCOL_LABEL[proto]}`}
+            aria-label={`${b.label} — ${config.remark} ${PROTOCOL_LABEL[proto]}`}>{b.icon}</button>
+        ))}
       </div>
-      <TrafficBar usedBytes={config.trafficUsedBytes} limitGB={config.trafficLimitGB} />
     </div>
   );
 }
@@ -4152,7 +4138,7 @@ function ProfileCard({
   const { t, lang } = useUi();
   const primary = profile.primary;
   return (
-    <article className={`card card-hover p-5 flex flex-col gap-4 ${selected ? 'card-selected' : ''}`}>
+    <article className={`card profile-card flex flex-col gap-2.5 ${selected ? 'card-selected' : ''}`}>
       <div className="flex items-start gap-3">
         <span className="icon-well" aria-hidden="true">
           <ShieldCheck size={21} />
@@ -4175,7 +4161,7 @@ function ProfileCard({
               })}
             </span>
           </p>
-          <label className="flex items-center gap-2 mt-2 cursor-pointer w-fit">
+          <label className="flex items-center gap-1.5 mt-1 cursor-pointer w-fit">
             <input
               type="checkbox"
               checked={selected}
@@ -4210,7 +4196,7 @@ function ProfileCard({
         </p>
       </div>
 
-      <div className="flex flex-col gap-2">
+      <div className="protocol-list">
         {profile.members.map((config) => (
           <ProtocolRow key={config.id} config={config} actions={actions} />
         ))}
@@ -5659,7 +5645,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.10';
+    : 'v1.2.11';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
