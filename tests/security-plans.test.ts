@@ -1,4 +1,4 @@
-// Security + plans + CSV (1.2.14): TOTP, login guard, device limit,
+// Security + plans + CSV (1.2.15): TOTP, login guard, device limit,
 // saved plans, secret-free CSV. Clean-room implementation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -54,8 +54,8 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 // RFC 6238 Appendix B test secret: ASCII "12345678901234567890".
 const RFC_SECRET = base32Encode(Buffer.from('12345678901234567890', 'ascii'));
 
-test('1.2.14 version', () => {
-  assert.equal(PANEL_VERSION, '1.2.14');
+test('1.2.15 version', () => {
+  assert.equal(PANEL_VERSION, '1.2.15');
 });
 
 test('TOTP matches RFC 6238 known vectors (SHA-1, 8 and 6 digits)', () => {
@@ -336,7 +336,7 @@ test('backup round-trip preserves totp/plans/loginGuard/device fields', () => {
       seenIps: [{ ip: '203.0.113.1', lastSeenAt: new Date().toISOString(), source: 'subscription' }],
     })],
   };
-  const v = validateBackup({ version: '1.2.14', data });
+  const v = validateBackup({ version: '1.2.15', data });
   assert.equal(v.ok, true);
   if (v.ok) {
     assert.equal(v.value.admin.totp?.secret, RFC_SECRET);
@@ -346,7 +346,7 @@ test('backup round-trip preserves totp/plans/loginGuard/device fields', () => {
     assert.equal(v.value.configs[0].deviceLimit, 2);
     assert.equal(v.value.configs[0].seenIps?.[0].ip, '203.0.113.1');
   }
-  // Pre-1.2.14 backup: everything defaults off/empty/unlimited.
+  // Pre-1.2.15 backup: everything defaults off/empty/unlimited.
   const old = validateBackup({
     version: '1.2.13',
     data: { ...data, admin: { username: 'admin', passwordHash: 'x'.repeat(64), salt: 'y' }, plans: undefined, loginGuard: undefined, configs: [cfg({})] },

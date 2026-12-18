@@ -1,5 +1,25 @@
 # Changelog — تغییرات
 
+## 1.2.15 — 2026-12-18
+
+- **Tor location outbound crash fix (real-server report 1.2.14)**:
+  root cause was permissions — the panel data dir is root-owned mode
+  700, so Tor dropped to the `debian-tor` user could not even
+  traverse it and exited instantly with code 1 in a restart loop.
+  Tor instances now live in a dedicated tree
+  (`/var/lib/anytls-panel/tor/<id>`, parents 711, instance owned by
+  debian-tor, existing files re-owned) when dropping privileges.
+- Sidecar restart backoff is now honoured by reconcile (repeated
+  reconciles no longer bypass it and respawn in a tight loop), and
+  the exit reason + panel log + diagnostic report carry the last
+  real stderr line (e.g. the permission error) instead of a bare
+  "exited (code 1)". Diagnostic location-outbound lines now include
+  state reason and measured exit IP/country, so a down Psiphon says
+  why (missing base config / binary / connecting).
+- AmneziaWG/TUIC/WireGuard unchanged: AWG interface stays down until
+  the first peer is created; TUIC/WireGuard remain (UDP may be
+  restricted on Iranian networks).
+
 ## 1.2.14 — 2026-12-18
 
 - **Admin two-factor (TOTP, RFC 6238)**: enable in Settings → Login

@@ -7436,7 +7436,10 @@ async function startServer() {
         .map((o) => o.name),
       locationOutbounds: normalizeOutboundSettings(appData.outboundSettings).outbounds
         .filter((o) => isLocationOutboundType(o.type))
-        .map((o) => `${o.name} (${o.type} ${o.country}, ${locationSidecars.runtime()[o.id]?.state || 'down'})`),
+        .map((o) => {
+          const rt = locationSidecars.runtime()[o.id];
+          return `${o.name} (${o.type} ${o.country}, ${rt?.state || 'down'}${rt?.exitIp ? ` exit=${rt.exitIp}/${rt.exitCountry || '?'}` : ''}${rt?.reason ? ` reason: ${rt.reason}` : ''})`;
+        }),
       security: {
         totpEnabled: buildTotpView(normalizeAdminTotp(appData.admin.totp)).enabled,
         blockedIpCount: buildLoginGuardView(appData.loginGuard).filter((r) => r.blocked).length,

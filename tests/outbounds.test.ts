@@ -71,8 +71,8 @@ function settings(): OutboundSettings {
   return checked.value;
 }
 
-test('panel version 1.2.14; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.14');
+test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
+  assert.equal(PANEL_VERSION, '1.2.15');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -317,7 +317,7 @@ import {
   LOCATION_OUTBOUND_PORT_MIN,
   LOCATION_OUTBOUND_PORT_MAX,
 } from '../server/core.ts';
-import { LocationSidecars, socks5HttpGet, debianTorIds } from '../server/sidecars.ts';
+import { LocationSidecars, socks5HttpGet, debianTorIds, torInstanceDir } from '../server/sidecars.ts';
 
 const PSIPHON_BASE = JSON.stringify({
   PropagationChannelId: 'test-channel',
@@ -651,5 +651,35 @@ test('sidecar honesty: missing binary / missing psiphon base config = down', asy
   assert.match(mgr.runtime()['ob-psi-de']?.reason || '', /base config is required/i);
   mgr.stopAll();
   noBinary.stopAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tor dir: debian-tor drop uses dedicated tree outside root-700 data dir', () => {
+  assert.equal(torInstanceDir('/opt/anytls-panel/data', 'ob1', true), '/var/lib/anytls-panel/tor/ob1');
+  assert.equal(torInstanceDir('/tmp/data', 'ob1', false), '/tmp/data/tor/ob1');
+});
+
+test('sidecar crash: reason carries stderr and reconcile honours backoff', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-crash-'));
+  const crash = path.join(dir, 'crash.sh');
+  const count = path.join(dir, 'count');
+  fs.writeFileSync(crash, `#!/bin/sh\necho x >> "${count}"\necho "[warn] DataDirectory is not accessible: Permission denied" >&2\nexit 1\n`, { mode: 0o755 });
+  const logs: string[] = [];
+  const mgr = new LocationSidecars({
+    dataDir: dir, torBinary: () => crash, psiphonBinary: () => crash,
+    log: (_l, m) => logs.push(m), mask: (t) => t,
+  });
+  const s = locationSettings();
+  mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
+  await new Promise((r) => setTimeout(r, 400));
+  const rt = mgr.runtime()['ob-tor-nl'];
+  assert.equal(rt?.state, 'down');
+  assert.match(rt?.reason || '', /Permission denied/);
+  assert.ok(logs.some((l) => /Permission denied/.test(l)));
+  // Repeated reconciles during backoff must not respawn (restart loop).
+  for (let i = 0; i < 5; i++) mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fs.readFileSync(count, 'utf8').trim().split('\n').length, 1);
+  mgr.stopAll();
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -17,7 +17,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 }
 
 test('version is 1.2.3 and input validates new fields', () => {
-  assert.equal(PANEL_VERSION, '1.2.14');
+  assert.equal(PANEL_VERSION, '1.2.15');
   const ok = validateConfigInput({ remark: 'u', port: 20000, sni: 'cloudflare.com', userGroup: ' family ', expireOnFirstUse: true, trafficResetDays: 30 });
   assert.equal(ok.ok, true);
   if (ok.ok) { assert.equal(ok.value.userGroup, 'family'); assert.equal(ok.value.expireOnFirstUse, true); assert.equal(ok.value.trafficResetDays, 30); }

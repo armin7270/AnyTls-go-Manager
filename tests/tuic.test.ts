@@ -53,7 +53,7 @@ const tuicParams: LinkParams = {
 };
 
 test('1.2.1 tuic: protocol identity, UDP, sing-box, TLS source, rank after AnyTLS', () => {
-  assert.equal(PANEL_VERSION, '1.2.14');
+  assert.equal(PANEL_VERSION, '1.2.15');
   assert.equal(normalizeProtocol('tuic'), 'tuic');
   assert.equal(isSingBoxProtocol('tuic'), true);
   assert.equal(isUdpProtocol('tuic'), true);

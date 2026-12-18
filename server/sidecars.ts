@@ -50,6 +50,8 @@ interface SidecarState {
   stopping: boolean;
   transient: boolean;
   bootstrapPercent: number | null;
+  nextRestartAt: number;
+  dir?: string;
   connectedRegion: string | null;
   availableRegions: string[];
 }
@@ -164,6 +166,16 @@ export function debianTorIds(passwdText?: string): { uid: number; gid: number } 
   return null;
 }
 
+/** Tor instance dir. When dropping to debian-tor the panel data dir is
+ *  root-owned mode 700 (install.sh), so debian-tor cannot even traverse
+ *  it and tor dies instantly with code 1. Use a dedicated tree outside
+ *  the panel data dir in that case. */
+export function torInstanceDir(dataDir: string, id: string, dropUid: boolean): string {
+  return dropUid
+    ? path.join('/var/lib/anytls-panel/tor', id)
+    : path.join(dataDir, 'tor', id);
+}
+
 export class LocationSidecars {
   private states = new Map<string, SidecarState>();
   private settings: OutboundSettings | null = null;
@@ -213,7 +225,7 @@ export class LocationSidecars {
       if (!st) {
         st = {
           def, signature: sig, status: { state: 'down' }, logs: [],
-          attempts: 0, checking: false, stopping: false, transient: false,
+          attempts: 0, checking: false, stopping: false, transient: false, nextRestartAt: 0,
           bootstrapPercent: null, connectedRegion: null, availableRegions: [],
         };
         this.states.set(def.id, st);
@@ -236,7 +248,8 @@ export class LocationSidecars {
         continue;
       }
       if (changed && st.child) this.stop(st, 'settings changed');
-      if (!st.child) this.start(st);
+      if (changed) st.nextRestartAt = 0;
+      if (!st.child && Date.now() >= st.nextRestartAt) this.start(st);
     }
     for (const [id, st] of [...this.states]) {
       if (!seen.has(id)) {
@@ -264,6 +277,7 @@ export class LocationSidecars {
     }
     const wasTransient = st.transient;
     st.transient = true;
+    st.nextRestartAt = 0;
     if (!st.child) this.start(st);
     const deadline = Date.now() + waitMs;
     // Probe until ready/degraded-with-exit or the wait budget ends.
@@ -340,7 +354,12 @@ export class LocationSidecars {
       return;
     }
     const localPort = def.localPort as number;
-    const dir = path.join(this.opts.dataDir, def.type, def.id);
+    const torIds = def.type === 'tor' && typeof process.getuid === 'function' && process.getuid() === 0
+      ? debianTorIds() : null;
+    const dir = def.type === 'tor'
+      ? torInstanceDir(this.opts.dataDir, def.id, Boolean(torIds))
+      : path.join(this.opts.dataDir, def.type, def.id);
+    st.dir = dir;
     // Orphan from a crashed panel: our own pid file + cmdline pointing
     // at this instance's config means it is ours to stop (foreign
     // processes are never touched).
@@ -372,13 +391,25 @@ export class LocationSidecars {
         }), { mode: 0o600 });
         try { fs.chmodSync(torrcPath, 0o600); } catch { /* best effort */ }
         args = ['-f', torrcPath];
-        const ids = typeof process.getuid === 'function' && process.getuid() === 0
-          ? debianTorIds() : null;
-        if (ids) {
-          uid = ids.uid; gid = ids.gid;
+        if (torIds) {
+          uid = torIds.uid; gid = torIds.gid;
+          // Dedicated tree: parents traversable, instance dir private
+          // to debian-tor. Existing files from a previous run (state,
+          // cookie, cached descriptors) may be root-owned: fix them.
           try {
-            fs.chownSync(dir, uid, gid);
-            fs.chownSync(torrcPath, uid, gid);
+            fs.chmodSync(path.dirname(path.dirname(dir)), 0o711);
+            fs.chmodSync(path.dirname(dir), 0o711);
+            const fixTree = (p: string): void => {
+              try { fs.chownSync(p, uid as number, gid as number); } catch { /* best effort */ }
+              try {
+                for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+                  const child = path.join(p, e.name);
+                  if (e.isDirectory()) fixTree(child);
+                  else { try { fs.chownSync(child, uid as number, gid as number); } catch { /* best effort */ } }
+                }
+              } catch { /* not a dir */ }
+            };
+            fixTree(dir);
           } catch { /* spawn will surface real permission errors */ }
         }
       } else {
@@ -445,15 +476,18 @@ export class LocationSidecars {
       child.on('exit', (code, signal) => {
         if (st.child === child) st.child = undefined;
         if (st.stopping) return;
+        const lastLine = [...st.logs].reverse().find((l) =>
+          !l.startsWith('sidecar started') && !l.startsWith('sidecar stopped')) || '';
         this.pushLog(st, `sidecar exited (code ${code ?? 'null'}, signal ${signal ?? 'none'})`);
         st.status = {
           state: 'down',
-          reason: `Sidecar exited (code ${code ?? 'null'}); restarting with backoff. Traffic to this exit fails meanwhile, never direct.`,
+          reason: `Sidecar exited (code ${code ?? 'null'})${lastLine ? `: ${lastLine}` : ''}; restarting with backoff. Traffic to this exit fails meanwhile, never direct.`,
           lastCheckAt: new Date().toISOString(),
         };
-        this.opts.log('warn', `[${def.type}] ${def.name} sidecar exited (code ${code ?? 'null'}); backoff restart scheduled`);
+        this.opts.log('warn', `[${def.type}] ${def.name} sidecar exited (code ${code ?? 'null'})${lastLine ? `: ${lastLine}` : ''}; backoff restart scheduled`);
         const delay = BACKOFF_MS[Math.min(st.attempts, BACKOFF_MS.length - 1)];
         st.attempts += 1;
+        st.nextRestartAt = Date.now() + delay;
         st.restartTimer = setTimeout(() => {
           st.restartTimer = undefined;
           if (this.settings && def.enabled && (this.usedIds.has(def.id) || st.transient)) {
@@ -482,7 +516,7 @@ export class LocationSidecars {
 
   /** Tor control-port bootstrap query (cookie auth); best effort. */
   private async torControlBootstrap(st: SidecarState): Promise<number | null> {
-    const dir = path.join(this.opts.dataDir, 'tor', st.def.id);
+    const dir = st.dir || path.join(this.opts.dataDir, 'tor', st.def.id);
     let cookieHex = '';
     try {
       cookieHex = fs.readFileSync(path.join(dir, 'control_auth_cookie')).toString('hex');
