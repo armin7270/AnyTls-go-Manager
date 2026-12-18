@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.17';
+export const PANEL_VERSION = '1.2.18';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2461,6 +2461,23 @@ export function allocateLocationPorts(outbounds: OutboundDef[]): OutboundDef[] {
   return outbounds;
 }
 /** Psiphon base config must be a JSON object; returns normalized text. */
+/**
+ * Built-in Psiphon base config (1.2.18): the panel supplies it
+ * automatically, so the admin never pastes anything. These are the
+ * long-standing public placeholder channel/sponsor IDs plus
+ * Psiphon's public signed remote server list; the core fetches the
+ * current server entries itself at startup. A pasted custom base
+ * config (advanced, optional) still overrides this.
+ */
+export const DEFAULT_PSIPHON_BASE_CONFIG = JSON.stringify({
+  PropagationChannelId: 'FFFFFFFFFFFFFFFF',
+  SponsorId: 'FFFFFFFFFFFFFFFF',
+  RemoteServerListUrl: 'https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed',
+  RemoteServerListDownloadFilename: 'remote_server_list',
+  RemoteServerListSignaturePublicKey: 'MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=',
+  UseIndistinguishableTLS: true,
+});
+
 export function validatePsiphonBaseConfig(v: unknown): string | null {
   if (typeof v !== 'string' || !v.trim() || v.length > 262144) return null;
   try {
@@ -2471,15 +2488,19 @@ export function validatePsiphonBaseConfig(v: unknown): string | null {
 }
 /** Per-instance Psiphon config: admin base + only the fields we own. */
 export function buildPsiphonConfig(
-  baseConfig: string, country: string, localPort: number, dataDir: string,
+  baseConfig: string | null | undefined, country: string, localPort: number, dataDir: string,
 ): Record<string, unknown> | null {
-  const clean = validatePsiphonBaseConfig(baseConfig);
+  // No pasted base config -> the built-in automatic one.
+  const clean = validatePsiphonBaseConfig(baseConfig) || DEFAULT_PSIPHON_BASE_CONFIG;
   const cc = normalizeCountryCode(country);
   if (!clean || !cc) return null;
   const cfg = JSON.parse(clean) as Record<string, unknown>;
   cfg.EgressRegion = cc;
   cfg.LocalSocksProxyPort = localPort;
-  cfg.ListenInterface = '127.0.0.1';
+  // ListenInterface is an interface NAME in Psiphon, not an IP:
+  // '127.0.0.1' made the core die with 'no such network interface'
+  // (verified against the official binary); 'lo' binds loopback only.
+  cfg.ListenInterface = 'lo';
   cfg.DataRootDirectory = dataDir;
   // Notices on stdout are how the panel learns region/egress honestly.
   cfg.EmitDiagnosticNotices = true;
