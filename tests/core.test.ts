@@ -724,7 +724,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.2.8');
+  assert.equal(PANEL_VERSION, '1.2.9');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1044,7 +1044,7 @@ test('panel update script clones fresh, preserves data and records result', () =
 });
 
 // --- 1.0.8: SSL pending root fix, loopback cert check, ACME methods ---
-import { certCoversDomain, sslStateAfterLiveCheck, ACME_METHODS } from '../server/core';
+import { certCoversDomain, sslStateAfterLiveCheck, formatSslProbeError, ACME_METHODS } from '../server/core';
 
 test('certCoversDomain matches exact, wildcard and IP SANs only', () => {
   assert.equal(certCoversDomain('DNS:api.example.com', 'api.example.com'), true);
@@ -1071,6 +1071,20 @@ test('sslStateAfterLiveCheck settles pending to active on valid cert', () => {
   const badCert = sslStateAfterLiveCheck(pending, { reachable: true, certValid: false, expiresAt: null, error: null });
   assert.equal(badCert.status, 'pending');
   assert.match(badCert.lastError || '', /not valid/);
+});
+
+test('1.2.9 sslStateAfterLiveCheck: SAN-covering unexpired cert clears stale probe error', () => {
+  const active = { domain: 'api.example.com', provider: 'caddy' as const, status: 'active' as const, httpsPort: 2053, expiresAt: '2027-03-17T15:31:31.000Z', lastError: 'Certificate on port 443 is not valid for api.example.com yet', updatedAt: '' };
+  // Probe strict flag false (reload/clock skew) but presented SAN covers
+  // the domain and expiry is in the future: active, error cleared.
+  const settled = sslStateAfterLiveCheck(active, { reachable: true, certValid: false, expiresAt: '2027-03-17T15:31:31.000Z', error: 'Certificate on port 443 is not valid', certDomains: ['api.example.com'], issuer: "Let's Encrypt" });
+  assert.equal(settled.status, 'active');
+  assert.equal(settled.lastError, null);
+  assert.deepEqual(settled.certDomains, ['api.example.com']);
+  // Wrong SAN still records the real reason.
+  const wrong = sslStateAfterLiveCheck(active, { reachable: true, certValid: false, expiresAt: '2027-03-17T15:31:31.000Z', error: formatSslProbeError(443, 'api.example.com', ['other.example.com'], '2027-03-17T15:31:31.000Z'), certDomains: ['other.example.com'] });
+  assert.match(wrong.lastError || '', /presented SAN: other\.example\.com/);
+  assert.match(formatSslProbeError(443, 'api.example.com', [], null), /none presented/);
 });
 
 test('normalizeSslState keeps acme-ip IP domain, ACME methods listed', () => {

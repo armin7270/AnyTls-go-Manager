@@ -5659,7 +5659,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.8';
+    : 'v1.2.9';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {

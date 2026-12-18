@@ -1,5 +1,25 @@
 # Changelog — تغییرات
 
+## 1.2.9 — 2026-12-18
+
+- **SSL 443 warning root fix**: after an update, Caddy reloads and a
+  single loopback probe could briefly see a fallback certificate;
+  that transient result stuck a "Certificate on port 443 is not
+  valid" `lastError` onto an otherwise active SSL state and it
+  stayed in every diagnostic. The probe now uses a fresh socket
+  (no pooled connection negotiated for another SNI), reads the
+  detailed peer certificate, retries a reachable-but-invalid
+  result before settling, and its error names the SAN/expiry
+  actually presented. A reachable certificate whose SAN covers
+  the domain and which is not expired settles active and clears
+  the stale error; startup also re-verifies an active state that
+  still carries a probe error, without reopening Settings.
+- ShadowTLS/TUIC/WireGuard unchanged in this release: fresh
+  ShadowTLS and TUIC subscription pairs pass real end-to-end
+  sing-box traffic locally; remaining single auth errors match a
+  stale pre-1.2.8 profile (xchacha inner cipher) still auto-testing
+  in the client, and UDP engines stay as-is per admin decision.
+
 ## 1.2.8 — 2026-12-18
 
 - **TUIC real-server fix**: the generated sing-box TUIC *inbound*

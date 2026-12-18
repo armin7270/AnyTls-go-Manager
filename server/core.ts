@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.8';
+export const PANEL_VERSION = '1.2.9';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2880,6 +2880,24 @@ export interface SslLiveCheck {
   certDomains?: string[];
 }
 
+
+/** Human probe error naming the certificate actually presented, so a
+ *  diagnostic shows WHICH SAN/expiry loopback saw instead of a bare
+ *  "not valid yet" (1.2.9). */
+export function formatSslProbeError(
+  port: number,
+  domain: string,
+  certDomains: string[],
+  expiresAt: string | null,
+): string {
+  const san = certDomains.length ? certDomains.join(', ') : '(none presented)';
+  return (
+    `Certificate on port ${port} is not valid for ${domain} yet ` +
+    `(presented SAN: ${san}; expires: ${expiresAt || 'unknown'}); ` +
+    'issuance may still be running.'
+  );
+}
+
 /**
  * Decides the persisted SSL status after a live check (1.0.8 root fix).
  * Before, /ssl/status only flipped pending -> active when the expiry
@@ -2892,7 +2910,20 @@ export interface SslLiveCheck {
  */
 export function sslStateAfterLiveCheck(current: SslState, live: SslLiveCheck): SslState {
   if (!current.domain) return current;
-  if (live.reachable && live.certValid) {
+  // 1.2.9: a reachable certificate whose SAN covers the domain and
+  // which is not expired IS the active certificate, even when the
+  // probe's stricter validity flag was false (e.g. valid_from/clock
+  // skew during a Caddy reload right after an update). Before, that
+  // transient probe stuck a "Certificate on port 443 is not valid"
+  // lastError onto an otherwise active SSL state and it stayed in
+  // every diagnostic until Settings happened to be reopened.
+  const sanCovers = (live.certDomains || []).some(
+    (d) => certCoversDomain(`DNS:${d}`, current.domain),
+  );
+  const notExpired = Boolean(
+    live.expiresAt && new Date(live.expiresAt).getTime() > Date.now(),
+  );
+  if (live.reachable && (live.certValid || (sanCovers && notExpired))) {
     return {
       ...current,
       status: 'active',

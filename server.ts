@@ -122,6 +122,7 @@ import {
   sslDaysLeft,
   certCoversDomain,
   sslStateAfterLiveCheck,
+  formatSslProbeError,
   compareVersions,
   summarizeUpdateCheck,
   parseUpdateState,
@@ -3156,7 +3157,7 @@ function scheduleSslAutoVerify(): void {
     sslAutoVerifyScheduled = false;
     try {
       const ssl = appData.ssl;
-      if (!ssl?.domain || ssl.status === 'active') return;
+      if (!ssl?.domain || (ssl.status === 'active' && !ssl.lastError)) return;
       const probe = await probeHttpsLoopbackRef.current?.(ssl.domain, 443, '/api/system-info');
       if (!probe) return;
       const settled = sslStateAfterLiveCheck(appData.ssl, probe);
@@ -3809,11 +3810,15 @@ async function startServer() {
           method: 'GET',
           servername: domain,
           rejectUnauthorized: false,
+          // 1.2.9: never reuse a pooled socket for the probe — a
+          // kept-alive connection negotiated for another SNI presents
+          // that site's certificate and the SAN check fails spuriously.
+          agent: false,
           timeout: 8000,
           headers: { Host: port === 443 ? domain : `${domain}:${port}` },
         },
         (res) => {
-          const cert: any = (res.socket as tls.TLSSocket).getPeerCertificate?.() || {};
+          const cert: any = (res.socket as tls.TLSSocket).getPeerCertificate?.(true) || {};
           const expires = cert.valid_to ? new Date(cert.valid_to) : null;
           const expiresAt = expires && !Number.isNaN(expires.getTime()) ? expires.toISOString() : null;
           const certValid = Boolean(
@@ -3837,7 +3842,7 @@ async function startServer() {
               certDomains,
               error: certValid
                 ? null
-                : `Certificate on port ${port} is not valid for ${domain} yet (SAN/expiry check failed); issuance may still be running.`,
+                : formatSslProbeError(port, domain, certDomains, expiresAt),
             }),
           );
         },
@@ -3878,7 +3883,22 @@ async function startServer() {
     return false;
   }
 
-  probeHttpsLoopbackRef.current = probeHttpsLoopback;
+  probeHttpsLoopbackRef.current = probeHttpsLoopbackRetry;
+
+  /**
+   * Live-check probe with retries (1.2.9): right after an update Caddy
+   * reloads and can briefly present a fallback certificate; a single
+   * probe then stuck a stale "not valid" error onto an active SSL
+   * state. Retry a reachable-but-invalid result before settling.
+   */
+  async function probeHttpsLoopbackRetry(domain: string, port: number, pathName: string) {
+    let probe = await probeHttpsLoopback(domain, port, pathName);
+    for (let i = 0; i < 2 && probe.reachable && !probe.certValid; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      probe = await probeHttpsLoopback(domain, port, pathName);
+    }
+    return probe;
+  }
 
   async function certExpiry(domain: string): Promise<string | null> {
     const probe = await probeHttpsLoopback(domain, 443, '/api/system-info');
@@ -4165,7 +4185,7 @@ async function startServer() {
     if (req.query.live === '1' && ssl.domain) {
       // Loopback probe with SNI (no NAT-hairpin dependency); a valid
       // certificate settles pending -> active unconditionally (1.0.8).
-      live = await probeHttpsLoopback(ssl.domain, 443, '/api/system-info');
+      live = await probeHttpsLoopbackRetry(ssl.domain, 443, '/api/system-info');
       const settled = sslStateAfterLiveCheck(appData.ssl || ssl, live);
       if (JSON.stringify(settled) !== JSON.stringify(appData.ssl)) {
         appData.ssl = { ...settled, updatedAt: new Date().toISOString() };
@@ -7009,6 +7029,10 @@ async function startServer() {
       reconcileSslLayout().catch((err) =>
         console.error(`[Panel] SSL layout reconciliation error: ${err.message}`),
       );
+      // 1.2.9: clear a stale probe error stuck on an active SSL state
+      // (e.g. recorded while Caddy was reloading during an update)
+      // without waiting for the admin to reopen Settings.
+      if (appData.ssl?.domain && appData.ssl.lastError) scheduleSslAutoVerify();
     } catch (err: any) {
       console.error(`[Panel] Failed to sync AnyTLS processes on startup: ${err.message}`);
     }
