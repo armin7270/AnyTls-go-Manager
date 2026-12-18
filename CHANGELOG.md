@@ -1,5 +1,23 @@
 # Changelog — تغییرات
 
+## 1.2.26 — 2026-12-19
+
+- **TipPro subscription Invalid entries fixed (TUIC + AmneziaWG)**:
+  reproduced against TipPro Android 1.0.4's actual core (Hiddify
+  sing-box fork, sing-box 1.13 base) including its config-builder
+  round-trip. TUIC carried `network: ["tcp","udp"]`; the builder
+  re-marshals that as the string `"tcp\nudp"`, which fails re-parse
+  (`unknown network`) and showed as Invalid — the field is now
+  omitted (tcp+udp is the default). AmneziaWG emitted obfuscation
+  `jc/jmin/jmax/s1/s2` as strings (core schema: integers; h1–h4 stay
+  strings) and the peer key as `pre_shared_key` (awg schema spells
+  it `preshared_key`, unlike WireGuard) — both fixed, so the awg
+  endpoint now imports as a real AmneziaWG endpoint in TipPro
+  instead of Invalid. WireGuard's endpoint schema was already valid
+  in that core; no change. Refresh the subscription once after
+  updating; the Invalid entries should disappear (a ping X on a
+  UDP/location entry is a network/health-check result, not Invalid).
+
 ## 1.2.25 — 2026-12-18
 
 - **WireGuard peer sync fixed on Ubuntu (AppArmor)**: Ubuntu's

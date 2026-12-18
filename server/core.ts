@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.25';
+export const PANEL_VERSION = '1.2.26';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -6636,7 +6636,10 @@ export function singBoxOutbounds(
         type: 'tuic', tag: tagBase, server: params.host, server_port: params.port,
         uuid: params.uuid || '', password: params.password,
         congestion_control: normalizeTuicCongestion(params.congestionControl),
-        network: ['tcp', 'udp'],
+        // 1.2.26: no `network` field. TipPro's core accepts the array on
+        // first parse but its config builder re-marshals it as the string
+        // "tcp\nudp", which then fails re-parse ("unknown network") and
+        // the entry shows Invalid. Omitted = tcp+udp default.
         udp_relay_mode: 'native',
         zero_rtt_handshake: true,
         heartbeat: '10s',
@@ -6688,8 +6691,9 @@ export function singBoxOutbounds(
   }
   if (normalizeProtocol(params.protocol) === 'amneziawg') {
     // TipPro core models AmneziaWG as an ENDPOINT of type "awg"
-    // (like WireGuard), with the obfuscation parameters in an `awg`
-    // block as strings. The full-config builder moves it to
+    // (like WireGuard), with obfuscation parameters in an `awg`
+    // block (jc/jmin/jmax/s1/s2 integers, h1-h4 strings). The
+    // full-config builder moves it to
     // endpoints[]; the selector references its tag like any outbound.
     const o = params.awgObfuscation;
     return [
@@ -6704,19 +6708,25 @@ export function singBoxOutbounds(
             address: params.host,
             port: params.port,
             public_key: params.awgServerPublicKey || '',
-            ...(params.awgPresharedKey ? { pre_shared_key: params.awgPresharedKey } : {}),
+            // 1.2.26: TipPro's awg peer schema spells it preshared_key
+            // (unlike wireguard's pre_shared_key); the old spelling was
+            // an unknown field and poisoned the endpoint as Invalid.
+            ...(params.awgPresharedKey ? { preshared_key: params.awgPresharedKey } : {}),
             allowed_ips: [...WG_ALLOWED_IPS],
             persistent_keepalive_interval: WG_KEEPALIVE_SEC,
           },
         ],
         ...(o
           ? {
+              // 1.2.26: jc/jmin/jmax/s1/s2 are integers in TipPro's
+              // core schema (h1-h4 stay strings); string values failed
+              // unmarshal and the endpoint showed Invalid.
               awg: {
-                jc: String(o.jc),
-                jmin: String(o.jmin),
-                jmax: String(o.jmax),
-                s1: String(o.s1),
-                s2: String(o.s2),
+                jc: o.jc,
+                jmin: o.jmin,
+                jmax: o.jmax,
+                s1: o.s1,
+                s2: o.s2,
                 h1: String(o.h1),
                 h2: String(o.h2),
                 h3: String(o.h3),

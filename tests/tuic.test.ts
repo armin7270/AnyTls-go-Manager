@@ -53,7 +53,7 @@ const tuicParams: LinkParams = {
 };
 
 test('1.2.1 tuic: protocol identity, UDP, sing-box, TLS source, rank after AnyTLS', () => {
-  assert.equal(PANEL_VERSION, '1.2.25');
+  assert.equal(PANEL_VERSION, '1.2.26');
   assert.equal(normalizeProtocol('tuic'), 'tuic');
   assert.equal(isSingBoxProtocol('tuic'), true);
   assert.equal(isUdpProtocol('tuic'), true);
@@ -137,6 +137,9 @@ test('1.2.1 tuic outputs: sing-box outbound, TipPro selector keeps AnyTLS defaul
   assert.equal(out.uuid, UUID);
   assert.equal(out.congestion_control, 'bbr');
   assert.equal(out.udp_relay_mode, 'native');
+  // 1.2.26: no network array — TipPro's builder re-marshals it as
+  // "tcp\\nudp" and the entry then fails re-parse as Invalid.
+  assert.equal('network' in out, false);
   assert.deepEqual(out.tls.alpn, ['h3']);
   assert.equal(out.tls.insecure, true);
 

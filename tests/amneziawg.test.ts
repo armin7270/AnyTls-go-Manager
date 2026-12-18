@@ -89,7 +89,7 @@ function awgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.15 version, constants, defaults carry no key/params (migration inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.25');
+  assert.equal(PANEL_VERSION, '1.2.26');
   assert.equal(AWG_INTERFACE, 'tipawg0');
   assert.equal(AWG_INBOUND_ID, 'amneziawg-tipawg0');
   assert.equal(AWG_DEFAULT_PORT, 51821);
@@ -261,7 +261,7 @@ test('client .conf carries all params; direct link is the .conf; list omits it',
   assert.deepEqual(directLinksFor(awgParams()), []);
 });
 
-test('TipPro subscription: awg endpoint with string obfuscation values', () => {
+test('TipPro subscription: awg endpoint, numeric jc/jmin/jmax/s1/s2, preshared_key (1.2.26)', () => {
   const anytls: LinkParams = {
     host: '203.0.113.10', protocol: 'anytls', port: 8443,
     password: 'secret-anytls', remark: 'ali', sni: 'cloudflare.com',
@@ -276,14 +276,15 @@ test('TipPro subscription: awg endpoint with string obfuscation values', () => {
   assert.equal(ep.peers[0].address, '203.0.113.10');
   assert.equal(ep.peers[0].port, AWG_DEFAULT_PORT);
   assert.equal(ep.peers[0].public_key, serverKeys.publicKey);
-  assert.equal(ep.peers[0].pre_shared_key, preshared);
-  for (const [k, v] of Object.entries({
-    jc: obfuscation.jc, jmin: obfuscation.jmin, jmax: obfuscation.jmax,
-    s1: obfuscation.s1, s2: obfuscation.s2,
-    h1: obfuscation.h1, h2: obfuscation.h2, h3: obfuscation.h3, h4: obfuscation.h4,
-  })) {
+  assert.equal(ep.peers[0].preshared_key, preshared);
+  assert.equal('pre_shared_key' in ep.peers[0], false); // unknown field in TipPro awg schema
+  for (const k of ['jc', 'jmin', 'jmax', 's1', 's2'] as const) {
+    assert.equal(typeof ep.awg[k], 'number', `awg.${k} must be an integer for TipPro core`);
+    assert.equal(ep.awg[k], obfuscation[k]);
+  }
+  for (const k of ['h1', 'h2', 'h3', 'h4'] as const) {
     assert.equal(typeof ep.awg[k], 'string', `awg.${k} must be a string`);
-    assert.equal(ep.awg[k], String(v));
+    assert.equal(ep.awg[k], String(obfuscation[k]));
   }
   // Selector can actually pick the endpoint tag.
   const selector = (full.outbounds || []).find((o: any) => o.type === 'selector');
