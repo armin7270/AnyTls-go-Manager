@@ -53,7 +53,7 @@ const tuicParams: LinkParams = {
 };
 
 test('1.2.1 tuic: protocol identity, UDP, sing-box, TLS source, rank after AnyTLS', () => {
-  assert.equal(PANEL_VERSION, '1.2.19');
+  assert.equal(PANEL_VERSION, '1.2.20');
   assert.equal(normalizeProtocol('tuic'), 'tuic');
   assert.equal(isSingBoxProtocol('tuic'), true);
   assert.equal(isUdpProtocol('tuic'), true);
@@ -126,7 +126,7 @@ test('1.2.1 tuic sing-box server config: own inbound, uuid+password, bbr, alpn h
   assert.deepEqual(inbound.users, [{ name: 'user', uuid: UUID, password: 'tuic-pass-123' }]);
   assert.equal(inbound.congestion_control, 'cubic');
   assert.equal('network' in inbound, false); // 1.2.8: sing-box TUIC inbound rejects unknown field network
-  assert.equal(inbound.zero_rtt_handshake, false);
+  assert.equal(inbound.zero_rtt_handshake, true);
   assert.deepEqual(inbound.tls.alpn, ['h3']);
   assert.equal(inbound.tls.certificate_path, '/tmp/cert.pem');
 });

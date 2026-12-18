@@ -85,6 +85,7 @@ import {
   effectiveSni,
   effectiveSniList,
   parseCoreVersion,
+  classifyPortOccupant,
   classifyLogLevel,
   stripAnsi,
   subscriptionSummary,
@@ -2023,6 +2024,51 @@ function configProcessMarker(config: StoredConfig): string {
  *  died before stopping it). Foreign occupants are never touched:
  *  the pid must come from our pid file AND its cmdline must carry
  *  this config's marker. Returns true when the port is free now. */
+/** Who listens on this port? /proc/net/{tcp,udp} inode -> fd owner.
+ *  Returns pid + name + whether it is one of our own cores (1.2.20). */
+function findPortOccupant(port: number, udp: boolean): { pid: number; name: string; ours: boolean } | null {
+  try {
+    const inodes = new Set<string>();
+    for (const file of udp ? ['/proc/net/udp', '/proc/net/udp6'] : ['/proc/net/tcp', '/proc/net/tcp6']) {
+      let text = '';
+      try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      for (const line of text.split('\n').slice(1)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 10) continue;
+        const localPort = parseInt((parts[1] || '').split(':')[1] || '', 16);
+        const state = parts[3];
+        if (localPort !== port) continue;
+        if (!udp && state !== '0A') continue; // TCP LISTEN only
+        inodes.add(parts[9]);
+      }
+    }
+    if (!inodes.size) return null;
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      let fds: string[] = [];
+      try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { continue; }
+      let hit = false;
+      for (const fd of fds) {
+        try {
+          const target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+          const m = /^socket:\[(\d+)\]$/.exec(target);
+          if (m && inodes.has(m[1])) { hit = true; break; }
+        } catch { /* fd vanished */ }
+      }
+      if (!hit) continue;
+      let cmdline = '';
+      let exePath = '';
+      try { cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { /* gone */ }
+      try { exePath = fs.readlinkSync(`/proc/${pid}/exe`); } catch { /* gone */ }
+      const cls = classifyPortOccupant({ cmdline, exePath, port, dataDir: DATA_DIR });
+      return { pid, name: cls.name, ours: cls.ours };
+    }
+  } catch { /* no /proc (tests) */ }
+  return null;
+}
+
 async function reclaimOrphanedCore(config: StoredConfig): Promise<boolean> {
   const protocol = normalizeProtocol(config.protocol);
   const marker = configProcessMarker(config);
@@ -2054,6 +2100,14 @@ async function reclaimOrphanedCore(config: StoredConfig): Promise<boolean> {
         if (isOurs(Number(entry))) { pid = Number(entry); break; }
       }
     } catch { /* no /proc */ }
+  }
+  if (!pid) {
+    // 1.2.20: identify the actual listener. Our own core binary
+    // pointing at this panel/port is reclaimable even when its
+    // cmdline shape differs from the old exact marker (the 1.2.19
+    // AnyTLS-on-20000 failure). Foreign occupants stay untouched.
+    const occ = findPortOccupant(config.port, isUdpProtocol(protocol));
+    if (occ?.ours && !tracked.has(occ.pid)) pid = occ.pid;
   }
   if (!pid) return false;
   addProcessLog(config.id, `Port ${config.port} is held by our own orphaned core (PID ${pid}) from a previous panel run; stopping it to recover`);
@@ -2164,7 +2218,11 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     info.error =
       config.port === 443 && (appData.ssl?.domain || detectManagedProxyDomain())
         ? 'Port 443 is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page, so this AnyTLS config cannot also use 443. Edit the config to a free port such as 8443, then update the subscription in TipClient. The panel did not kill any process.'
-        : `Port ${config.port}/${isUdpProtocol(protocol) ? 'udp' : 'tcp'} is already in use by another process. The panel will not kill it; free the port or choose a different one.`;
+        : (() => {
+            const occ = findPortOccupant(config.port, isUdpProtocol(protocol));
+            const who = occ ? ` Held by ${occ.name} (PID ${occ.pid}), which is not a panel core.` : '';
+            return `Port ${config.port}/${isUdpProtocol(protocol) ? 'udp' : 'tcp'} is already in use by another process.${who} The panel will not kill it; free the port or choose a different one.`;
+          })();
     addProcessLog(config.id, info.error, 'error');
     setConfigProcessError(config.id, info.error);
     console.warn(`[AnyTLS] ${info.error} (Config: ${config.remark})`);
@@ -3378,6 +3436,16 @@ function getAnytlsVersion(): Promise<string> {
     try {
       const binaryPath = getAnyTlsBinaryPath();
       if (!binaryPath) return observedCoreVersion || 'unknown';
+      // anytls-go has no -version flag; install.sh records the pinned
+      // version next to the binary (1.2.20) so diagnostics stop
+      // reporting "unknown" whenever the process is not running.
+      try {
+        const marker = fs.readFileSync(`${binaryPath}.version`, 'utf8').trim();
+        if (/^v?\d+\.\d+\.\d+$/.test(marker)) {
+          cachedAnytlsVersion = marker.startsWith('v') ? marker : `v${marker}`;
+          return cachedAnytlsVersion;
+        }
+      } catch { /* pre-1.2.20 install */ }
       for (const flag of ['-version', '--version', '-h', '--help']) {
         try {
           const { stdout, stderr } = await execFileAsync(binaryPath, [flag], 3000);

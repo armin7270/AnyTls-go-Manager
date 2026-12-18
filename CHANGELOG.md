@@ -1,5 +1,39 @@
 # Changelog — تغییرات
 
+## 1.2.20 — 2026-12-18
+
+- **Psiphon no longer exits every ~5 minutes**: the core's default
+  EstablishTunnelTimeout halted it (code 0) whenever no tunnel was up
+  yet, and the restart loop reset server-list progress each cycle
+  (live diagnostic: exits at 5-minute intervals, never connected).
+  Now `EstablishTunnelTimeoutSeconds: 0` (panel supervises, core
+  keeps trying), one tunnel pool, no extra HTTP proxy, and the real
+  diagnostic notice (candidate count for the region, warning text)
+  is surfaced in status/logs instead of a bare "notice Info".
+- **Tor exit check hysteresis**: a single slow probe (15s timeout)
+  marked a live US exit degraded. Probes now get 45s + a fallback
+  host, a measured-good exit stays ready through 2 failures, and
+  after 3 the panel requests fresh circuits (NEWNYM). Torrc tuning:
+  faster circuit builds, IPv4-only, no disk churn; exit country
+  stays strictly pinned.
+- **AnyTLS port occupant identified**: the panel now finds who
+  actually listens on a busy port (/proc inode → owner). Its own
+  core binary pointing at this panel/port is reclaimed even when the
+  cmdline shape differs from the old exact marker; a foreign holder
+  is named (process + PID) in the error and never killed.
+- **anytls-go version no longer "unknown"**: the binary has no
+  -version flag, so install.sh records the pinned version next to
+  it and diagnostics read it when the process is not running.
+- **Every engine tuned**: install.sh enables BBR+fq, big UDP socket
+  buffers, TCP Fast Open and larger queues by default; Xray gets
+  sockopt (Fast Open/keepalive) + policy buffer; sing-box inbounds
+  get tcp_fast_open, Trojan/SS2022 get h2mux multiplex (client
+  matches), TUIC gets 0-RTT both ends; Hysteria2 gets bigger QUIC
+  flow-control windows + ignoreClientBandwidth; SSH gets fast AEAD
+  ciphers, UseDNS no, MaxStartups headroom; client profile gets
+  xudp packet encoding (Reality), gRPC ping/idle timeouts, warn log
+  level, cache file and independent DNS cache.
+
 ## 1.2.19 — 2026-12-18
 
 - **Not tied to any datacenter, IP, domain or country**: audited the

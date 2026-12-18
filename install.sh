@@ -245,6 +245,29 @@ apt-get install -y -q curl wget git ufw tar build-essential unzip nftables opens
 mkdir -p /etc/sysctl.d
 printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/99-tipui-wireguard.conf
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Could not enable net.ipv4.ip_forward now; WireGuard NAT needs it (persisted in /etc/sysctl.d/99-tipui-wireguard.conf).${NC}"
+# Network tuning for every engine (1.2.20): BBR+fq for TCP protocols
+# (AnyTLS/Reality/Trojan/SSH/WS/gRPC/VMess/ShadowTLS), big UDP socket
+# buffers for QUIC/WireGuard (Hysteria2/TUIC/WG/AWG), TCP Fast Open,
+# larger accept/backlog queues. Persisted + applied, idempotent,
+# best-effort: a kernel without BBR keeps its current congestion
+# control and the install continues. tip-ui BBR menu can still toggle.
+modprobe tcp_bbr >/dev/null 2>&1 || true
+{
+    printf 'net.core.default_qdisc=fq\n'
+    if sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        printf 'net.ipv4.tcp_congestion_control=bbr\n'
+    fi
+    printf 'net.core.rmem_max=26214400\n'
+    printf 'net.core.wmem_max=26214400\n'
+    printf 'net.ipv4.udp_rmem_min=16384\n'
+    printf 'net.ipv4.udp_wmem_min=16384\n'
+    printf 'net.ipv4.tcp_fastopen=3\n'
+    printf 'net.core.somaxconn=8192\n'
+    printf 'net.core.netdev_max_backlog=8192\n'
+    printf 'net.ipv4.tcp_mtu_probing=1\n'
+} > /etc/sysctl.d/99-tipui-network.conf
+sysctl -p /etc/sysctl.d/99-tipui-network.conf >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Network tuning sysctl not fully applied now (persisted in /etc/sysctl.d/99-tipui-network.conf).${NC}"
+echo -e "${GREEN}Network tuning: congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?') qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')${NC}"
 modprobe wireguard >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Kernel WireGuard module not loadable yet; the panel will report it honestly when a WireGuard user is created.${NC}"
 if command -v wg >/dev/null 2>&1; then
     echo -e "${GREEN}WireGuard tools installed: $(wg --version 2>/dev/null | head -n 1)${NC}"
@@ -339,6 +362,9 @@ if curl -fsSL "$RELEASE_URL" -o /tmp/anytls-prebuilt.zip; then
             chmod +x /usr/local/bin/anytls-client
         fi
         INSTALLED_ANYTLS=true
+        # anytls-go has no -version flag; record the pinned version so
+        # panel diagnostics never report "unknown" (1.2.20).
+        printf '%s\n' "${RELEASE_TAG}" > /usr/local/bin/anytls-server.version
         echo -e "${GREEN}Official AnyTLS ${RELEASE_TAG} (${ARCH}) installed to /usr/local/bin/anytls-server${NC}"
     fi
     rm -rf /tmp/anytls-prebuilt.zip /tmp/anytls-unzip

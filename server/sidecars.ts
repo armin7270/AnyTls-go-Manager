@@ -54,6 +54,11 @@ interface SidecarState {
   dir?: string;
   connectedRegion: string | null;
   availableRegions: string[];
+  /** Consecutive failed exit probes (Tor hysteresis, 1.2.20). */
+  probeFailures: number;
+  /** Last meaningful Psiphon diagnostic line (1.2.20). */
+  lastNotice: string;
+  candidateCount: number | null;
 }
 
 const LOG_RING_MAX = 80;
@@ -227,6 +232,7 @@ export class LocationSidecars {
           def, signature: sig, status: { state: 'down' }, logs: [],
           attempts: 0, checking: false, stopping: false, transient: false, nextRestartAt: 0,
           bootstrapPercent: null, connectedRegion: null, availableRegions: [],
+          probeFailures: 0, lastNotice: '', candidateCount: null,
         };
         this.states.set(def.id, st);
       }
@@ -435,7 +441,13 @@ export class LocationSidecars {
                 st.connectedRegion = notice.region;
                 this.scheduleCheck(st, 500);
               }
-              this.pushLog(st, `notice ${notice.type}${notice.region ? ` region=${notice.region}` : ''}`);
+              if (notice.candidateCount !== undefined) st.candidateCount = notice.candidateCount;
+              if (notice.message && notice.type !== 'Info') {
+                st.lastNotice = `${notice.type}: ${notice.message}`;
+              } else if (notice.message && /failed|no capable|shutdown|exiting|timeout/i.test(notice.message)) {
+                st.lastNotice = notice.message;
+              }
+              this.pushLog(st, `notice ${notice.type}${notice.region ? ` region=${notice.region}` : ''}${notice.candidateCount !== undefined ? ` candidates=${notice.candidateCount}` : ''}${notice.message ? ` ${notice.message}` : ''}`);
               continue;
             }
           } else {
@@ -519,6 +531,26 @@ export class LocationSidecars {
     });
   }
 
+  /** Ask Tor for fresh circuits after repeated probe failures. */
+  private async torNewnym(st: SidecarState): Promise<void> {
+    const dir = st.dir || path.join(this.opts.dataDir, 'tor', st.def.id);
+    let cookieHex = '';
+    try {
+      cookieHex = fs.readFileSync(path.join(dir, 'control_auth_cookie')).toString('hex');
+    } catch { return; }
+    const port = (st.def.localPort as number) + 1000;
+    await new Promise<void>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      const timer = setTimeout(() => { socket.destroy(); resolve(); }, 4000);
+      socket.on('error', () => { clearTimeout(timer); resolve(); });
+      socket.on('connect', () => {
+        socket.write(`AUTHENTICATE ${cookieHex}\r\nSIGNAL NEWNYM\r\nQUIT\r\n`);
+      });
+      socket.on('end', () => { clearTimeout(timer); resolve(); });
+      this.pushLog(st, 'requested fresh Tor circuits (NEWNYM) after repeated exit-check failures');
+    });
+  }
+
   /** Real exit probe through the sidecar SOCKS. Never direct. */
   async check(st: SidecarState): Promise<void> {
     if (st.checking || !st.child) return;
@@ -537,20 +569,36 @@ export class LocationSidecars {
           return;
         }
       }
-      const probe = this.opts.exitCheck || {
-        host: 'ip-api.com', port: 80,
-        path: '/json/?fields=status,countryCode,query',
-      };
-      const res = await socks5HttpGet(def.localPort as number, probe.host, probe.port, probe.path);
+      const probes = this.opts.exitCheck
+        ? [this.opts.exitCheck]
+        : [
+            { host: 'ip-api.com', port: 80, path: '/json/?fields=status,countryCode,query' },
+            { host: 'ipwho.is', port: 80, path: '/' },
+          ];
+      // Tor circuits are slow: a 15s probe timed out on a live US
+      // exit (1.2.19 diagnostic) and marked it degraded. Give Tor
+      // 45s and a second probe host before believing a failure.
+      const timeoutMs = def.type === 'tor' ? 45000 : 25000;
+      let res: Awaited<ReturnType<typeof socks5HttpGet>> | null = null;
+      let probeErr: Error | null = null;
+      for (const probe of probes) {
+        try {
+          res = await socks5HttpGet(def.localPort as number, probe.host, probe.port, probe.path, timeoutMs);
+          break;
+        } catch (e: any) { probeErr = e; }
+      }
+      if (!res) throw probeErr || new Error('exit check failed');
       let exitIp: string | null = null;
       let exitCountry: string | null = null;
       try {
         const json = JSON.parse(res.body);
         if (typeof json.query === 'string') exitIp = json.query;
-        exitCountry = normalizeCountryCode(json.countryCode);
+        if (!exitIp && typeof json.ip === 'string') exitIp = json.ip;
+        exitCountry = normalizeCountryCode(json.countryCode ?? json.country_code);
       } catch { /* handled below */ }
       if (!exitIp) throw new Error(`exit check returned no IP (HTTP ${res.status})`);
       st.attempts = 0;
+      st.probeFailures = 0;
       const wanted = normalizeCountryCode(def.country);
       const regionNote = def.type === 'psiphon' && st.connectedRegion && wanted &&
         st.connectedRegion !== wanted
@@ -574,13 +622,34 @@ export class LocationSidecars {
       const connected = def.type === 'tor'
         ? (st.bootstrapPercent ?? 0) >= 100
         : Boolean(st.connectedRegion);
+      st.probeFailures += 1;
+      // Hysteresis (1.2.20): one slow Tor probe must not flip a
+      // measured-good exit to degraded. Keep ready for 2 failures,
+      // then ask Tor for a fresh circuit (NEWNYM) and go degraded.
+      if (connected && st.status.state === 'ready' && st.status.exitIp && st.probeFailures < 3) {
+        st.status = {
+          ...st.status,
+          reason: `Last exit check failed (${err.message}, ${st.probeFailures}/3); keeping last measured exit ${st.status.exitIp}/${st.status.exitCountry || '?'}.`,
+          lastCheckAt: new Date().toISOString(),
+        };
+        return;
+      }
+      if (def.type === 'tor' && connected && st.probeFailures >= 3) {
+        st.probeFailures = 0;
+        void this.torNewnym(st);
+      }
+      const psiphonWhy = st.candidateCount === 0
+        ? `Psiphon has no candidate servers for region ${def.country} yet${st.availableRegions.length ? ` (available: ${st.availableRegions.join(', ')})` : ''}; still trying, it no longer exits on a timer.`
+        : st.lastNotice
+          ? `Psiphon connecting: ${st.lastNotice}`
+          : 'Psiphon connecting (no ConnectedServerRegion yet)';
       st.status = {
         state: connected ? 'degraded' : 'starting',
         reason: connected
           ? `Exit check failed through the sidecar: ${err.message}. Traffic to this exit fails, never direct.`
           : def.type === 'tor'
             ? `Tor bootstrapping (${st.bootstrapPercent ?? 0}%)`
-            : 'Psiphon connecting (no ConnectedServerRegion yet)',
+            : psiphonWhy,
         exitIp: st.status.exitIp ?? null,
         exitCountry: st.status.exitCountry ?? null,
         latencyMs: null,

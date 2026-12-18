@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.19';
+export const PANEL_VERSION = '1.2.20';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2505,6 +2505,17 @@ export function buildPsiphonConfig(
   // Notices on stdout are how the panel learns region/egress honestly.
   cfg.EmitDiagnosticNotices = true;
   cfg.EmitBytesTransferred = false;
+  // 1.2.20: the core's default EstablishTunnelTimeout (~5 min) made it
+  // exit code 0 whenever no tunnel was up yet, and the panel restart
+  // loop reset its server-list/DSL progress every cycle (seen live:
+  // exits at 5-minute intervals, never ConnectedServerRegion). 0 = no
+  // timeout; the panel supervises and the core keeps trying.
+  cfg.EstablishTunnelTimeoutSeconds = 0;
+  // One tunnel is plenty for a location exit; fewer parallel tunnels
+  // = less load and faster first connect.
+  cfg.TunnelPoolSize = 1;
+  // Only the SOCKS port is used; do not open an extra HTTP proxy.
+  cfg.DisableLocalHTTPProxy = true;
   return cfg;
 }
 /** Per-instance torrc: local-only SOCKS, pinned exit country. */
@@ -2525,6 +2536,17 @@ export function buildTorrc(opts: {
     `ExitNodes {${cc}}`,
     'StrictNodes 1',
     'GeoIPExcludeUnknown 1',
+    // 1.2.20 tuning: faster circuit builds, fresher circuits for a
+    // location exit, no IPv6 (panel servers are IPv4-egress), less
+    // disk churn. Exit country stays strictly pinned above.
+    'CircuitBuildTimeout 30',
+    'LearnCircuitBuildTimeout 0',
+    'NewCircuitPeriod 30',
+    'MaxCircuitDirtiness 600',
+    'KeepalivePeriod 60',
+    'AvoidDiskWrites 1',
+    'ClientUseIPv4 1',
+    'ClientUseIPv6 0',
     'Log notice stdout',
     'SafeLogging 1',
     '',
@@ -2542,6 +2564,10 @@ export interface PsiphonNotice {
   type: string;
   region?: string;
   regions?: string[];
+  /** Sanitized diagnostic message (Info/Warning/Error), 1.2.20. */
+  message?: string;
+  /** CandidateServers count for the requested region, 1.2.20. */
+  candidateCount?: number;
 }
 /** One Psiphon stdout notice line (JSON) -> typed facts; null otherwise.
  *  Never echoes the raw line: notices can carry server details. */
@@ -2553,14 +2579,27 @@ export function parsePsiphonNotice(line: string): PsiphonNotice | null {
     if (!isPlainObject(obj) || typeof obj.noticeType !== 'string') return null;
     const data = isPlainObject(obj.data) ? obj.data : {};
     const out: PsiphonNotice = { type: obj.noticeType };
+    // ConnectedServerRegion carries the region as `serverRegion`
+    // (verified against the official binary, 1.2.20): missing it
+    // meant connectedRegion never set and Psiphon looked forever
+    // "starting" even with a live tunnel.
     const region = normalizeCountryCode(
-      (data as any).region ?? (data as any).Region ?? (data as any).egressRegion,
+      (data as any).serverRegion ?? (data as any).region ?? (data as any).Region ?? (data as any).egressRegion,
     );
     if (region) out.region = region;
     const regionsRaw = (data as any).regions ?? (data as any).Regions;
     if (Array.isArray(regionsRaw)) {
       out.regions = [...new Set(regionsRaw.map(normalizeCountryCode).filter(Boolean) as string[])].sort();
     }
+    // 1.2.20: keep the human diagnostic (why no tunnel yet) instead of
+    // a bare "notice Info". IPs/ports are masked by the caller; cap
+    // length and drop anything that looks like a server entry blob.
+    const rawMsg = (data as any).message ?? (data as any).error;
+    if (typeof rawMsg === 'string' && rawMsg.trim() && rawMsg.length <= 600) {
+      out.message = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 300);
+    }
+    const count = (data as any).count;
+    if (Number.isInteger(count) && count >= 0) out.candidateCount = count;
     return out;
   } catch { return null; }
 }
@@ -5896,6 +5935,16 @@ export function buildSshdConfig(opts: { port: number; username: string; username
     'LoginGraceTime 30',
     'ClientAliveInterval 30',
     'ClientAliveCountMax 3',
+    // 1.2.20 tuning: fast AEAD ciphers first, no DNS lookups on
+    // connect, keepalive + generous unauthenticated headroom so
+    // mobile reconnect storms do not queue behind MaxStartups.
+    'Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com',
+    'MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com',
+    'KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org',
+    'UseDNS no',
+    'TCPKeepAlive yes',
+    'Compression no',
+    'MaxStartups 30:50:100',
     'UsePAM no',
     'StrictModes no',
     'LogLevel INFO',
@@ -5931,7 +5980,7 @@ export function buildXrayRealityServerConfig(opts: {
       tag: 'vless-reality-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
       settings: { clients: uuids.map((id) => ({ id, flow: REALITY_FLOW })), decryption: 'none' },
       streamSettings: {
-        network: 'tcp', security: 'reality',
+        network: 'tcp', security: 'reality', sockopt: XRAY_SOCKOPT,
         realitySettings: {
           show: false, dest: `${dest}:443`, xver: 0,
           serverNames: [dest], privateKey: opts.privateKey, shortIds: [opts.shortId],
@@ -5939,9 +5988,17 @@ export function buildXrayRealityServerConfig(opts: {
       },
       sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
     }],
+    policy: XRAY_POLICY,
     ...buildXrayOutboundParts(opts.outboundSettings),
   };
 }
+
+/** Xray tuning (1.2.20): bigger per-connection buffer, idle reaping. */
+export const XRAY_POLICY = {
+  levels: { '0': { handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1, bufferSize: 1024 } },
+};
+/** TCP tuning for Xray inbounds: Fast Open + keepalive. */
+export const XRAY_SOCKOPT = { tcpFastOpen: true, tcpKeepAliveInterval: 30 };
 
 /** Secret WS path / gRPC service name actually emitted (stored or derived). */
 export function effectiveWsPath(params: Pick<LinkParams, 'wsPath'>): string {
@@ -6028,9 +6085,11 @@ export function buildXrayServerConfig(opts: {
             },
           };
   inbound.sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'] };
+  (inbound.streamSettings as Record<string, unknown>).sockopt = XRAY_SOCKOPT;
   return {
     log: { loglevel: 'warning' },
     inbounds: [inbound],
+    policy: XRAY_POLICY,
     ...buildXrayOutboundParts(opts.outboundSettings),
   };
 }
@@ -6093,7 +6152,7 @@ export function buildSingBoxServerConfig(opts: {
   if (opts.protocol === 'shadowtls') {
     const innerPort = opts.shadowtlsInnerPort || 0;
     return { log:{level:'warn',timestamp:true}, inbounds:[
-      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
+      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, tcp_fast_open:true, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
       { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'' },
     ], ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }) };
   }
@@ -6107,7 +6166,9 @@ export function buildSingBoxServerConfig(opts: {
           users: users.map((u) => ({ name: u.name, uuid: u.uuid || '', password: u.password })),
           congestion_control: normalizeTuicCongestion(opts.congestionControl),
           auth_timeout: '3s',
-          zero_rtt_handshake: false,
+          // 1.2.20: 0-RTT handshake (client matches) cuts reconnect
+          // latency on lossy mobile links; heartbeat stays 10s.
+          zero_rtt_handshake: true,
           heartbeat: '10s',
           tls: {
             enabled: true,
@@ -6119,7 +6180,7 @@ export function buildSingBoxServerConfig(opts: {
         }
       : opts.protocol === 'ss2022'
       ? {
-          type: 'shadowsocks', tag: 'ss2022-in', listen: '::', listen_port: opts.port,
+          type: 'shadowsocks', tag: 'ss2022-in', listen: '::', listen_port: opts.port, tcp_fast_open: true, multiplex: { enabled: true },
           network: ['tcp', 'udp'], method: SS2022_METHOD,
           password: opts.serverKey || opts.password,
           ...(opts.serverKey
@@ -6128,7 +6189,7 @@ export function buildSingBoxServerConfig(opts: {
         }
       : opts.protocol === 'anytls'
       ? {
-          type: 'anytls', tag: 'anytls-in', listen: '::', listen_port: opts.port,
+          type: 'anytls', tag: 'anytls-in', listen: '::', listen_port: opts.port, tcp_fast_open: true,
           users: users.map((u) => ({ name: u.name, password: u.password })),
           tls: {
             enabled: true,
@@ -6138,7 +6199,7 @@ export function buildSingBoxServerConfig(opts: {
           },
         }
       : {
-          type: 'trojan', tag: 'trojan-in', listen: '::', listen_port: opts.port,
+          type: 'trojan', tag: 'trojan-in', listen: '::', listen_port: opts.port, tcp_fast_open: true, multiplex: { enabled: true },
           users: users.map((u) => ({ name: u.name, password: u.password })),
           tls: {
             enabled: true,
@@ -6306,9 +6367,18 @@ export function buildHysteria2ServerYaml(opts: {
     '  proxy:',
     `    url: ${JSON.stringify(opts.masqueradeUrl || 'https://www.microsoft.com/')}`,
     '    rewriteHost: true',
+    // 1.2.20: do not cap by the client's claimed bandwidth (Brutal
+    // claim from a phone is usually wrong); BBR-style fairness is
+    // handled by QUIC itself. Bigger flow-control windows for
+    // high-BDP Iran->EU paths.
+    'ignoreClientBandwidth: true',
     'quic:',
     '  maxIdleTimeout: 60s',
     '  maxIncomingStreams: 1024',
+    '  initialStreamReceiveWindow: 8388608',
+    '  maxStreamReceiveWindow: 8388608',
+    '  initialConnectionReceiveWindow: 20971520',
+    '  maxConnectionReceiveWindow: 20971520',
     ...buildHysteriaOutboundYamlLines(opts.outboundSettings),
     '',
   ];
@@ -6401,6 +6471,7 @@ export function singBoxOutbounds(
         server_port: params.port,
         uuid: params.password,
         flow: REALITY_FLOW,
+        packet_encoding: 'xudp',
         tls: {
           enabled: true,
           server_name: effectiveSni(params.sni || DEFAULT_REALITY_SNI),
@@ -6423,7 +6494,7 @@ export function singBoxOutbounds(
         uuid: params.password,
         transport: isWs
           ? { type: 'ws', path: effectiveWsPath(params), headers: { Host: params.host } }
-          : { type: 'grpc', service_name: effectiveGrpcServiceName(params) },
+          : { type: 'grpc', service_name: effectiveGrpcServiceName(params), idle_timeout: '15s', ping_timeout: '15s' },
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -6450,6 +6521,7 @@ export function singBoxOutbounds(
       {
         type: 'trojan', tag: tagBase, server: params.host, server_port: params.port,
         password: params.password,
+        multiplex: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
         tls: {
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
@@ -6465,6 +6537,7 @@ export function singBoxOutbounds(
       {
         type: 'shadowsocks', tag: tagBase, server: params.host, server_port: params.port,
         method: SS2022_METHOD, password: params.password, network: 'tcp',
+        multiplex: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -6479,7 +6552,7 @@ export function singBoxOutbounds(
         congestion_control: normalizeTuicCongestion(params.congestionControl),
         network: ['tcp', 'udp'],
         udp_relay_mode: 'native',
-        zero_rtt_handshake: false,
+        zero_rtt_handshake: true,
         heartbeat: '10s',
         tls: {
           enabled: true,
@@ -6720,8 +6793,10 @@ export function generateSingBoxFullMulti(
           { type: 'direct', tag: 'direct' },
         ];
   return {
-    log: { level: 'info', timestamp: true },
+    log: { level: 'warn', timestamp: true },
+    experimental: { cache_file: { enabled: true, store_fakeip: true } },
     dns: {
+      independent_cache: true,
       servers: [
         {
           type: 'https',
@@ -8610,4 +8685,28 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   const checklist = fa ? ANTI_LEAK_CHECKLIST_FA : ANTI_LEAK_CHECKLIST_EN;
   checklist.forEach((item, i) => lines.push(`${i + 1}. ${item}`));
   return lines.join('\n') + '\n';
+}
+
+/** Port occupant classification (1.2.20). The 1.2.19 diagnostic showed
+ *  AnyTLS failed on 20000/tcp with the port listening, but the panel
+ *  could not say WHO held it, and the old reclaim only matched the
+ *  exact `anytls-server -l 0.0.0.0:<port>` cmdline. A core is OURS
+ *  when its binary is one of the panel's cores AND it points at this
+ *  panel (config path under the data dir, or a listen arg naming the
+ *  port). Anything else is foreign and is never killed — but now it
+ *  is named in the error so the admin can act. */
+export const PANEL_CORE_BINARIES = ['anytls-server', 'anytls', 'sing-box', 'xray', 'hysteria', 'hysteria2'];
+export function classifyPortOccupant(opts: {
+  cmdline: string; exePath?: string; port: number; dataDir: string;
+}): { ours: boolean; name: string } {
+  const cmdline = String(opts.cmdline || '').replace(/\0/g, ' ').trim();
+  const argv0 = cmdline.split(/\s+/)[0] || '';
+  const exeBase = (opts.exePath || argv0).split('/').filter(Boolean).pop() || 'unknown';
+  const name = exeBase.replace(/\s*\(deleted\)$/, '');
+  if (!PANEL_CORE_BINARIES.includes(name)) return { ours: false, name };
+  const pointsAtPanel = cmdline.includes(opts.dataDir);
+  const listenArg = new RegExp(`(^|[\\s:=])[^\\s]*:${opts.port}(\\s|$)`).test(cmdline) ||
+    cmdline.includes(`0.0.0.0:${opts.port}`) || cmdline.includes(`:${opts.port} `) ||
+    cmdline.endsWith(`:${opts.port}`);
+  return { ours: pointsAtPanel || listenArg, name };
 }
