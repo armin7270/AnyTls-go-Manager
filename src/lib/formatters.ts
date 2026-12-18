@@ -135,14 +135,14 @@ export function effectiveSni(sni?: string | null): string {
     : DEFAULT_SNI;
 }
 
-/** TipClient deep link for a single direct AnyTLS link: no server fetch,
+/** TipPro deep link for a single direct AnyTLS link: no server fetch,
  *  so it works even when the phone cannot reach the panel port. The link
- *  already ends with #remark, which TipClient uses as the profile name. */
+ *  already ends with #remark, which TipPro uses as the profile name. */
 export function hiddifyDirectImportLink(directLink: string): string {
   return `hiddify://import/${directLink}`;
 }
 
-/** TipClient deep link for the updatable subscription. TipClient must fetch
+/** TipPro deep link for the updatable subscription. TipPro must fetch
  *  this URL from the phone, so it only works when the panel address is
  *  reachable from the phone network (domain + HTTPS recommended). */
 export function hiddifySubscriptionImportLink(origin: string, subToken: string, remark: string): string {
@@ -241,14 +241,14 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
  * Full anti-leak sing-box config (>= 1.12). Mirrors server/core.ts
  * generateSingBoxFull: remote DNS inside the tunnel, FakeIP for A/AAAA,
  * final route = proxy, no direct-Iran rule, IPv6 honestly off.
- * TipClient only takes outbounds from this JSON; its DNS/routing come from
- * TipClient's own settings (see the in-panel guide).
+ * TipPro only takes outbounds from this JSON; its DNS/routing come from
+ * TipPro's own settings (see the in-panel guide).
  */
 export function generateSingBoxJson(config: AnyTlsConfig, host: string): string {
   if (config.protocol === 'wireguard' || config.protocol === 'amneziawg') {
     // The real endpoint (with the peer private key) is only in the
-    // user's TipClient subscription; never fabricate one here.
-    return JSON.stringify({ _note: 'Use the TipClient subscription link for this profile: it contains the kernel endpoint.' }, null, 2);
+    // user's TipPro subscription; never fabricate one here.
+    return JSON.stringify({ _note: 'Use the TipPro subscription link for this profile: it contains the kernel endpoint.' }, null, 2);
   }
   const cleanHost = (host || '127.0.0.1').trim();
   const cleanSni = effectiveSni(config.sni);
@@ -451,10 +451,10 @@ function yamlQuote(value: string): string {
  */
 export function generateClashYaml(config: AnyTlsConfig, host: string): string {
   if (config.protocol === 'amneziawg') {
-    return '# AmneziaWG is not supported by Clash/Mihomo; use the TipClient subscription or the AmneziaWG .conf instead.\nproxies: []\n';
+    return '# AmneziaWG is not supported by Clash/Mihomo; use the TipPro subscription or the AmneziaWG .conf instead.\nproxies: []\n';
   }
   if (config.protocol === 'wireguard') {
-    return '# WireGuard for this profile comes from the TipClient subscription or the .conf download.\nproxies: []\n';
+    return '# WireGuard for this profile comes from the TipPro subscription or the .conf download.\nproxies: []\n';
   }
   const cleanHost = (host || '127.0.0.1').trim();
   const cleanSni = effectiveSni(config.sni);
