@@ -233,18 +233,14 @@ export class LocationSidecars {
       const changed = st.signature !== sig;
       st.def = def;
       st.signature = sig;
-      const shouldRun = def.enabled && (this.usedIds.has(def.id) || st.transient);
+      // 1.2.16: an enabled location outbound always runs. The old
+      // used-only rule confused users: a freshly created Tor/Psiphon
+      // exit stayed down until wired to a config/rule/default, and
+      // the test result was overwritten by the next reconcile.
+      const shouldRun = def.enabled;
       if (!def.enabled) {
         this.stop(st, 'disabled');
         st.status = { state: 'down', reason: 'Outbound is disabled' };
-        continue;
-      }
-      if (!shouldRun) {
-        this.stop(st, 'unused');
-        st.status = {
-          state: 'down',
-          reason: 'Not used yet: set it as default, a routing-rule target, or a config outbound (only used sidecars run)',
-        };
         continue;
       }
       if (changed && st.child) this.stop(st, 'settings changed');
@@ -261,7 +257,7 @@ export class LocationSidecars {
 
   /** Test one outbound: starts it transiently when unused, probes the
    *  real exit through its SOCKS, then stops it again if still unused. */
-  async test(id: string, waitMs = 25000): Promise<OutboundRuntimeStatus | null> {
+  async test(id: string, waitMs = 90000): Promise<OutboundRuntimeStatus | null> {
     if (!this.settings) return null;
     const def = this.settings.outbounds.find((o) => o.id === id);
     if (!def || !isLocationOutboundType(def.type)) return null;
@@ -289,18 +285,9 @@ export class LocationSidecars {
       await new Promise((r) => setTimeout(r, 1500));
     }
     st.transient = wasTransient;
-    if (!this.usedIds.has(id) && !wasTransient) {
-      this.stop(st, 'test finished (unused)');
-      // Keep the measured result visible after the transient stop.
-      const measured = { ...st.status };
-      st.status = {
-        ...measured,
-        state: measured.state === 'ready' ? 'down' : measured.state,
-        reason: measured.state === 'ready'
-          ? 'Test passed; sidecar stopped because this outbound is not used yet'
-          : measured.reason,
-      };
-    }
+    // Enabled sidecars keep running after a test (1.2.16), so the
+    // measured exit IP/country stays visible and the exit is ready
+    // the moment a config picks it.
     return this.runtime()[id];
   }
 
@@ -490,7 +477,7 @@ export class LocationSidecars {
         st.nextRestartAt = Date.now() + delay;
         st.restartTimer = setTimeout(() => {
           st.restartTimer = undefined;
-          if (this.settings && def.enabled && (this.usedIds.has(def.id) || st.transient)) {
+          if (this.settings && def.enabled) {
             this.start(st);
           }
         }, delay);

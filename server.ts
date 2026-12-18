@@ -1846,13 +1846,16 @@ function stopAnyTlsServer(configId: string): Promise<void> {
       done = true;
       resolve();
     };
-    child.once('exit', finish);
+    let exited = false;
+    child.once('exit', () => { exited = true; finish(); });
     try {
       child.kill('SIGTERM');
     } catch {}
     setTimeout(() => {
+      // child.killed turns true as soon as kill() is called, so it
+      // cannot tell whether the process actually died.
       try {
-        if (!child.killed) child.kill('SIGKILL');
+        if (!exited) child.kill('SIGKILL');
       } catch {}
     }, 800);
     setTimeout(finish, 2500);
@@ -1999,6 +2002,66 @@ function copyInboundServerSettings(from: StoredConfig, to: StoredConfig): void {
   if (from.sshHostKey && !to.sshHostKey) to.sshHostKey = from.sshHostKey;
 }
 
+
+/** Pid file of the core process this panel spawned for a config. */
+function configPidFile(configId: string): string {
+  return path.join(DATA_DIR, 'processes', `${configId}.pid`);
+}
+
+/** Cmdline marker proving a process is THIS config's core (ours). */
+function configProcessMarker(config: StoredConfig): string {
+  const protocol = normalizeProtocol(config.protocol);
+  if (protocol === 'anytls' && !sharedInbound(config)) return `0.0.0.0:${config.port}`;
+  if (protocol === 'hysteria2') return path.join(DATA_DIR, 'hysteria2', `${config.id}.yaml`);
+  if (protocol === 'ssh') return path.join(DATA_DIR, 'ssh', config.id, 'sshd_config');
+  if (isXrayProtocol(protocol)) return path.join(DATA_DIR, 'xray', `${config.id}.json`);
+  return path.join(DATA_DIR, 'sing-box', `${config.id}.json`);
+}
+
+/** Reclaim the port from OUR OWN orphaned core (previous panel run
+ *  died before stopping it). Foreign occupants are never touched:
+ *  the pid must come from our pid file AND its cmdline must carry
+ *  this config's marker. Returns true when the port is free now. */
+async function reclaimOrphanedCore(config: StoredConfig): Promise<boolean> {
+  const protocol = normalizeProtocol(config.protocol);
+  const marker = configProcessMarker(config);
+  const tracked = new Set([...activeProcesses.values()].map((i) => i.pid));
+  const isOurs = (pid: number): boolean => {
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || tracked.has(pid)) return false;
+    let cmdline = '';
+    try {
+      cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    } catch { return false; }
+    if (!cmdline.includes(marker)) return false;
+    // Single AnyTLS marker is just the listen address, so also
+    // require the panel's own core binary name in the cmdline.
+    if (normalizeProtocol(config.protocol) === 'anytls' && !sharedInbound(config)) {
+      return /(^|\/)anytls-server(\s|$)/.test(cmdline);
+    }
+    return true; // other markers are config paths inside our data dir
+  };
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(configPidFile(config.id), 'utf8').trim());
+  } catch { /* pre-1.2.16 orphans have no pid file */ }
+  if (!isOurs(pid)) {
+    // Fallback: scan /proc for our own orphaned core by cmdline.
+    pid = 0;
+    try {
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        if (isOurs(Number(entry))) { pid = Number(entry); break; }
+      }
+    } catch { /* no /proc */ }
+  }
+  if (!pid) return false;
+  addProcessLog(config.id, `Port ${config.port} is held by our own orphaned core (PID ${pid}) from a previous panel run; stopping it to recover`);
+  try { process.kill(pid, 'SIGTERM'); } catch { return false; }
+  if (await waitPortFree(config.port, 3000, protocol)) return true;
+  try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  return waitPortFree(config.port, 3000, protocol);
+}
+
 async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<boolean> {
   // Any member start request rebuilds the whole shared inbound.
   const config = inboundPrimary(configIn);
@@ -2092,8 +2155,9 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
   }
 
   // Never kill a foreign occupant: report and back off instead.
-  const occupied =
+  let occupied =
     isUdpProtocol(protocol) ? await isUdpPortOccupied(config.port) : await isPortOccupied(config.port);
+  if (occupied && (await reclaimOrphanedCore(config))) occupied = false;
   if (occupied) {
     info.status = 'failed';
     info.error =
@@ -2296,6 +2360,10 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
 
     info.process = child;
     info.pid = child.pid;
+    try {
+      fs.mkdirSync(path.dirname(configPidFile(config.id)), { recursive: true, mode: 0o700 });
+      if (child.pid) fs.writeFileSync(configPidFile(config.id), String(child.pid), { mode: 0o600 });
+    } catch { /* orphan reclaim is best effort */ }
     info.status = 'running';
     info.error = '';
     info.startedAt = new Date().toISOString();

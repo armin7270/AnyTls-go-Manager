@@ -1,5 +1,20 @@
 # Changelog — تغییرات
 
+## 1.2.16 — 2026-12-18
+
+- **Location exits always run (real-server report 1.2.15)**: an
+  enabled Tor/Psiphon outbound now starts immediately, used or not.
+  The old used-only rule left a freshly created exit down with
+  "Not used yet" and overwrote the test result on the next
+  reconcile, so the measured exit IP/country never stayed visible.
+  Test wait raised to 90s for a cold Tor bootstrap.
+- **Orphaned core recovery**: when a config port is occupied, the
+  panel now reclaims it from its OWN orphaned core left by a
+  previous panel run (pid file + cmdline marker, with a /proc
+  cmdline scan fallback for pre-1.2.16 orphans) and retries.
+  Foreign occupants are still never killed. Fixed stop SIGKILL
+  escalation (`child.killed` is true right after `kill()`).
+
 ## 1.2.15 — 2026-12-18
 
 - **Tor location outbound crash fix (real-server report 1.2.14)**:

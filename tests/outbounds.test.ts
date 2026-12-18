@@ -585,7 +585,7 @@ server.listen(port, '127.0.0.1');
   return file;
 }
 
-test('sidecar smoke: stub tor/psiphon reach ready with real exit; unused stops', async () => {
+test('sidecar smoke: enabled tor/psiphon always run and reach ready with real exit', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipui-sidecar-'));
   const stub = writeStubSidecar(dir);
   const manager = new LocationSidecars({
@@ -609,18 +609,23 @@ test('sidecar smoke: stub tor/psiphon reach ready with real exit; unused stops',
   });
   void manager;
   const s = locationSettings();
-  // Tor is the default (used), Psiphon unused: only Tor runs.
+  // 1.2.16: every enabled location exit runs, used or not.
   mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
   const torTest = await mgr.test('ob-tor-nl', 8000);
   assert.equal(torTest?.state, 'ready');
   assert.equal(torTest?.exitIp, '203.0.113.77');
   assert.equal(torTest?.exitCountry, 'NL');
   assert.ok((torTest?.latencyMs ?? -1) >= 0);
-  // Psiphon transient test: ready, then stopped because unused.
+  // Psiphon is not wired to any config, yet it runs and its test
+  // result stays visible after later reconciles (regression: the
+  // old used-only rule overwrote it with 'Not used yet').
   const psiTest = await mgr.test('ob-psi-de', 8000);
+  assert.equal(psiTest?.state, 'ready');
   assert.equal(psiTest?.exitCountry, 'DE');
   assert.deepEqual(psiTest?.availableRegions, ['DE', 'NL', 'US']);
-  assert.match(psiTest?.reason || '', /not used yet/);
+  mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
+  assert.equal(mgr.runtime()['ob-psi-de']?.state, 'ready');
+  assert.equal(mgr.runtime()['ob-psi-de']?.exitIp, '203.0.113.77');
   // Direct SOCKS probe helper against the running Tor stub.
   const torPort = s.outbounds.find((o) => o.id === 'ob-tor-nl')?.localPort as number;
   const probe = await socks5HttpGet(torPort, 'example.com', 80, '/json');
@@ -676,10 +681,11 @@ test('sidecar crash: reason carries stderr and reconcile honours backoff', async
   assert.equal(rt?.state, 'down');
   assert.match(rt?.reason || '', /Permission denied/);
   assert.ok(logs.some((l) => /Permission denied/.test(l)));
-  // Repeated reconciles during backoff must not respawn (restart loop).
+  // Repeated reconciles during backoff must not respawn (restart
+  // loop). Both enabled exits (Tor + Psiphon) spawned exactly once.
   for (let i = 0; i < 5; i++) mgr.reconcile(s, LocationSidecars.usedOutboundIds(s, []));
   await new Promise((r) => setTimeout(r, 300));
-  assert.equal(fs.readFileSync(count, 'utf8').trim().split('\n').length, 1);
+  assert.equal(fs.readFileSync(count, 'utf8').trim().split('\n').length, 2);
   mgr.stopAll();
   fs.rmSync(dir, { recursive: true, force: true });
 });
