@@ -1,4 +1,4 @@
-// 1.2.20: Tor/Psiphon/AnyTLS root-cause fixes + every-engine tuning,
+// 1.2.21: Tor/Psiphon/AnyTLS root-cause fixes + every-engine tuning,
 // from Armin's live 1.2.19 diagnostic (Tor degraded on a live US exit,
 // Psiphon exiting code 0 every ~5 min, AnyTLS failed on busy 20000).
 import { test } from 'node:test';
@@ -18,8 +18,8 @@ import {
   generateSingBoxFullMulti,
 } from '../server/core';
 
-test('version is 1.2.20', () => {
-  assert.equal(PANEL_VERSION, '1.2.20');
+test('version is 1.2.21', () => {
+  assert.equal(PANEL_VERSION, '1.2.21');
 });
 
 test('psiphon never self-halts on establish timeout', () => {
@@ -114,4 +114,21 @@ test('client profile tuning: xudp, mux, tuic 0-rtt, cache, warn log', () => {
   assert.equal(full.log.level, 'warn');
   assert.equal(full.experimental.cache_file.enabled, true);
   assert.equal(full.dns.independent_cache, true);
+});
+
+import { allocateLocationPorts, normalizePsiphonRegion, torControlPort, normalizeOutboundSettings } from '../server/core';
+test('1.2.21 tor control port stays in sidecar range, never 20000', () => {
+  const obs:any[]=[{id:'t1',name:'US',type:'tor',enabled:true,country:'US',localPort:19000},{id:'p1',name:'P',type:'psiphon',enabled:true,country:'FI'}];
+  allocateLocationPorts(obs);
+  assert.equal(torControlPort(obs[0].localPort),19500);
+  assert.ok(obs.every((o:any)=>o.localPort>=19000&&o.localPort<19500));
+});
+test('1.2.21 psiphon FI migrates to SE, unknown to NL', () => {
+  assert.equal(normalizePsiphonRegion('FI'),'SE');
+  assert.equal(normalizePsiphonRegion('NL'),'NL');
+  const s=normalizeOutboundSettings({outbounds:[{id:'direct',name:'Direct',type:'direct',enabled:true},{id:'p1',name:'Psiphon NL',type:'psiphon',enabled:true,country:'FI'}],defaultOutboundId:'direct',rules:[]});
+  assert.equal(s.outbounds.find((o:any)=>o.id==='p1')?.country,'SE');
+});
+test('1.2.21 panel tor sidecar recognised as ours', () => {
+  assert.equal(classifyPortOccupant({cmdline:'tor -f /var/lib/anytls-panel/tor/x/torrc',exePath:'/usr/bin/tor',port:20000,dataDir:'/opt/anytls-panel/data'}).ours,true);
 });
