@@ -5558,7 +5558,7 @@ function OutboundsSection() {
                                   <span className="text-xs leading-6 font-semibold" style={{ color: 'var(--error)' }}>{t('obBinaryMissing')}</span>
                                 )}
                                 {o.type === 'psiphon' && !view.hasPsiphonBaseConfig && !psiphonBase && (
-                                  <span className="text-xs leading-6 font-semibold" style={{ color: 'var(--error)' }}>{t('obPsiphonBaseMissing')}</span>
+                                  <span className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('obPsiphonBaseMissing')}</span>
                                 )}
                                 <button type="button" className="btn btn-sm w-fit" disabled={testingId === o.id || dirty} onClick={() => void testOutbound(o.id)}>
                                   {testingId === o.id && <Loader2 size={15} className="spin" />}
