@@ -87,6 +87,7 @@ import type {
   PanelUpdateState,
   ApiTokenView,
   WireGuardView,
+  AmneziaWgView,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -1196,6 +1197,9 @@ function ProtocolField({
           <button type="button" role="radio" aria-checked={protocol === 'wireguard'} className={`tab-btn flex-1 ${protocol === 'wireguard' ? 'active' : ''}`} onClick={() => setProtocol('wireguard')}>
             {t('protocolWireguard')}
           </button>
+          <button type="button" role="radio" aria-checked={protocol === 'amneziawg'} className={`tab-btn flex-1 ${protocol === 'amneziawg' ? 'active' : ''}`} onClick={() => setProtocol('amneziawg')}>
+            {t('protocolAmneziawg')}
+          </button>
         </div>
       </Field>
       {protocol === 'hysteria2' && (
@@ -1224,6 +1228,9 @@ function ProtocolField({
       )}
       {protocol === 'wireguard' && (
         <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('protocolWireguardNote')}</p>
+      )}
+      {protocol === 'amneziawg' && (
+        <p className="text-xs leading-6" style={{ color: 'var(--connecting)' }}>{t('protocolAmneziawgNote')}</p>
       )}
     </div>
   );
@@ -1469,6 +1476,7 @@ function ConfigFormModal({
   const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? crypto.randomUUID());
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
   const [wgAddress, setWgAddress] = useState(editing?.wgAddress ?? '');
+  const [awgAddress, setAwgAddress] = useState(editing?.awgAddress ?? '');
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
   const [sharedJoinId, setSharedJoinId] = useState('');
   const [extraHostsText, setExtraHostsText] = useState((editing?.extraHosts ?? []).join('\n'));
@@ -1494,9 +1502,9 @@ function ConfigFormModal({
     const daysNum = Number(days);
     if (!remark.trim()) nextErrors.remark = t('errRemark');
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) nextErrors.port = t('errPort');
-    else if (protocol !== 'wireguard' && !joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic', 'wireguard'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic', 'wireguard'].includes(protocol)) && c.id !== editing?.id))
+    else if (protocol !== 'wireguard' && protocol !== 'amneziawg' && !joinTarget && !editingShared && configs.some((c) => c.port === portNum && (['hysteria2', 'tuic', 'wireguard', 'amneziawg'].includes(c.protocol ?? 'anytls')) === (['hysteria2', 'tuic', 'wireguard', 'amneziawg'].includes(protocol)) && c.id !== editing?.id))
       nextErrors.port = t('errPortTaken');
-    if (protocol !== 'wireguard' && !password) nextErrors.password = t('errPassword');
+    if (protocol !== 'wireguard' && protocol !== 'amneziawg' && !password) nextErrors.password = t('errPassword');
     if (Number.isNaN(trafficNum) || trafficNum < 0) nextErrors.traffic = t('errTraffic');
     if (!Number.isInteger(daysNum) || daysNum < 0) nextErrors.days = t('errDays');
     if ((protocol === 'anytls' || protocol === 'vless' || protocol === 'shadowtls') && !HOSTNAME_RE.test(sni.trim())) nextErrors.sni = t('errSni');
@@ -1528,6 +1536,7 @@ function ConfigFormModal({
       tuicUuid: protocol === 'tuic' ? tuicUuid.trim() : undefined,
       tuicCongestion: protocol === 'tuic' ? tuicCongestion : undefined,
       wgAddress: protocol === 'wireguard' && wgAddress.trim() ? wgAddress.trim() : undefined,
+      awgAddress: protocol === 'amneziawg' && awgAddress.trim() ? awgAddress.trim() : undefined,
       sniList:
         protocol === 'anytls' || (protocol === 'vless' && !editing)
           ? [sni.trim().toLowerCase(), ...sniList.filter((d) => d !== sni.trim().toLowerCase())].slice(0, 4)
@@ -1645,7 +1654,7 @@ function ConfigFormModal({
             </select>
             {joinTarget && (
               <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>
-                {t('sharedJoinNote')} {(joinTarget.protocol ?? 'anytls') === 'wireguard' ? t('wgCountingNote') : t('sharedCountingNote')}
+                {t('sharedJoinNote')} {(joinTarget.protocol ?? 'anytls') === 'wireguard' ? t('wgCountingNote') : (joinTarget.protocol ?? 'anytls') === 'amneziawg' ? t('awgCountingNote') : t('sharedCountingNote')}
                 {(joinTarget.protocol ?? 'anytls') === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''} {t('refreshSubAfterJoin')}
               </span>
             )}
@@ -1654,7 +1663,7 @@ function ConfigFormModal({
         {editingShared && (
           <p className="text-sm leading-7 rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
             <Users size={15} className="inline ms-1" />
-            {t('sharedInbound')} · {t('sharedInboundUsers', { count: editing?.sharedInbound?.memberCount ?? 0 })} — {t('sharedPrimaryNote')} {editing?.sharedInbound?.counting === 'per-peer' ? t('wgCountingNote') : t('sharedCountingNote')}
+            {t('sharedInbound')} · {t('sharedInboundUsers', { count: editing?.sharedInbound?.memberCount ?? 0 })} — {t('sharedPrimaryNote')} {editing?.sharedInbound?.counting === 'per-peer' ? (editing?.protocol === 'amneziawg' ? t('awgCountingNote') : t('wgCountingNote')) : t('sharedCountingNote')}
           </p>
         )}
         {converting && (
@@ -1686,20 +1695,26 @@ function ConfigFormModal({
           </Field>
           <Field label={t('fieldPort')} error={errors.port}>
             <span className="flex gap-2">
-              <input className="input mono" dir="ltr" inputMode="numeric" value={port} disabled={Boolean(joinTarget) || editingShared || protocol === 'wireguard'} onChange={(e) => setPort(e.target.value)} />
+              <input className="input mono" dir="ltr" inputMode="numeric" value={port} disabled={Boolean(joinTarget) || editingShared || protocol === 'wireguard' || protocol === 'amneziawg'} onChange={(e) => setPort(e.target.value)} />
               <button type="button" className="btn btn-sm" onClick={() => setPort(String(suggestFreePort(configs)))}>
                 <Dices size={15} />
                 {t('suggestPort')}
               </button>
             </span>
           </Field>
-          {protocol === 'wireguard' ? (
-            <Field label={t('wgAddressField')}>
-              <input className="input mono" dir="ltr" value={wgAddress} onChange={(e) => setWgAddress(e.target.value)} placeholder="10.66.0.2/32" />
-              <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('wgAddressHint')}</span>
-              {editing?.wgPublicKey && (
+          {protocol === 'wireguard' || protocol === 'amneziawg' ? (
+            <Field label={protocol === 'amneziawg' ? t('awgAddressField') : t('wgAddressField')}>
+              <input
+                className="input mono"
+                dir="ltr"
+                value={protocol === 'amneziawg' ? awgAddress : wgAddress}
+                onChange={(e) => (protocol === 'amneziawg' ? setAwgAddress(e.target.value) : setWgAddress(e.target.value))}
+                placeholder={protocol === 'amneziawg' ? '10.67.0.2/32' : '10.66.0.2/32'}
+              />
+              <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{protocol === 'amneziawg' ? t('awgAddressHint') : t('wgAddressHint')}</span>
+              {(protocol === 'amneziawg' ? editing?.awgPublicKey : editing?.wgPublicKey) && (
                 <span className="block text-xs mono break-all mt-1" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
-                  {t('wgPublicKey')}: {editing.wgPublicKey}
+                  {t('wgPublicKey')}: {protocol === 'amneziawg' ? editing?.awgPublicKey : editing?.wgPublicKey}
                 </span>
               )}
             </Field>
@@ -1797,7 +1812,7 @@ function ConfigFormModal({
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('externalSubsNote')}</span>
           </Field>
         </div>
-        {protocol !== 'wireguard' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
+        {protocol !== 'wireguard' && protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
 
         {serverError && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
@@ -1928,7 +1943,7 @@ function BulkCreateModal({
           <span className="text-sm font-semibold leading-7">
             {t('sharedBulk')}
             <span className="block text-xs font-normal" style={{ color: 'var(--muted)' }}>
-              {protocol === 'wireguard' ? t('protocolWireguardNote') : t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
+              {protocol === 'wireguard' ? t('protocolWireguardNote') : protocol === 'amneziawg' ? t('protocolAmneziawgNote') : t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
             </span>
           </span>
         </label>
@@ -1940,7 +1955,7 @@ function BulkCreateModal({
             <input className="input" value={prefix} onChange={(e) => setPrefix(e.target.value)} />
           </Field>
           <Field label={`${t('bulkStartPort')} (${t('optional')})`}>
-            <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} disabled={protocol === 'wireguard'} onChange={(e) => setStartPort(e.target.value)} />
+            <input className="input mono" dir="ltr" inputMode="numeric" value={startPort} disabled={protocol === 'wireguard' || protocol === 'amneziawg'} onChange={(e) => setStartPort(e.target.value)} />
           </Field>
           {protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic' ? (
             <TlsSourceField
@@ -1998,7 +2013,7 @@ function BulkCreateModal({
         {protocol === 'tuic' && (
           <TuicOptionsField congestion={tuicCongestion} setCongestion={setTuicCongestion} />
         )}
-        {protocol !== 'wireguard' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
+        {protocol !== 'wireguard' && protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
         {error && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
             {error}
@@ -2123,29 +2138,37 @@ function QrShareModal({
   const [tab, setTab] = useState<'anytls' | 'singbox' | 'clash'>('anytls');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const isWireGuard = config.protocol === 'wireguard';
+  const isAmneziaWg = config.protocol === 'amneziawg';
+  const isKernel = isWireGuard || isAmneziaWg;
   const [wgConf, setWgConf] = useState('');
   const [wgLink, setWgLink] = useState('');
   const [wgFormats, setWgFormats] = useState<{ singbox: string; clash: string }>({ singbox: '', clash: '' });
   useEffect(() => {
-    if (!isWireGuard) return;
+    if (!isKernel) return;
     let alive = true;
     // Peer private key never rides the admin config view; the intended
     // subscription surface is where the client config lives.
     api.getSub(config.subToken).then((info) => {
       if (!alive) return;
-      setWgConf(info.wireguard?.conf || '');
-      setWgLink((info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || '');
+      const kernel = isAmneziaWg ? info.amneziawg : info.wireguard;
+      setWgConf(kernel?.conf || '');
+      // AmneziaWG has no share-link form: its direct text is the .conf.
+      setWgLink(
+        isAmneziaWg
+          ? kernel?.conf || ''
+          : (info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || '',
+      );
     }).catch(() => undefined);
     api.getSubFormat(config.subToken, 'singbox').then((text) => { if (alive) setWgFormats((f) => ({ ...f, singbox: text })); }).catch(() => undefined);
     api.getSubFormat(config.subToken, 'clash').then((text) => { if (alive) setWgFormats((f) => ({ ...f, clash: text })); }).catch(() => undefined);
     return () => { alive = false; };
-  }, [isWireGuard, config.subToken]);
-  const link = isWireGuard ? wgLink : generateAnyTlsLink(config, host);
-  const qrPayload = isWireGuard ? wgConf : link;
+  }, [isKernel, isAmneziaWg, config.subToken]);
+  const link = isKernel ? wgLink : generateAnyTlsLink(config, host);
+  const qrPayload = isKernel ? wgConf : link;
   const contents: Record<typeof tab, string> = {
-    anytls: isWireGuard ? wgConf : link,
-    singbox: isWireGuard ? wgFormats.singbox : generateSingBoxJson(config, host),
-    clash: isWireGuard ? wgFormats.clash : generateClashYaml(config, host),
+    anytls: isKernel ? wgConf : link,
+    singbox: isKernel ? wgFormats.singbox : generateSingBoxJson(config, host),
+    clash: isKernel ? wgFormats.clash : generateClashYaml(config, host),
   };
 
   useEffect(() => {
@@ -2207,7 +2230,7 @@ function QrShareModal({
         <div className="flex gap-2" role="tablist">
           {(
             [
-              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : config.protocol === 'wireguard' ? 'WireGuard .conf' : 'AnyTLS'],
+              ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : config.protocol === 'wireguard' ? 'WireGuard .conf' : config.protocol === 'amneziawg' ? 'AmneziaWG .conf' : 'AnyTLS'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -2239,12 +2262,14 @@ function QrShareModal({
           </button>
         </div>
 
-        {isWireGuard && (
+        {isKernel && (
           <div className="w-full flex flex-col gap-2">
-            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('wgQrNote')} {t('wgCountingNote')}</p>
-            <a className="btn btn-sm w-full" href={`${subOriginOf(sslDomain)}/api/sub/${config.subToken}?format=wireguard-conf`} download>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+              {isAmneziaWg ? t('awgQrNote') : t('wgQrNote')} {isAmneziaWg ? t('awgCountingNote') : t('wgCountingNote')}
+            </p>
+            <a className="btn btn-sm w-full" href={`${subOriginOf(sslDomain)}/api/sub/${config.subToken}?format=${isAmneziaWg ? 'amneziawg-conf' : 'wireguard-conf'}`} download>
               <Download size={15} />
-              {t('wgConfDownload')}
+              {isAmneziaWg ? t('awgConfDownload') : t('wgConfDownload')}
             </a>
           </div>
         )}
@@ -4004,6 +4029,7 @@ const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
   wireguard: 'WireGuard',
+  amneziawg: 'AmneziaWG',
 };
 
 function protocolDetail(config: AnyTlsConfig): string {
@@ -4019,6 +4045,7 @@ function protocolDetail(config: AnyTlsConfig): string {
   if (config.protocol === 'tuic') return `UDP/QUIC · h3 · ${config.tuicCongestion || 'bbr'}${config.sni ? ` · ${config.sni}` : ''}`;
   if (config.protocol === 'shadowtls') return `TCP · v3 · ${config.sni || 'www.microsoft.com'}`;
   if (config.protocol === 'wireguard') return `UDP · tipwg0${config.wgAddress ? ` · ${config.wgAddress}` : ''}`;
+  if (config.protocol === 'amneziawg') return `UDP · tipawg0${config.awgAddress ? ` · ${config.awgAddress}` : ''}`;
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -4043,6 +4070,8 @@ function addProtocolLabelKey(proto: ConfigProtocol) {
                     ? 'addShadowtlsProtocol'
                     : proto === 'wireguard'
                       ? 'addWireguardProtocol'
+                      : proto === 'amneziawg'
+                        ? 'addAmneziawgProtocol'
             : proto === 'hysteria2'
               ? 'addHysteriaProtocol'
               : 'addAnytlsProtocol';
@@ -4064,7 +4093,7 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
       onClick: () => actions.onToggle(config),
       cls: isOn ? 'on' : '',
     },
-    ...(config.sharedInbound && proto !== 'wireguard'
+    ...(config.sharedInbound && proto !== 'wireguard' && proto !== 'amneziawg'
       ? [{ key: 'unshare', label: t('sharedUnshare'), icon: <Users size={15} />, onClick: () => actions.onUnshare(config) }]
       : []),
     ...(config.externalSubs?.length
@@ -5225,18 +5254,19 @@ function WireGuardIcon({ size = 18 }: { size?: number }) {
   );
 }
 
-function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
+function KernelSection({ kind, onChanged }: { kind: 'wireguard' | 'amneziawg'; onChanged: () => Promise<void> }) {
   const { t, lang, toast, copyText } = useUi();
-  const [view, setView] = useState<WireGuardView | null>(null);
-  const [port, setPort] = useState('51820');
-  const [subnet, setSubnet] = useState('10.66.0.0/24');
+  const isAwg = kind === 'amneziawg';
+  const [view, setView] = useState<(WireGuardView & Partial<AmneziaWgView>) | null>(null);
+  const [port, setPort] = useState(isAwg ? '51821' : '51820');
+  const [subnet, setSubnet] = useState(isAwg ? '10.67.0.0/24' : '10.66.0.0/24');
   const [dns, setDns] = useState('1.1.1.1, 1.0.0.1');
   const [mtu, setMtu] = useState('1420');
   const [currentPassword, setCurrentPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const apply = useCallback((next: WireGuardView) => {
+  const apply = useCallback((next: WireGuardView & Partial<AmneziaWgView>) => {
     setView(next);
     setPort(String(next.port));
     setSubnet(next.subnet);
@@ -5246,27 +5276,28 @@ function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      apply(await api.getWireGuard());
+      apply(isAwg ? await api.getAmneziaWg() : await api.getWireGuard());
       setError('');
     } catch (err) {
       setError(errorMessage(err, t));
     } finally {
       setBusy(false);
     }
-  }, [apply, t]);
+  }, [apply, t, isAwg]);
   useEffect(() => { void load(); }, [load]);
 
   const save = async () => {
     setBusy(true);
     try {
-      const next = await api.updateWireGuard({
+      const payload = {
         port: Number(port),
         subnet: subnet.trim(),
         dns: dns.split(/[,\n]/).map((x) => x.trim()).filter(Boolean),
         mtu: Number(mtu),
-      });
+      };
+      const next = isAwg ? await api.updateAmneziaWg(payload) : await api.updateWireGuard(payload);
       apply(next);
-      toast(t('wgSaved'));
+      toast(t(isAwg ? 'awgSaved' : 'wgSaved'));
       await onChanged();
     } catch (err) {
       toast(errorMessage(err, t), 'error');
@@ -5278,9 +5309,9 @@ function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
     if (!currentPassword) return toast(t('currentPassword'), 'error');
     setBusy(true);
     try {
-      apply(await api.rotateWireGuardKey(currentPassword));
+      apply(isAwg ? await api.rotateAmneziaWgKey(currentPassword) : await api.rotateWireGuardKey(currentPassword));
       setCurrentPassword('');
-      toast(t('wgRotated'));
+      toast(t(isAwg ? 'awgRotated' : 'wgRotated'));
       await onChanged();
     } catch (err) {
       toast(errorMessage(err, t), 'error');
@@ -5289,12 +5320,17 @@ function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
     }
   };
 
+  const obfuscation = isAwg ? view?.obfuscation : null;
+  const obfuscationText = obfuscation
+    ? `Jc=${obfuscation.jc} Jmin=${obfuscation.jmin} Jmax=${obfuscation.jmax} S1=${obfuscation.s1} S2=${obfuscation.s2} H1=${obfuscation.h1} H2=${obfuscation.h2} H3=${obfuscation.h3} H4=${obfuscation.h4}`
+    : '';
+
   return (
     <div className="flex flex-col gap-4 min-w-0">
       <section className="card page-head">
         <div className="min-w-0 flex-1">
-          <h1 className="flex items-center gap-2"><WireGuardIcon />{t('wgSectionTitle')}</h1>
-          <p className="subtitle">{t('wgSectionHint')}</p>
+          <h1 className="flex items-center gap-2"><WireGuardIcon />{t(isAwg ? 'awgSectionTitle' : 'wgSectionTitle')}</h1>
+          <p className="subtitle">{t(isAwg ? 'awgSectionHint' : 'wgSectionHint')}</p>
         </div>
         <button type="button" className="btn" onClick={() => void load()} disabled={busy}>
           <RefreshCw size={16} className={busy ? 'spin' : ''} />
@@ -5317,18 +5353,23 @@ function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
       {view && (
         <section className="card p-4 flex flex-col gap-4 min-w-0">
           <div className="flex flex-wrap gap-2">
-            <span className={`badge ${view.installed ? 'badge-green' : 'badge-red'}`}>{view.installed ? t('wgInstalled') : t('wgNotInstalled')}</span>
-            <span className={`badge ${view.interfaceUp ? 'badge-green' : 'badge-amber'}`}>{view.interfaceUp ? t('wgInterfaceUp') : t('wgInterfaceDown')}</span>
+            <span className={`badge ${view.installed ? 'badge-green' : 'badge-red'}`}>{view.installed ? t(isAwg ? 'awgInstalled' : 'wgInstalled') : t(isAwg ? 'awgNotInstalled' : 'wgNotInstalled')}</span>
+            {isAwg && (
+              <span className={`badge ${view.moduleLoaded ? 'badge-green' : 'badge-red'}`}>{view.moduleLoaded ? t('awgModuleLoaded') : t('awgModuleMissing')}</span>
+            )}
+            <span className={`badge ${view.interfaceUp ? 'badge-green' : 'badge-amber'}`}>{view.interfaceUp ? t(isAwg ? 'awgInterfaceUp' : 'wgInterfaceUp') : t(isAwg ? 'awgInterfaceDown' : 'wgInterfaceDown')}</span>
             <span className="badge badge-blue mono" dir="ltr">{view.interfaceName} · {view.serverAddress} · UDP {view.port}</span>
-            <span className="badge">{t('wgPeers')}: <span className="mono" dir="ltr">{formatNumber(view.activePeerCount, lang)}/{formatNumber(view.peerCount, lang)}</span></span>
+            <span className="badge">{t(isAwg ? 'awgPeers' : 'wgPeers')}: <span className="mono" dir="ltr">{formatNumber(view.activePeerCount, lang)}/{formatNumber(view.peerCount, lang)}</span></span>
           </div>
-          <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('protocolWireguardNote')} {t('wgCountingNote')}</p>
+          <p className="text-xs leading-6" style={{ color: isAwg ? 'var(--connecting)' : 'var(--muted)' }}>
+            {t(isAwg ? 'protocolAmneziawgNote' : 'protocolWireguardNote')} {t(isAwg ? 'awgCountingNote' : 'wgCountingNote')}
+          </p>
           <div className="grid sm:grid-cols-2 gap-3 min-w-0">
             <Field label={t('wgPort')}>
               <input className="input mono" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
             </Field>
             <Field label={t('wgSubnet')}>
-              <input className="input mono" dir="ltr" value={subnet} onChange={(e) => setSubnet(e.target.value)} placeholder="10.66.0.0/24" />
+              <input className="input mono" dir="ltr" value={subnet} onChange={(e) => setSubnet(e.target.value)} placeholder={isAwg ? '10.67.0.0/24' : '10.66.0.0/24'} />
             </Field>
             <Field label={t('wgDns')}>
               <input className="input mono" dir="ltr" value={dns} onChange={(e) => setDns(e.target.value)} placeholder="1.1.1.1, 1.0.0.1" />
@@ -5347,25 +5388,48 @@ function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
               </span>
             </Field>
           )}
+          {isAwg && (
+            <Field label={t('awgObfuscation')}>
+              {obfuscation ? (
+                <span className="flex gap-2 min-w-0">
+                  <input className="input mono text-xs min-w-0" dir="ltr" readOnly value={obfuscationText} />
+                  <button type="button" className="btn btn-sm" onClick={() => copyText(obfuscationText)}>
+                    <Copy size={15} />{t('copy')}
+                  </button>
+                </span>
+              ) : (
+                <span className="block text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('awgNoObfuscation')}</span>
+              )}
+              <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('awgObfuscationHint')}</span>
+            </Field>
+          )}
           <button type="button" className="btn btn-primary w-full" onClick={() => void save()} disabled={busy}>
             {busy && <Loader2 size={16} className="spin" />}
-            {t('wgSave')}
+            {t(isAwg ? 'awgSave' : 'wgSave')}
           </button>
           <div className="rounded-2xl p-3 flex flex-col gap-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
-            <p className="text-sm font-bold">{t('wgRotateKey')}</p>
-            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('wgRotateHint')}</p>
+            <p className="text-sm font-bold">{t(isAwg ? 'awgRotateKey' : 'wgRotateKey')}</p>
+            <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t(isAwg ? 'awgRotateHint' : 'wgRotateHint')}</p>
             <Field label={t('currentPassword')}>
               <input className="input mono" dir="ltr" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
             </Field>
             <button type="button" className="btn btn-danger w-full" onClick={() => void rotate()} disabled={busy || !currentPassword}>
               <KeyRound size={16} />
-              {t('wgRotateKey')}
+              {t(isAwg ? 'awgRotateKey' : 'wgRotateKey')}
             </button>
           </div>
         </section>
       )}
     </div>
   );
+}
+
+function WireGuardSection({ onChanged }: { onChanged: () => Promise<void> }) {
+  return <KernelSection kind="wireguard" onChanged={onChanged} />;
+}
+
+function AmneziaWgSection({ onChanged }: { onChanged: () => Promise<void> }) {
+  return <KernelSection kind="amneziawg" onChanged={onChanged} />;
 }
 
 function LiveLogsSection() {
@@ -5625,11 +5689,11 @@ function Dashboard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'wireguard' | 'amneziawg') => {
     setDrawerOpen(false);
     setNavSection(id);
-    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard') {
+    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'wireguard' || id === 'amneziawg') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -5645,7 +5709,7 @@ function Dashboard({
     ? status.panelVersion.startsWith('v')
       ? status.panelVersion
       : `v${status.panelVersion}`
-    : 'v1.2.11';
+    : 'v1.2.12';
   const isStandalone = status?.isStandalone ?? false;
 
   useEffect(() => {
@@ -5743,9 +5807,13 @@ function Dashboard({
 
   const actions: ConfigActions = {
     onCopyLink: (config) => {
-      if (config.protocol === 'wireguard') {
+      if (config.protocol === 'wireguard' || config.protocol === 'amneziawg') {
         void api.getSub(config.subToken)
-          .then((info) => copyText((info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || ''))
+          .then((info) => copyText(
+            config.protocol === 'amneziawg'
+              ? info.amneziawg?.conf || ''
+              : (info.links || []).find((l) => l.startsWith('wireguard://')) || info.link || '',
+          ))
           .catch((err) => toast(errorMessage(err, t), 'error'));
         return;
       }
@@ -5896,6 +5964,10 @@ function Dashboard({
           <span className="nav-icon"><WireGuardIcon /></span>
           {t('navWireguard')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'amneziawg' ? 'active' : ''}`} onClick={() => goSection('amneziawg')}>
+          <span className="nav-icon"><WireGuardIcon /></span>
+          {t('navAmneziawg')}
+        </button>
         <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'create' }); }}>
           <span className="nav-icon"><Plus size={18} /></span>
           {t('newConfig')}
@@ -6006,6 +6078,8 @@ function Dashboard({
           <OutboundsSection />
         ) : navSection === 'wireguard' ? (
           <WireGuardSection onChanged={onReload} />
+        ) : navSection === 'amneziawg' ? (
+          <AmneziaWgSection onChanged={onReload} />
         ) : (
           <>
         <section className="card page-head">
@@ -6578,7 +6652,7 @@ function SubPage({ token }: { token: string }) {
     return () => window.clearInterval(id);
   }, [load]);
 
-  const qrPayload = info?.wireguard?.conf || info?.link || '';
+  const qrPayload = info?.amneziawg?.conf || info?.wireguard?.conf || info?.link || '';
   useEffect(() => {
     if (!qrPayload) return;
     let alive = true;
@@ -6797,9 +6871,9 @@ function SubPage({ token }: { token: string }) {
                     <span className="block" style={{ color: 'var(--muted)' }}>
                       {info.members && info.members.length > 1
                         ? info.members
-                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : m.protocol === 'tuic' ? 'TUIC/UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS/TCP' : m.protocol === 'wireguard' ? 'WireGuard/UDP' : m.protocol === 'trojan' ? 'Trojan/TCP' : m.protocol === 'ss2022' ? 'SS2022/TCP+UDP' : 'AnyTLS/TCP'} :${m.port}`)
+                            .map((m) => `${m.protocol === 'hysteria2' ? 'Hysteria2/UDP' : m.protocol === 'ssh' ? 'SSH/TCP' : m.protocol === 'vless' ? 'VLESS Reality/TCP' : m.protocol === 'vless-ws' ? 'VLESS WS/TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC/TCP' : m.protocol === 'vmess' ? 'VMess/TCP' : m.protocol === 'tuic' ? 'TUIC/UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS/TCP' : m.protocol === 'wireguard' ? 'WireGuard/UDP' : m.protocol === 'amneziawg' ? 'AmneziaWG/UDP' : m.protocol === 'trojan' ? 'Trojan/TCP' : m.protocol === 'ss2022' ? 'SS2022/TCP+UDP' : 'AnyTLS/TCP'} :${m.port}`)
                             .join(' · ')
-                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : info.protocol === 'tuic' ? 'TUIC · UDP' : info.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : info.protocol === 'wireguard' ? 'WireGuard · UDP' : info.protocol === 'trojan' ? 'Trojan · TCP' : info.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :${info.port}`}
+                        : `${info.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : info.protocol === 'ssh' ? 'SSH · TCP' : info.protocol === 'vless' ? 'VLESS Reality · TCP' : info.protocol === 'vless-ws' ? 'VLESS WS · TCP' : info.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : info.protocol === 'vmess' ? 'VMess · TCP' : info.protocol === 'tuic' ? 'TUIC · UDP' : info.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : info.protocol === 'wireguard' ? 'WireGuard · UDP' : info.protocol === 'amneziawg' ? 'AmneziaWG · UDP' : info.protocol === 'trojan' ? 'Trojan · TCP' : info.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :${info.port}`}
                     </span>
                     {info.sni && !(info.members && info.members.length > 1) ? (
                       <span className="block" style={{ color: 'var(--muted)' }}>
@@ -6848,11 +6922,11 @@ function SubPage({ token }: { token: string }) {
                       style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}
                     >
                       <span className="font-bold mono" dir="ltr">
-                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : m.protocol === 'tuic' ? 'TUIC · UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : m.protocol === 'wireguard' ? 'WireGuard · UDP' : m.protocol === 'trojan' ? 'Trojan · TCP' : m.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :{m.port}
+                        {m.protocol === 'hysteria2' ? 'Hysteria2 · UDP' : m.protocol === 'ssh' ? 'SSH · TCP' : m.protocol === 'vless' ? 'VLESS Reality · TCP' : m.protocol === 'vless-ws' ? 'VLESS WS · TCP' : m.protocol === 'vless-grpc' ? 'VLESS gRPC · TCP' : m.protocol === 'vmess' ? 'VMess · TCP' : m.protocol === 'tuic' ? 'TUIC · UDP' : m.protocol === 'shadowtls' ? 'ShadowTLS · TCP' : m.protocol === 'wireguard' ? 'WireGuard · UDP' : m.protocol === 'amneziawg' ? 'AmneziaWG · UDP' : m.protocol === 'trojan' ? 'Trojan · TCP' : m.protocol === 'ss2022' ? 'SS2022 · TCP+UDP' : 'AnyTLS · TCP'} :{m.port}
                       </span>
                       <span className="text-xs" style={{ color: 'var(--muted)' }}>
                         {formatBytes(m.trafficUsedBytes)}
-                        {m.wgAddress ? ` · ${m.wgAddress}` : ''}
+                        {m.wgAddress ? ` · ${m.wgAddress}` : ''}{m.awgAddress ? ` · ${m.awgAddress}` : ''}
                         {m.certMode ? ` · ${m.certMode === 'pinSHA256' ? t('certPin') : t('certDomain')}` : ''}
                       </span>
                       <span className={`badge ${m.status === 'active' ? 'badge-green' : 'badge-red'}`} style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -6891,6 +6965,21 @@ function SubPage({ token }: { token: string }) {
                 <button type="button" className="btn w-full" onClick={() => copyText(info.wireguard?.conf || '')}>
                   <Copy size={16} />
                   WireGuard .conf
+                </button>
+              </>
+            )}
+            {info.amneziawg?.conf && (
+              <>
+                <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
+                  {t('awgQrNote')} {t('awgCountingNote')}{info.amneziawg.address ? ` · ${info.amneziawg.address}` : ''}
+                </p>
+                <a className="btn w-full" href={`${window.location.origin}/api/sub/${token}?format=amneziawg-conf`} download>
+                  <Download size={16} />
+                  {t('awgConfDownload')}
+                </a>
+                <button type="button" className="btn w-full" onClick={() => copyText(info.amneziawg?.conf || '')}>
+                  <Copy size={16} />
+                  AmneziaWG .conf
                 </button>
               </>
             )}

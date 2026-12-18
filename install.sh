@@ -249,6 +249,45 @@ modprobe wireguard >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Kernel WireGua
 if command -v wg >/dev/null 2>&1; then
     echo -e "${GREEN}WireGuard tools installed: $(wg --version 2>/dev/null | head -n 1)${NC}"
 fi
+# AmneziaWG engine (1.2.12, interface tipawg0): best-effort install of
+# amneziawg-tools + the kernel module from the OFFICIAL Amnezia PPA
+# (ppa:amnezia/ppa) on Ubuntu. Every step is non-fatal: when the PPA,
+# DKMS build or module load fails, the panel still installs and starts,
+# and its diagnostics report honestly that awg/the module is missing.
+# No interface or NAT rule is created here.
+AWG_OK=false
+if command -v awg >/dev/null 2>&1 && modprobe amneziawg >/dev/null 2>&1; then
+    AWG_OK=true
+else
+    OS_ID=""
+    if [ -r /etc/os-release ]; then
+        OS_ID="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
+    fi
+    if [ "$OS_ID" = "ubuntu" ]; then
+        echo -e "${CYAN}Installing AmneziaWG (official PPA ppa:amnezia/ppa, best effort)...${NC}"
+        if ! command -v add-apt-repository >/dev/null 2>&1; then
+            apt-get install -y -q software-properties-common || true
+        fi
+        if command -v add-apt-repository >/dev/null 2>&1; then
+            add-apt-repository -y ppa:amnezia/ppa >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Could not add ppa:amnezia/ppa; AmneziaWG tools/module will be missing until installed manually.${NC}"
+            apt-get update -y -q || true
+            apt-get install -y -q "linux-headers-$(uname -r)" || true
+            apt-get install -y -q amneziawg-tools amneziawg-dkms || echo -e "${YELLOW}[Warning] amneziawg-tools/amneziawg-dkms install failed (PPA/DKMS/headers); the panel will still start and report AmneziaWG as not installed.${NC}"
+        else
+            echo -e "${YELLOW}[Warning] add-apt-repository unavailable; skipping AmneziaWG install. The panel will report it honestly.${NC}"
+        fi
+    else
+        echo -e "${YELLOW}[Warning] AmneziaWG auto-install only supports Ubuntu (official PPA ppa:amnezia/ppa); detected '${OS_ID:-unknown}'. Install amneziawg-tools + the amneziawg kernel module manually if you want the AmneziaWG engine.${NC}"
+    fi
+    if command -v awg >/dev/null 2>&1 && modprobe amneziawg >/dev/null 2>&1; then
+        AWG_OK=true
+    fi
+fi
+if [ "$AWG_OK" = "true" ]; then
+    echo -e "${GREEN}AmneziaWG ready: $(awg --version 2>/dev/null | head -n 1), kernel module loaded.${NC}"
+else
+    echo -e "${YELLOW}[Warning] AmneziaWG is NOT ready (awg tool and/or amneziawg kernel module missing). The panel starts normally; AmneziaWG users cannot connect until the tools + module are installed (Ubuntu: ppa:amnezia/ppa) and the UDP port is open in the provider firewall. The panel diagnostics report this honestly.${NC}"
+fi
 
 echo -e "${CYAN}Step 2/5: Installing Node.js (v20 LTS)...${NC}"
 if ! command -v node &> /dev/null || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 18 ]; then

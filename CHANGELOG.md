@@ -1,5 +1,31 @@
 # Changelog — تغییرات
 
+## 1.2.12 — 2026-12-18
+
+- **AmneziaWG engine**: obfuscated WireGuard on its own shared kernel
+  interface `tipawg0` (type `amneziawg`, managed with `awg`), mirroring
+  the 1.2.7 WireGuard pattern — separate settings (`AppData.amneziawg`,
+  default UDP 51821, subnet `10.67.0.0/24`, DNS/MTU), per-user peer with
+  its own keys and tunnel IP, exact per-peer kernel counting so personal
+  cap/expiry/disable/delete apply, peer isolation + direct NAT egress,
+  and an inert migration (no key, parameters or interface until the
+  first AmneziaWG user). Obfuscation parameters `jc/jmin/jmax/s1/s2/
+  h1-h4` are generated randomly and validly with the server key (unique
+  large H values, `148+s1 != 92+s2`) and ride the server `[Interface]`,
+  the client `.conf`/QR and the unified TipClient subscription as an
+  `awg` endpoint with string parameter values. There is no standard
+  AmneziaWG share link, so the direct format honestly serves the
+  `.conf`; Clash does not support AmneziaWG and omits it instead of
+  faking a WireGuard proxy. Honestly: AmneziaWG is UDP and may be
+  restricted on Iranian networks, and the UDP port must be open in the
+  provider firewall. `install.sh` best-effort installs
+  `amneziawg-tools` + the kernel module from the official Amnezia PPA
+  (`ppa:amnezia/ppa`) on Ubuntu and never blocks the panel when that
+  fails; diagnostics report `tipawg0` status and missing tool/module
+  without secrets. Local unit tests, isolated stub smoke and mobile
+  screenshots pass; real server/phone/Iran-network testing is still
+  pending.
+
 ## 1.2.11 — 2026-12-18
 
 - **Compact profile cards**: the configs page no longer shows a big

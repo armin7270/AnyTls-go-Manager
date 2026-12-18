@@ -1,11 +1,11 @@
 # TipsTopNetwork TipUI
 
-پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 و WireGuard زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 و WireGuard و AmneziaWG زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
 Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, ShadowTLS, SSH,
-Hysteria2 and WireGuard under one user profile and one subscription. The AnyTLS core
+Hysteria2, WireGuard and AmneziaWG under one user profile and one subscription. The AnyTLS core
 is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
@@ -336,6 +336,47 @@ accept-routes and advertised routes; sing-box engines only, each
 inbound joins the tailnet as its own device, and `100.64.0.0/10` is
 routed to the endpoint automatically.
 
+## AmneziaWG (از 1.2.12)
+
+- **AmneziaWG کرنلی:** نسخه مبهم‌سازی‌شده WireGuard روی اینترفیس مشترک
+  جدا `tipawg0` با ابزار `awg`؛ هر کاربر peer جدا با کلید و IP داخلی
+  اختصاصی خودش (پیش‌فرض پورت UDP ‏51821 و زیرشبکه `10.67.0.0/24`،
+  قابل تنظیم در بخش AmneziaWG پنل همراه DNS و MTU و چرخش کلید سرور و
+  پارامترها با رمز فعلی). پارامترهای مبهم‌سازی `Jc/Jmin/Jmax/S1/S2/
+  H1-H4` هنگام ساخت کلید سرور تصادفی و معتبر تولید می‌شوند. زیر همان
+  پروفایل و اشتراک واحد کاربر است: در اشتراک TipClient به‌صورت
+  endpoint نوع `awg` می‌نشیند و فایل `.conf` و QR همان متن `.conf` را
+  دارد؛ لینک مستقیم استانداردی برای AmneziaWG نیست و Clash هم آن را
+  پشتیبانی نمی‌کند (در خروجی Clash حذف می‌شود، پروکسی جعلی ساخته
+  نمی‌شود). شمارش ترافیک دقیق per-peer از کرنل است، پس سقف حجم و
+  انقضا و غیرفعال‌کردن شخصی اعمال می‌شود. صادقانه: این موتور روی UDP
+  است و ممکن است روی اینترنت ایران محدود باشد؛ **پورت UDP باید در
+  فایروال ارائه‌دهنده باز باشد.** نصب‌کننده روی اوبونتو به‌صورت
+  غیرکشنده `amneziawg-tools` و ماژول کرنلی را از PPA رسمی
+  `ppa:amnezia/ppa` نصب می‌کند؛ اگر نشد پنل بالا می‌آید و گزارش
+  تشخیصی نبود ابزار/ماژول را صادقانه نشان می‌دهد. تا ساخت اولین کاربر
+  AmneziaWG هیچ کلید/پارامتر/اینترفیسی ساخته نمی‌شود. تست واقعی
+  سرور/گوشی هنوز انجام نشده است.
+
+**AmneziaWG (since 1.2.12):** obfuscated WireGuard on its own shared
+kernel interface `tipawg0` (managed with `awg`); each user is a
+separate peer with their own keys and tunnel IP (default UDP 51821,
+`10.67.0.0/24`; port/subnet/DNS/MTU and key+parameter rotation live in
+the panel's AmneziaWG section). Obfuscation parameters
+`Jc/Jmin/Jmax/S1/S2/H1-H4` are generated randomly and validly with the
+server key. It sits in the same unified profile/subscription as an
+`awg` endpoint in the TipClient subscription, plus a `.conf` download
+and QR of the same `.conf` text; there is no standard AmneziaWG share
+link and Clash does not support it (omitted there, never faked).
+Traffic counting is exact per peer from the kernel, so personal
+cap/expiry/disable apply. Honestly: this engine is UDP and may be
+restricted on Iranian networks — **open the UDP port in the provider
+firewall**. The installer best-effort installs `amneziawg-tools` + the
+kernel module from the official `ppa:amnezia/ppa` on Ubuntu; on failure
+the panel still starts and diagnostics report the missing tool/module
+honestly. No key/parameters/interface exist until the first AmneziaWG
+user. Real server/phone testing is still pending.
+
 ## API توکنی — Token API (از 1.2.6)
 
 برای ربات تلگرام یا پنل فروش: در **تنظیمات ← API و توکن دسترسی** توکن
@@ -481,9 +522,13 @@ Environment: `DATA_DIR`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 تغییرات هر نسخه در [CHANGELOG.md](CHANGELOG.md) آمده است.
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
+## نسخه 1.2.12
+
+موتور AmneziaWG روی اینترفیس کرنلی مشترک `tipawg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، پارامترهای مبهم‌سازی تصادفی معتبر، endpoint نوع `awg` در اشتراک واحد TipClient و `.conf`/QR؛ UDP و ممکن است روی اینترنت ایران محدود باشد و پورت UDP باید در فایروال ارائه‌دهنده باز باشد؛ نصب غیرکشنده ابزار و ماژول از PPA رسمی amnezia روی اوبونتو). محلی تست شده؛ تست واقعی سرور/گوشی مانده است.
+
 ## نسخه 1.2.7
 
-WireGuard کرنلی روی اینترفیس مشترک `tipwg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، لینک/فایل/QR و endpoint در اشتراک واحد TipClient) و outbound اختیاری Tailscale روی sing-box با auth key ماسک‌شده، hostname/Headscale/exit node. با این نسخه نقشه s-ui تمام شد؛ AmneziaWG قدم جدا و آینده است.
+WireGuard کرنلی روی اینترفیس مشترک `tipwg0` (peer و IP داخلی جدا هر کاربر، شمارش دقیق per-peer، سقف/انقضای شخصی، لینک/فایل/QR و endpoint در اشتراک واحد TipClient) و outbound اختیاری Tailscale روی sing-box با auth key ماسک‌شده، hostname/Headscale/exit node. با این نسخه نقشه s-ui تمام شد.
 
 ## نسخه 1.2.6
 

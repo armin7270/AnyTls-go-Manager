@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard' | 'amneziawg';
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';
@@ -95,7 +95,7 @@ export interface RoutingRule {
 export interface OutboundEngineSupport {
   protocol: ConfigProtocol;
   shared: boolean;
-  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel';
+  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel' | 'amneziawg-kernel';
   chain: boolean;
   warp: boolean;
   tailscale: boolean;
@@ -198,6 +198,9 @@ export interface AnyTlsConfig {
   wgPublicKey?: string;
   wgAddress?: string;
   wgLastHandshakeAt?: string | null;
+  awgPublicKey?: string;
+  awgAddress?: string;
+  awgLastHandshakeAt?: string | null;
   userGroup?: string;
   expireOnFirstUse?: boolean;
   firstUsedAt?: string | null;
@@ -251,6 +254,25 @@ export interface WireGuardView {
   countingNote?: string;
   restarted?: boolean;
   readdressed?: number;
+}
+
+/** AmneziaWG obfuscation parameters (1.2.12); not secret, clients need them. */
+export interface AmneziaObfuscation {
+  jc: number;
+  jmin: number;
+  jmax: number;
+  s1: number;
+  s2: number;
+  h1: number;
+  h2: number;
+  h3: number;
+  h4: number;
+}
+
+/** AmneziaWG server view (1.2.12); server private key never leaves. */
+export interface AmneziaWgView extends WireGuardView {
+  obfuscation: AmneziaObfuscation | null;
+  moduleLoaded?: boolean;
 }
 
 export interface SslState {
@@ -311,6 +333,8 @@ export interface ConfigsResponse {
   singboxInstalled?: boolean;
   wireguardInstalled?: boolean;
   wireguard?: WireGuardView;
+  amneziawgInstalled?: boolean;
+  amneziawg?: AmneziaWgView;
   onlineCount?: number;
   protocolStats?: Array<{protocol:string;configs:number;online:number;usedBytes:number}>;
 }
@@ -338,6 +362,7 @@ export interface ConfigPayload {
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
   wgAddress?: string;
+  awgAddress?: string;
   userGroup?: string;
   expireOnFirstUse?: boolean;
   trafficResetDays?: number;
@@ -438,6 +463,8 @@ export interface ServerStatus {
   singboxInstalled?: boolean;
   wireguardInstalled?: boolean;
   wireguard?: WireGuardView;
+  amneziawgInstalled?: boolean;
+  amneziawg?: AmneziaWgView;
   hysteriaVersion?: string;
   xrayVersion?: string;
   singboxVersion?: string;
@@ -556,6 +583,7 @@ export interface SubInfo {
     tlsSource?: TlsSource;
     tuicCongestion?: TuicCongestion;
     wgAddress?: string;
+    awgAddress?: string;
   }>;
   sharedInbound?: {
     memberCount: number;
@@ -564,6 +592,12 @@ export interface SubInfo {
     note: string;
   } | null;
   wireguard?: {
+    address: string | null;
+    port: number;
+    conf: string | null;
+    confUrl: string;
+  } | null;
+  amneziawg?: {
     address: string | null;
     port: number;
     conf: string | null;

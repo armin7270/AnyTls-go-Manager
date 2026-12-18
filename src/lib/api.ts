@@ -31,6 +31,7 @@ import type {
   CreateApiTokenResponse,
   ApiTokenScope,
   WireGuardView,
+  AmneziaWgView,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -327,6 +328,24 @@ export const api = {
 
   async rotateWireGuardKey(currentPassword: string): Promise<WireGuardView> {
     return apiRequest<WireGuardView>('/api/wireguard/rotate-key', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword }),
+    });
+  },
+
+  async getAmneziaWg(): Promise<AmneziaWgView> {
+    return apiRequest<AmneziaWgView>('/api/amneziawg');
+  },
+
+  async updateAmneziaWg(payload: { port: number; subnet: string; dns: string[]; mtu: number }): Promise<AmneziaWgView> {
+    return apiRequest<AmneziaWgView>('/api/amneziawg', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async rotateAmneziaWgKey(currentPassword: string): Promise<AmneziaWgView> {
+    return apiRequest<AmneziaWgView>('/api/amneziawg/rotate-key', {
       method: 'POST',
       body: JSON.stringify({ currentPassword }),
     });
