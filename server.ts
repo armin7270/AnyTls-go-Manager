@@ -168,6 +168,7 @@ import {
   isLocationOutboundType,
   ALL_CONFIG_PROTOCOLS,
   supportsLocationEgress,
+  isImpossibleLocationTwin,
   locationOutboundLabel,
   DIRECT_OUTBOUND_ID,
   validateExternalSubUrl,
@@ -616,6 +617,25 @@ function normalizeData(data: AppData): boolean {
         }
       }
     }
+  }
+
+  // 1.2.28 migration: TUIC/Hysteria2 location twins can never work
+  // through TCP-only Tor/Psiphon SOCKS exits (their UDP payload dies
+  // at the SOCKS hop; live entries were dead). Remove only those
+  // twins; direct entries, ports and credentials are untouched.
+  if (!Array.isArray(d.migrations)) d.migrations = [];
+  if (!d.migrations.includes('1.2.28-udp-location-twins')) {
+    const before = (d.configs as StoredConfig[]).length;
+    d.configs = (d.configs as StoredConfig[]).filter(
+      (cfg) => !isImpossibleLocationTwin(cfg.protocol, cfg.locationTwin),
+    );
+    const removed = before - d.configs.length;
+    if (removed > 0) {
+      addAudit(data, 'config.udp-location-twins-removed', `${removed} TUIC/Hysteria2 location twin(s) removed (TCP-only exits cannot carry UDP)`);
+      console.warn(`[Panel] Migration 1.2.28: removed ${removed} TUIC/Hysteria2 location twin(s); refresh subscriptions in TipPro.`);
+    }
+    d.migrations.push('1.2.28-udp-location-twins');
+    changed = true;
   }
 
   // One-time 1.0.2 migration: configs saved with insecure=false (the old UI
@@ -8015,6 +8035,10 @@ async function startServer() {
       awgDns: amneziaWgSettings().dns,
       awgMtu: amneziaWgSettings().mtu,
       awgObfuscation: amneziaWgSettings().obfuscation,
+      // 1.2.28: WG/AWG peer endpoint as public IPv4 literal; a domain
+      // peer address in a sing-box endpoint is not resolved by TipPro.
+      kernelEndpointHost:
+        cachedServerIp && cachedServerIp !== '127.0.0.1' ? cachedServerIp : undefined,
       certDomain: tls ? tls.certDomain : undefined,
       };
     };
@@ -8490,6 +8514,20 @@ async function startServer() {
         providerCheckRequired: true as const,
       };
     };
+    // Fresh kernel counters so WG/AWG peer verdicts are current.
+    await Promise.all([
+      syncKernelTraffic('wireguard').catch(() => false),
+      syncKernelTraffic('amneziawg').catch(() => false),
+    ]);
+    const kernelPeers = (kind: KernelProtocol) =>
+      appData.configs
+        .filter((c) => normalizeProtocol(c.protocol) === kind)
+        .map((c) => ({
+          remark: c.remark,
+          lastHandshakeAt: peerGet(c, kind, 'LastHandshakeAt') || null,
+          rxBytes: peerGet(c, kind, 'LastRxBytes') ?? null,
+          txBytes: peerGet(c, kind, 'LastTxBytes') ?? null,
+        }));
     const recentErrors = liveLogs
       .filter((e) => e.level === 'warn' || e.level === 'error')
       .slice(-20)
@@ -8550,6 +8588,7 @@ async function startServer() {
         subnet: wireGuardSettings().subnet,
         peerCount: buildWireGuardView(appData.wireguard, appData.configs).peerCount,
         activePeerCount: buildWireGuardView(appData.wireguard, appData.configs).activePeerCount,
+        peers: kernelPeers('wireguard'),
       },
       amneziawg: {
         installed: Boolean(getAmneziaWgBinaryPath()),
@@ -8562,6 +8601,7 @@ async function startServer() {
         peerCount: buildAmneziaWgView(appData.amneziawg, appData.configs).peerCount,
         activePeerCount: buildAmneziaWgView(appData.amneziawg, appData.configs).activePeerCount,
         hasObfuscation: Boolean(amneziaWgSettings().obfuscation),
+        peers: kernelPeers('amneziawg'),
       },
       tailscaleOutbounds: normalizeOutboundSettings(appData.outboundSettings).outbounds
         .filter((o) => o.type === 'tailscale')

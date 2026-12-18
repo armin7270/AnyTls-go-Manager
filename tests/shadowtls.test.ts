@@ -16,7 +16,7 @@ const params: LinkParams = {
 };
 
 test('1.2.2 shadowtls identity and input', () => {
-  assert.equal(PANEL_VERSION, '1.2.27');
+  assert.equal(PANEL_VERSION, '1.2.28');
   assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
   assert.equal(isSingBoxProtocol('shadowtls'), true);
   assert.equal(isUdpProtocol('shadowtls'), false);
@@ -72,7 +72,7 @@ test('1.2.2 shadowtls nft counters and redaction', () => {
   assert.ok(!redactLogText(generateShadowTlsLink(params), [params.password, INNER]).includes('outer-pass-123'));
 });
 
-test('1.2.25 shadowtls inner multiplex on server and client pair', () => {
+test('shadowtls inner accepts mux on server, client pair is plain (1.2.28)', () => {
   const cfg: any = buildSingBoxServerConfig({
     protocol: 'shadowtls', port: 20800, password: params.password,
     shadowtlsInnerKey: INNER, shadowtlsInnerPort: 30800, handshakeServer: 'www.microsoft.com',
@@ -82,8 +82,11 @@ test('1.2.25 shadowtls inner multiplex on server and client pair', () => {
   // traffic verified direct + location detour).
   assert.equal(cfg.inbounds[1].multiplex.enabled, true);
   const outs: any[] = singBoxOutbounds(params, { tagBase: 'u · ShadowTLS', includeDirect: false, hiddify: true });
-  assert.equal(outs[0].multiplex.enabled, true);
-  assert.equal(outs[0].multiplex.protocol, 'h2mux');
+  // 1.2.28: client pair is plain (mux over location exits timed out
+  // live); no network:'tcp' so UDP relay/DNS can pass.
+  assert.equal(outs[0].multiplex, undefined);
+  assert.equal(outs[0].network, undefined);
+  assert.deepEqual(cfg.inbounds[1].network, ['tcp', 'udp']);
 });
 
 test('1.2.25 shadowtls inner port never collides with public or inner ports', () => {

@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.27';
+export const PANEL_VERSION = '1.2.28';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -3874,10 +3874,25 @@ export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
   'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg',
 ];
-/** Protocols whose engine can egress via Tor/Psiphon (location twin). */
+/** Protocols that get a Tor/Psiphon location twin (1.2.28).
+ *  UDP-native transports (TUIC, Hysteria2) are excluded: the location
+ *  sidecars are TCP-only SOCKS, so a twin can never carry the UDP
+ *  payload those protocols exist for (native UDP relay / QUIC datagrams
+ *  die at the SOCKS hop) and on the live server every TUIC twin was a
+ *  dead entry. They stay direct-only; TCP-carrying protocols keep
+ *  their location twins. */
 export function supportsLocationEgress(protocol: unknown): boolean {
-  const s = outboundEngineSupport(protocol, false);
+  const p = normalizeProtocol(protocol);
+  if (p === 'tuic' || p === 'hysteria2') return false;
+  const s = outboundEngineSupport(p, false);
   return s.tor && s.psiphon;
+}
+
+/** Location twins that must be migrated away (1.2.28): UDP-native
+ *  protocols whose twin can never work through a TCP-only exit. */
+export function isImpossibleLocationTwin(protocol: unknown, locationTwin: unknown): boolean {
+  const p = normalizeProtocol(protocol);
+  return locationTwin === true && (p === 'tuic' || p === 'hysteria2');
 }
 /** Entry label for a location outbound, e.g. 'Tor DE' / 'Psiphon US'. */
 export function locationOutboundLabel(o: Pick<OutboundDef, 'type' | 'country' | 'name'>): string {
@@ -4115,6 +4130,15 @@ export function buildSingBoxOutboundParts(
     }
   }
   routeRules.push({ ip_is_private: true, action: 'reject' });
+  // 1.2.28: location exits are TCP-only SOCKS; UDP arriving on a
+  // location-default inbound (client DNS/QUIC relay) used to die with
+  // "UDP is not supported by outbound" and sites never opened. UDP
+  // falls back to direct server egress (stated in the UI); TCP keeps
+  // the location exit. Private destinations stay rejected above.
+  const defaultDef = eff.list.find((o) => o.id === eff.defaultId);
+  if (defaultDef && isLocationOutboundType(defaultDef.type)) {
+    routeRules.push({ network: 'udp', outbound: 'direct' });
+  }
   return {
     outbounds,
     ...(endpoints.length ? { endpoints } : {}),
@@ -4194,6 +4218,12 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
     }
   }
   rules.push({ type: 'field', ip: ['geoip:private'], outboundTag: 'block' });
+  // 1.2.28: same location UDP fallback as sing-box (Tor/Psiphon are
+  // TCP-only; client UDP/DNS relay egresses direct from the server).
+  const defaultDef = eff.list.find((o) => o.id === eff.defaultId);
+  if (defaultDef && isLocationOutboundType(defaultDef.type)) {
+    rules.push({ type: 'field', network: 'udp', outboundTag: 'direct' });
+  }
   return { outbounds: ordered, routing: { domainStrategy: 'IPIfNonMatch', rules } };
 }
 
@@ -5858,6 +5888,13 @@ export interface LinkParams {
   awgDns?: string[];
   awgMtu?: number;
   awgObfuscation?: AmneziaObfuscation;
+  /** Server public IPv4 literal (1.2.28) for WG/AWG peer endpoints
+   *  and the TUIC outbound server. TipPro resolves peer/server domains
+   *  at runtime through plain direct DNS (1.1.1.1/8.8.8.8) before any
+   *  tunnel exists; on filtered paths that lookup can fail and the
+   *  handshake never leaves the phone. The literal removes DNS from
+   *  the handshake path (TUIC keeps its TLS server_name). */
+  kernelEndpointHost?: string;
   /** Extra addresses for the same config (1.2.4); expanded by
    *  expandLinkParamsHosts into one entry per address. */
   extraHosts?: string[];
@@ -5881,6 +5918,13 @@ export function expandLinkParamsHosts(list: LinkParams[]): LinkParams[] {
     }
   }
   return out;
+}
+
+/** Endpoint host for kernel WG/AWG entries (1.2.28): public IPv4
+ *  literal when the panel knows it, else the link host. */
+export function kernelEndpointHost(params: LinkParams): string {
+  const ip = (params.kernelEndpointHost || '').trim();
+  return ip && isValidIpv4(ip) ? ip : params.host;
 }
 
 /**
@@ -6236,10 +6280,27 @@ export function buildSingBoxServerConfig(opts: {
     : [{ name: 'user', password: opts.password, uuid: opts.uuid }];
   if (opts.protocol === 'shadowtls') {
     const innerPort = opts.shadowtlsInnerPort || 0;
+    const handshakeServer = opts.handshakeServer || DEFAULT_REALITY_SNI;
+    const parts = buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot });
+    // 1.2.28: the ShadowTLS handshake dial to the SNI host is routed
+    // like inbound traffic; on a location inbound it egressed via
+    // Tor/Psiphon and the handshake reset (live: ShadowTLS location
+    // dead, direct fine). The handshake is server infrastructure, not
+    // user traffic: always dial it direct. User traffic to that one
+    // SNI domain on this inbound also goes direct — stated tradeoff.
+    const route = parts.route as { rules?: Array<Record<string, unknown>>; final?: string };
+    if (route.final && route.final !== 'direct') {
+      const rules = route.rules || [];
+      const privIdx = rules.findIndex((r) => r.ip_is_private === true && r.action === 'reject');
+      const handshakeRule = { domain: [handshakeServer], outbound: 'direct' };
+      route.rules = privIdx >= 0
+        ? [...rules.slice(0, privIdx), handshakeRule, ...rules.slice(privIdx)]
+        : [...rules, handshakeRule];
+    }
     return { log:{level:'warn',timestamp:true}, inbounds:[
-      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, tcp_fast_open:true, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:opts.handshakeServer||DEFAULT_REALITY_SNI, server_port:443}, detour:'shadowtls-ss-in' },
-      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'', multiplex:{enabled:true} },
-    ], ...buildSingBoxOutboundParts(opts.outboundSettings, { tailscaleStateRoot: opts.tailscaleStateRoot }) };
+      { type:'shadowtls', tag:'shadowtls-in', listen:'::', listen_port:opts.port, tcp_fast_open:true, version:3, strict_mode:true, users:users.map((u) => ({ name: u.name, password: u.password })), handshake:{server:handshakeServer, server_port:443}, detour:'shadowtls-ss-in' },
+      { type:'shadowsocks', tag:'shadowtls-ss-in', listen:'127.0.0.1', listen_port:innerPort, network:['tcp','udp'], method:SHADOWTLS_INNER_METHOD, password:opts.shadowtlsInnerKey||'', multiplex:{enabled:true} },
+    ], ...parts };
   }
   // NOTE (1.2.8): sing-box TUIC *inbound* has no `network` field
   // (that is outbound-only); emitting it made the real server die
@@ -6336,6 +6397,7 @@ export function buildConsolidatedSingBoxServerConfig(
   const sniffRules: Array<Record<string, unknown>> = [];
   const globalRules: Array<Record<string, unknown>> = [];
   const privateRejectRules: Array<Record<string, unknown>> = [];
+  const handshakeRules: Array<Record<string, unknown>> = [];
   const defaultRules: Array<Record<string, unknown>> = [];
   for (const entry of entries) {
     const { key, ...opts } = entry;
@@ -6363,9 +6425,18 @@ export function buildConsolidatedSingBoxServerConfig(
       if (!endpointsByTag.has(String(e.tag))) endpointsByTag.set(String(e.tag), e);
     }
     let hadPrivateReject = false;
+    let udpDirectFallback = false;
+    const handshakeDomains: string[] = [];
     for (const rule of built.route?.rules || []) {
       if (rule.action === 'sniff') sniffRules.push(rule);
       else if (rule.ip_is_private === true && rule.action === 'reject') hadPrivateReject = true;
+      // 1.2.28 location UDP fallback: scope it to this inbound, never
+      // global (a WARP-default inbound must keep its UDP).
+      else if (rule.network === 'udp' && rule.outbound === 'direct' && Object.keys(rule).length === 2) udpDirectFallback = true;
+      // 1.2.28 ShadowTLS handshake-direct: inbound-scoped too.
+      else if (Array.isArray(rule.domain) && rule.outbound === 'direct' && Object.keys(rule).length === 2) {
+        handshakeDomains.push(...(rule.domain as string[]));
+      }
       else globalRules.push(rule);
     }
     // Private-destination reject only where the per-instance config
@@ -6375,6 +6446,10 @@ export function buildConsolidatedSingBoxServerConfig(
       privateRejectRules.push({ inbound: tags, ip_is_private: true, action: 'reject' });
     }
     const defaultTag = built.route?.final || 'direct';
+    if (handshakeDomains.length) {
+      handshakeRules.push({ inbound: tags, domain: handshakeDomains, outbound: 'direct' });
+    }
+    if (udpDirectFallback) defaultRules.push({ inbound: tags, network: 'udp', outbound: 'direct' });
     defaultRules.push({ inbound: tags, outbound: defaultTag });
   }
   if (!outboundsByTag.has('direct')) {
@@ -6390,6 +6465,7 @@ export function buildConsolidatedSingBoxServerConfig(
       rules: [
         ...dedupeJson(sniffRules),
         ...dedupeJson(globalRules),
+        ...handshakeRules,
         ...privateRejectRules,
         ...defaultRules,
       ],
@@ -6417,13 +6493,22 @@ export function buildConsolidatedXrayServerConfig(
     for (const o of built.outbounds || []) {
       if (!outboundsByTag.has(String(o.tag))) outboundsByTag.set(String(o.tag), o);
     }
+    let udpDirectFallback = false;
     for (const rule of built.routing?.rules || []) {
       // The private-IP block is re-added once, after global rules and
       // before per-inbound defaults, matching per-instance order.
       if (rule.outboundTag === 'block') continue;
+      // 1.2.28 location UDP fallback: inbound-scoped, never global.
+      if (rule.network === 'udp' && rule.outboundTag === 'direct' && !rule.domain && !rule.ip && !rule.protocol) {
+        udpDirectFallback = true;
+        continue;
+      }
       globalRules.push(rule);
     }
     const defaultTag = outboundTag(effectiveOutbounds(opts.outboundSettings, 'xray').defaultId);
+    if (udpDirectFallback) {
+      defaultRules.push({ type: 'field', inboundTag: [key], network: 'udp', outboundTag: 'direct' });
+    }
     defaultRules.push({ type: 'field', inboundTag: [key], outboundTag: defaultTag });
   }
   const direct = outboundsByTag.get('direct') || {
@@ -6466,7 +6551,7 @@ export function generateWireGuardLink(params: LinkParams): string {
   query.set('mtu', String(params.wgMtu || WG_DEFAULT_MTU));
   query.set('persistentkeepalive', String(WG_KEEPALIVE_SEC));
   return (
-    `wireguard://${encodeURIComponent(params.wgPrivateKey || '')}@${hostForUrl(params.host)}:${params.port}` +
+    `wireguard://${encodeURIComponent(params.wgPrivateKey || '')}@${hostForUrl(kernelEndpointHost(params))}:${params.port}` +
     `?${query.toString()}#${encodeURIComponent(params.remark)}`
   );
 }
@@ -6474,7 +6559,8 @@ export function generateWireGuardLink(params: LinkParams): string {
 /** Standard WireGuard client .conf (also the QR payload: the official
  *  WireGuard apps import exactly this text from a QR code). */
 export function generateWireGuardClientConfig(params: LinkParams): string {
-  const endpoint = isValidIpv6(params.host) ? `[${params.host}]:${params.port}` : `${params.host}:${params.port}`;
+  const epHost = kernelEndpointHost(params);
+  const endpoint = isValidIpv6(epHost) ? `[${epHost}]:${params.port}` : `${epHost}:${params.port}`;
   const lines = [
     `# ${params.remark.replace(/[\r\n]/g, ' ').slice(0, 64)} — TipUI WireGuard`,
     '[Interface]',
@@ -6503,7 +6589,8 @@ export function generateWireGuardClientConfig(params: LinkParams): string {
  *  amneziawg:// share-link form, so the direct link IS this .conf —
  *  never a fabricated URL. */
 export function generateAmneziaWgClientConfig(params: LinkParams): string {
-  const endpoint = isValidIpv6(params.host) ? `[${params.host}]:${params.port}` : `${params.host}:${params.port}`;
+  const epHost = kernelEndpointHost(params);
+  const endpoint = isValidIpv6(epHost) ? `[${epHost}]:${params.port}` : `${epHost}:${params.port}`;
   const o = params.awgObfuscation;
   const lines = [
     `# ${params.remark.replace(/[\r\n]/g, ' ').slice(0, 64)} — TipUI AmneziaWG`,
@@ -6753,7 +6840,11 @@ export function singBoxOutbounds(
       {
         type: 'trojan', tag: tagBase, server: params.host, server_port: params.port,
         password: params.password,
-        multiplex: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
+        // 1.2.28: no client multiplex. h2mux over Tor/Psiphon location
+        // exits made health checks and site opens time out on the live
+        // server (SS/ShadowTLS location entries dead, VLESS/Hysteria2
+        // location fine); plain streams work direct and via location,
+        // and carry UDP relay for DNS. Server inbounds accept both.
         tls: {
           enabled: true,
           ...(serverName ? { server_name: serverName } : {}),
@@ -6768,8 +6859,9 @@ export function singBoxOutbounds(
     return [
       {
         type: 'shadowsocks', tag: tagBase, server: params.host, server_port: params.port,
-        method: SS2022_METHOD, password: params.password, network: 'tcp',
-        multiplex: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
+        // 1.2.28: no network:'tcp' (UDP relay/DNS must pass) and no
+        // client multiplex (see Trojan note above).
+        method: SS2022_METHOD, password: params.password,
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -6779,7 +6871,8 @@ export function singBoxOutbounds(
     const serverName = effectiveHysteriaServerName(params);
     return [
       {
-        type: 'tuic', tag: tagBase, server: params.host, server_port: params.port,
+        // 1.2.28: IP-literal server (DNS-free handshake), SNI unchanged.
+        type: 'tuic', tag: tagBase, server: kernelEndpointHost(params), server_port: params.port,
         uuid: params.uuid || '', password: params.password,
         congestion_control: normalizeTuicCongestion(params.congestionControl),
         // 1.2.26: no `network` field. TipPro's core accepts the array on
@@ -6802,7 +6895,9 @@ export function singBoxOutbounds(
   }
   if (normalizeProtocol(params.protocol) === 'shadowtls') {
     return [
-      { type:'shadowsocks', tag:tagBase, method:SHADOWTLS_INNER_METHOD, password:params.shadowtlsInnerKey||'', network:'tcp', multiplex:{enabled:true,protocol:'h2mux',max_connections:4,padding:true}, detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
+      // 1.2.28: plain inner stream (no mux, UDP relay allowed) — mux
+      // over location exits timed out on the live server.
+      { type:'shadowsocks', tag:tagBase, method:SHADOWTLS_INNER_METHOD, password:params.shadowtlsInnerKey||'', detour:`${tagBase}-shadowtls`, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       { type:'shadowtls', tag:`${tagBase}-shadowtls`, server:params.host, server_port:params.port, version:3, password:params.password, tls:{enabled:true, server_name:effectiveSni(params.sni||DEFAULT_REALITY_SNI), utls:{enabled:true,fingerprint:'chrome'}}, ...(options.hiddify?{}:{domain_resolver:{server:'dns-bootstrap',strategy:'ipv4_only'}}) },
       ...direct,
     ];
@@ -6820,7 +6915,7 @@ export function singBoxOutbounds(
         private_key: params.wgPrivateKey || '',
         peers: [
           {
-            address: params.host,
+            address: kernelEndpointHost(params),
             port: params.port,
             public_key: params.wgServerPublicKey || '',
             ...(params.wgPresharedKey ? { pre_shared_key: params.wgPresharedKey } : {}),
@@ -6851,7 +6946,7 @@ export function singBoxOutbounds(
         private_key: params.awgPrivateKey || '',
         peers: [
           {
-            address: params.host,
+            address: kernelEndpointHost(params),
             port: params.port,
             public_key: params.awgServerPublicKey || '',
             // 1.2.26: TipPro's awg peer schema spells it preshared_key
@@ -7348,7 +7443,7 @@ export function generateClashMulti(
       lines.push(
         `  - name: ${yamlString(names[0])}`,
         '    type: wireguard',
-        `    server: ${yamlString(item.host)}`,
+        `    server: ${yamlString(kernelEndpointHost(item))}`,
         `    port: ${item.port}`,
         `    ip: ${yamlString((item.wgAddress || '').split('/')[0])}`,
         `    private-key: ${yamlString(item.wgPrivateKey || '')}`,
@@ -8707,6 +8802,7 @@ export interface DiagnosticInput {
     subnet: string;
     peerCount: number;
     activePeerCount: number;
+    peers?: Array<{ remark: string; lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null }>;
   } | null;
   /** AmneziaWG interface summary (1.2.12); never carries keys. */
   amneziawg?: {
@@ -8720,6 +8816,7 @@ export interface DiagnosticInput {
     peerCount: number;
     activePeerCount: number;
     hasObfuscation: boolean;
+    peers?: Array<{ remark: string; lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null }>;
   } | null;
   /** Tailscale outbound names only (auth keys never leave). */
   tailscaleOutbounds?: string[];
@@ -8758,6 +8855,20 @@ export const ANTI_LEAK_CHECKLIST_EN: string[] = [
   'If ads or video still stall: Settings > Routing > add a rule with Protocol = QUIC and Outbound if match = Block so apps fall back to HTTPS over TCP quickly.',
   'Reconnect, clear the ad app cache, and verify with an IP/DNS leak test: only your own server IP/DNS should appear.',
 ];
+
+/** Kernel peer verdict (1.2.28): distinguishes UDP never reaching the
+ *  server (no handshake) from handshake-without-traffic (NAT/DNS/MTU). */
+export function kernelPeerVerdict(
+  peer: { lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null },
+  nowMs: number = Date.now(),
+): 'no-handshake' | 'handshake-no-traffic' | 'traffic' | 'stale-handshake' {
+  const hs = peer.lastHandshakeAt ? new Date(peer.lastHandshakeAt).getTime() : NaN;
+  if (!Number.isFinite(hs) || hs <= 0) return 'no-handshake';
+  const rx = peer.rxBytes || 0;
+  const tx = peer.txBytes || 0;
+  if (rx > 0 && tx > 0) return nowMs - hs > 10 * 60_000 ? 'stale-handshake' : 'traffic';
+  return 'handshake-no-traffic';
+}
 
 export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' = 'fa'): string {
   const fa = lang === 'fa';
@@ -8891,6 +9002,22 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
       `WireGuard (${WG_INTERFACE}): installed=${input.wireguard.installed ? L.yes : L.no} up=${input.wireguard.interfaceUp ? L.yes : L.no} sync=${input.wireguard.syncOk === true ? 'ok' : input.wireguard.syncOk === false ? 'FAILED' : 'never'}${input.wireguard.syncError ? ` syncError=${input.wireguard.syncError}` : ''} port=${input.wireguard.port}/udp subnet=${input.wireguard.subnet} peers=${input.wireguard.activePeerCount}/${input.wireguard.peerCount} counting=per-peer`,
     );
   }
+  const peerLines = (label: string, port: number, peers?: Array<{ remark: string; lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null }>) => {
+    for (const peer of peers || []) {
+      const verdict = kernelPeerVerdict(peer, new Date(input.generatedAt).getTime());
+      lines.push(
+        `  ${label} peer ${peer.remark}: lastHandshake=${peer.lastHandshakeAt || 'never'} rx=${peer.rxBytes ?? 0}B tx=${peer.txBytes ?? 0}B verdict=${verdict}` +
+          (verdict === 'no-handshake'
+            ? fa
+              ? ` — هیچ هندشیکی به سرور نرسیده؛ UDP پورت ${port} یا در فایروال ارائه‌دهنده بسته است یا روی مسیر ایران فیلتر می‌شود (پورت جایگزین 53/udp یا 8443/udp در تنظیمات ${label}؛ 443/udp دست Caddy است)`
+              : ` — no handshake ever reached the server; UDP ${port} is blocked by the provider firewall or filtered on the path (try alternate port 53/udp or 8443/udp in ${label} settings; 443/udp is Caddy HTTP/3)`
+            : verdict === 'handshake-no-traffic'
+              ? fa ? ' — هندشیک هست ولی ترافیک رد نشده؛ NAT/DNS/MTU را بررسی کن' : ' — handshake present but no traffic passed; check NAT/DNS/MTU'
+              : ''),
+      );
+    }
+  };
+  if (input.wireguard) peerLines('WireGuard', input.wireguard.port, input.wireguard.peers);
   if (input.amneziawg) {
     lines.push(
       `AmneziaWG (${AWG_INTERFACE}): awg=${input.amneziawg.installed ? L.yes : L.no} module=${input.amneziawg.moduleLoaded ? L.yes : L.no} up=${input.amneziawg.interfaceUp ? L.yes : L.no} sync=${input.amneziawg.syncOk === true ? 'ok' : input.amneziawg.syncOk === false ? 'FAILED' : 'never'}${input.amneziawg.syncError ? ` syncError=${input.amneziawg.syncError}` : ''} port=${input.amneziawg.port}/udp subnet=${input.amneziawg.subnet} peers=${input.amneziawg.activePeerCount}/${input.amneziawg.peerCount} obfuscation=${input.amneziawg.hasObfuscation ? L.yes : L.no} counting=per-peer`,
@@ -8903,6 +9030,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
       );
     }
   }
+  if (input.amneziawg) peerLines('AmneziaWG', input.amneziawg.port, input.amneziawg.peers);
   if (input.tailscaleOutbounds?.length) {
     lines.push(`Tailscale outbounds: ${input.tailscaleOutbounds.join(', ')} (auth key masked)`);
   }

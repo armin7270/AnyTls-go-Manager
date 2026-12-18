@@ -1,5 +1,37 @@
 # Changelog — تغییرات
 
+## 1.2.28 — 2026-12-19
+
+- **Dead location/UDP entries fixed**: on the live server every
+  ShadowTLS/Shadowsocks location entry, TUIC entry and WireGuard
+  showed health X and opened nothing when selected, while direct
+  AnyTLS/VLESS/Hysteria2 carried traffic.
+  - TUIC/Hysteria2 no longer get Tor/Psiphon location twins: the
+    exits are TCP-only SOCKS and can never carry their UDP payload.
+    Existing TUIC/Hysteria2 twins are removed by migration; direct
+    entries, ports and credentials are untouched.
+  - WireGuard/AmneziaWG peer endpoints and the TUIC server are now
+    emitted as the server's public IPv4 literal instead of the panel
+    domain. TipPro resolves peer/server domains through plain direct
+    DNS before any tunnel exists; on filtered paths that lookup fails
+    and the handshake never leaves the phone. TUIC keeps its TLS
+    server_name, so certificate validation is unchanged.
+  - Location inbounds route TCP via Tor/Psiphon and fall back to
+    direct server egress for UDP (client DNS/QUIC relay), instead of
+    dying with `UDP is not supported by outbound`; the UI states this
+    honestly. SS2022/ShadowTLS entries no longer pin `network: tcp`,
+    and the ShadowTLS inner inbound accepts UDP relay too.
+  - ShadowTLS handshake dial to the SNI host now always goes direct,
+    never via the location exit (that reset the handshake live).
+    User traffic to that one SNI domain on a location inbound also
+    goes direct — stated tradeoff.
+  - SS2022/ShadowTLS/Trojan subscription entries use plain streams
+    instead of client multiplex; server inbounds accept both.
+  - Diagnostic report now shows per-peer WireGuard/AmneziaWG last
+    handshake and rx/tx with a verdict (no-handshake = UDP blocked
+    by provider firewall or filtered on the path, with alternate
+    port guidance; handshake-no-traffic = NAT/DNS/MTU).
+
 ## 1.2.27 — 2026-12-19
 
 - **Consolidated cores for 1GB servers**: one sing-box + one Xray

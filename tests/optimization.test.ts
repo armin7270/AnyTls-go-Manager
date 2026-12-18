@@ -18,8 +18,8 @@ import {
   generateSingBoxFullMulti,
 } from '../server/core';
 
-test('version is 1.2.27', () => {
-  assert.equal(PANEL_VERSION, '1.2.27');
+test('version is 1.2.28', () => {
+  assert.equal(PANEL_VERSION, '1.2.28');
 });
 
 test('psiphon never self-halts on establish timeout', () => {
@@ -102,12 +102,12 @@ test('hysteria2 tuning: QUIC windows + ignore client bandwidth', () => {
   assert.match(yaml, /maxConnectionReceiveWindow: 20971520/);
 });
 
-test('client profile tuning: xudp, mux, tuic 0-rtt, cache, warn log', () => {
+test('client profile tuning: xudp, no mux (1.2.28), tuic 0-rtt, cache, warn log', () => {
   const base = { remark: 'r', host: 'example.com', password: 'p' } as any;
   const reality = singBoxOutbounds({ ...base, protocol: 'vless', port: 20100, sni: 'www.microsoft.com', realityPublicKey: 'k', realityShortId: 'ab' })[0] as any;
   assert.equal(reality.packet_encoding, 'xudp');
   const trojan = singBoxOutbounds({ ...base, protocol: 'trojan', port: 20600 })[0] as any;
-  assert.equal(trojan.multiplex.protocol, 'h2mux');
+  assert.equal(trojan.multiplex, undefined);
   const tuic = singBoxOutbounds({ ...base, protocol: 'tuic', port: 20000, uuid: 'u' })[0] as any;
   assert.equal(tuic.zero_rtt_handshake, true);
   const full = generateSingBoxFullMulti([{ ...base, protocol: 'trojan', port: 20600 }]) as any;

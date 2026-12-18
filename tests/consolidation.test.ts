@@ -66,7 +66,7 @@ test('consolidated sing-box: many inbounds, per-inbound location detour, shadowt
   const outboundTags = built.outbounds.map((o: any) => o.tag).sort();
   assert.deepEqual(outboundTags, ['direct', 'ob-psiphon-us']);
   const rules = built.route.rules;
-  const ruleFor = (tag: string) => rules.find((r: any) => Array.isArray(r.inbound) && r.inbound.includes(tag) && r.outbound);
+  const ruleFor = (tag: string) => rules.find((r: any) => Array.isArray(r.inbound) && r.inbound.includes(tag) && r.outbound && r.network !== 'udp' && !r.domain);
   assert.equal(ruleFor('in-a').outbound, 'direct');
   assert.equal(ruleFor('in-b').outbound, 'ob-psiphon-us');
   assert.equal(ruleFor('in-c-inner').outbound, 'ob-psiphon-us');
@@ -97,7 +97,7 @@ test('consolidated xray: vless/vmess variants share one core, per-inbound defaul
   assert.deepEqual(built.inbounds.map((i: any) => i.tag), ['in-a', 'in-b', 'in-c']);
   assert.equal(built.outbounds[0].tag, 'direct');
   const rules = built.routing.rules;
-  const ruleFor = (tag: string) => rules.find((r: any) => Array.isArray(r.inboundTag) && r.inboundTag.includes(tag));
+  const ruleFor = (tag: string) => rules.find((r: any) => Array.isArray(r.inboundTag) && r.inboundTag.includes(tag) && r.network !== 'udp');
   assert.equal(ruleFor('in-a').outboundTag, 'direct');
   assert.equal(ruleFor('in-b').outboundTag, 'ob-psiphon-us');
   // Private block exactly once, before per-inbound defaults.
