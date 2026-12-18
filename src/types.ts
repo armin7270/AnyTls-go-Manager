@@ -480,6 +480,7 @@ export interface ConfigPayload {
   sharedInboundId?: string;
   outboundId?: string;
   locationRotationOutboundId?: string;
+  locationRotationOutboundIds?: string[];
   deviceLimit?: number;
 }
 
