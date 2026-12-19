@@ -1850,14 +1850,26 @@ function commandExists(cmd: string): boolean {
   return false;
 }
 
+// 1.2.32: cache `ufw status` for 30s. Reconcile/delete paths call the
+// ufw helpers once per config; on a 44-config profile that was dozens
+// of identical status execs (and delete execs even with ufw inactive).
+let ufwActiveCache: { at: number; active: boolean } | null = null;
+async function ufwIsActive(): Promise<boolean> {
+  if (os.platform() !== 'linux' || !commandExists('ufw')) return false;
+  if (ufwActiveCache && Date.now() - ufwActiveCache.at < 30000) return ufwActiveCache.active;
+  const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
+  const active = Boolean(st && /Status:\s*active/i.test(st.stdout));
+  ufwActiveCache = { at: Date.now(), active };
+  return active;
+}
+
 async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
   if (os.platform() !== 'linux' || !commandExists('ufw')) return;
   if (!appData.settings.firewallAuto && !isUdpProtocol(protocol) && protocol !== 'ss2022') return;
   const proto = isUdpProtocol(protocol) ? 'udp' : 'tcp';
   const spec = portRangeEnd && portRangeEnd > port ? `${port}:${portRangeEnd}/${proto}` : `${port}/${proto}`;
   try {
-    const st = await execFileAsync('ufw', ['status'], 5000).catch(() => null);
-    if (!st || !/Status:\s*active/i.test(st.stdout)) return;
+    if (!(await ufwIsActive())) return;
     await execFileAsync('ufw', ['allow', spec], 10000);
     if (protocol === 'ss2022') await execFileAsync('ufw', ['allow', `${port}/udp`], 10000);
   } catch (err: any) {
@@ -1867,6 +1879,7 @@ async function ufwAllow(port: number, protocol: ConfigProtocol = 'anytls', portR
 
 async function ufwDelete(port: number, protocol: ConfigProtocol = 'anytls'): Promise<void> {
   if ((!appData.settings.firewallAuto && !isUdpProtocol(protocol)) || os.platform() !== 'linux' || !commandExists('ufw')) return;
+  if (!(await ufwIsActive())) return;
   const proto = isUdpProtocol(protocol) ? 'udp' : 'tcp';
   try {
     await execFileAsync('ufw', ['delete', 'allow', `${port}/${proto}`], 10000);
@@ -2768,10 +2781,13 @@ async function endCoreBatch(): Promise<void> {
   if (coreBatchDepth > 0) return;
   const pending = [...coreBatchPending];
   coreBatchPending.clear();
-  for (const item of pending) {
+  // 1.2.32: profiles/families are independent cores; reconcile them in
+  // parallel (spawn-slot cap still bounds process starts) instead of
+  // paying each core's reload/restart wait serially.
+  await Promise.all(pending.map((item) => {
     const [family, ...rest] = item.split(':');
-    await reconcileCoreProfile(family as CoreFamily, rest.join(':')).catch(() => {});
-  }
+    return reconcileCoreProfile(family as CoreFamily, rest.join(':')).catch(() => {});
+  }));
 }
 
 async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<boolean> {
@@ -3419,7 +3435,22 @@ async function nftExec(args: string[]): Promise<string> {
   return stdout;
 }
 
+// 1.2.32: nft setup/counter-key caches (30s). nftAddConfigRules ran
+// ensureNftSetup (4 nft execs) + a counter list for EVERY config, and
+// syncTrafficCounters calls it for every active config — deleting a
+// 44-config profile meant ~14k nft execs. Caches are invalidated on
+// teardown, on counter-read failure, and updated on add/remove.
+let nftSetupCacheAt = 0;
+let nftCounterKeysCache: { at: number; keys: Set<string> } | null = null;
+function invalidateNftCaches(): void {
+  nftSetupCacheAt = 0;
+  nftCounterKeysCache = null;
+}
+
 async function ensureNftSetup(): Promise<boolean> {
+  if (appData.settings.trafficAccounting && nftSetupCacheAt && Date.now() - nftSetupCacheAt < 30000) {
+    return true;
+  }
   if (!appData.settings.trafficAccounting) {
     trafficState.method = 'unavailable';
     trafficState.ready = false;
@@ -3455,6 +3486,7 @@ async function ensureNftSetup(): Promise<boolean> {
     trafficState.ready = true;
     trafficState.error = null;
     trafficState.loggedError = '';
+    nftSetupCacheAt = Date.now();
     return true;
   } catch (err: any) {
     const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
@@ -3464,10 +3496,14 @@ async function ensureNftSetup(): Promise<boolean> {
 }
 
 async function nftExistingCounterKeys(): Promise<Set<string>> {
+  if (nftCounterKeysCache && Date.now() - nftCounterKeysCache.at < 30000) {
+    return nftCounterKeysCache.keys;
+  }
   const keys = new Set<string>();
   try {
     const out = await nftExec(['-j', 'list', 'counters', 'table', 'inet', 'anytls_panel']);
     for (const key of Object.keys(parseNftCountersByKey(out))) keys.add(key);
+    nftCounterKeysCache = { at: Date.now(), keys };
   } catch {}
   return keys;
 }
@@ -3520,6 +3556,7 @@ async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytl
         await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'input', 'udp', 'dport', String(port), 'counter', 'name', `${prefix}_in_${port}`]);
         await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'output', 'udp', 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`]);
       }
+      existing.add(`${protocol}:${port}`);
     }
   } catch (err: any) {
     const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
@@ -3555,12 +3592,14 @@ async function nftRemoveConfigRules(port: number, protocol: ConfigProtocol = 'an
     }
     await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `${prefix}_in_${port}`]).catch(() => {});
     await nftExec(['delete', 'counter', 'inet', 'anytls_panel', `${prefix}_out_${port}`]).catch(() => {});
+    nftCounterKeysCache?.keys.delete(`${protocol}:${port}`);
   } catch {
     // Table may not exist (accounting was never enabled); nothing to remove.
   }
 }
 
 async function nftTeardown(): Promise<void> {
+  invalidateNftCaches();
   if (os.platform() !== 'linux' || !nftBinary()) return;
   try {
     await nftExec(['delete', 'table', 'inet', 'anytls_panel']);
@@ -3602,6 +3641,7 @@ async function syncTrafficCounters(): Promise<void> {
       counters = parseNftCountersByKey(out);
     } catch (err: any) {
       const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
+      invalidateNftCaches();
       setTrafficError(`nft counter read failed: ${detail}`);
       return;
     }
@@ -3673,16 +3713,21 @@ async function expireOverdueConfigs(): Promise<void> {
   }
   // Shared inbound: rebuild without expired members; only when nobody
   // live remains does the process/counter actually go away.
-  for (const primaryId of rebuildInbounds) {
-    const primary = appData.configs.find((c) => c.id === primaryId);
-    if (!primary) continue;
-    if (activeInboundMembers(primary).length > 0) {
-      await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
-      await startAnyTlsServer(primary, 'member expiry/reset');
-    } else {
-      await stopAnyTlsServer(primary.id);
-      await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+  beginCoreBatch();
+  try {
+    for (const primaryId of rebuildInbounds) {
+      const primary = appData.configs.find((c) => c.id === primaryId);
+      if (!primary) continue;
+      if (activeInboundMembers(primary).length > 0) {
+        await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
+        await startAnyTlsServer(primary, 'member expiry/reset');
+      } else {
+        await stopAnyTlsServer(primary.id);
+        await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+      }
     }
+  } finally {
+    await endCoreBatch();
   }
   if (changed) saveData(appData);
 }
@@ -4013,11 +4058,36 @@ async function activateConfig(cfg: StoredConfig): Promise<void> {
   await startAnyTlsServer(primary);
 }
 
-async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired'): Promise<void> {
+// 1.2.32: bulk profile delete/disable passes these so the whole
+// profile pays ONE traffic sync and ONE core reconcile per family,
+// and nft/ufw rule removal runs as a parallel cleanup batch instead
+// of serially inside every member delete.
+interface ConfigTeardownOpts {
+  skipTrafficSync?: boolean;
+  cleanup?: Array<() => Promise<void>>;
+}
+function deferOrRun(opts: ConfigTeardownOpts | undefined, fn: () => Promise<void>): Promise<void> {
+  if (opts?.cleanup) {
+    opts.cleanup.push(fn);
+    return Promise.resolve();
+  }
+  return fn();
+}
+async function runCleanupBatch(cleanup: Array<() => Promise<void>>): Promise<void> {
+  const queue = [...cleanup];
+  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    for (let fn = queue.shift(); fn; fn = queue.shift()) {
+      await fn().catch(() => {});
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired', opts?: ConfigTeardownOpts): Promise<void> {
   cfg.status = status;
   if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
   const primary = inboundPrimary(cfg);
-  await syncTrafficCounters().catch(() => {});
+  if (!opts?.skipTrafficSync) await syncTrafficCounters().catch(() => {});
   if (activeInboundMembers(cfg).length > 0) {
     // Shared inbound keeps running for the others, minus this user.
     await startAnyTlsServer(primary, 'member disabled');
@@ -4025,13 +4095,13 @@ async function deactivateConfig(cfg: StoredConfig, status: 'disabled' | 'expired
     const proc = activeProcesses.get(primary.id);
     if (proc) proc.keepAlive = false;
     await stopAnyTlsServer(primary.id);
-    await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+    await deferOrRun(opts, () => nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol)));
   }
 }
 
-async function deleteConfig(cfg: StoredConfig): Promise<void> {
+async function deleteConfig(cfg: StoredConfig, opts?: ConfigTeardownOpts): Promise<void> {
   if (normalizeProtocol(cfg.protocol) === 'ssh') await ensureSshAccount(cfg, false).catch(() => {});
-  await syncTrafficCounters().catch(() => {});
+  if (!opts?.skipTrafficSync) await syncTrafficCounters().catch(() => {});
   const members = inboundMembers(cfg);
   const primary = inboundPrimary(cfg);
   const remaining = members.filter((m) => m.id !== cfg.id);
@@ -4039,8 +4109,8 @@ async function deleteConfig(cfg: StoredConfig): Promise<void> {
   if (remaining.length === 0) {
     await stopAnyTlsServer(primary.id);
     activeProcesses.delete(primary.id);
-    await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
-    await ufwDelete(cfg.port, normalizeProtocol(cfg.protocol));
+    await deferOrRun(opts, () => nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol)));
+    await deferOrRun(opts, () => ufwDelete(cfg.port, normalizeProtocol(cfg.protocol)));
     return;
   }
   if (primary.id === cfg.id) {
@@ -4055,7 +4125,7 @@ async function deleteConfig(cfg: StoredConfig): Promise<void> {
       await stopAnyTlsServer(cfg.id);
     }
     activeProcesses.delete(cfg.id);
-    saveData(appData);
+    if (!opts) saveData(appData);
     if (activeInboundMembers(next).length > 0) {
       await startAnyTlsServer(next, 'primary promoted');
     } else if (kind) {
@@ -4066,7 +4136,7 @@ async function deleteConfig(cfg: StoredConfig): Promise<void> {
     await startAnyTlsServer(primary, 'member deleted');
   } else {
     await stopAnyTlsServer(primary.id);
-    await nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol));
+    await deferOrRun(opts, () => nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol)));
   }
 }
 
@@ -5870,11 +5940,16 @@ async function startServer() {
         const primary = inboundPrimary(cfg);
         primaries.set(primary.id, primary);
       }
-      for (const primary of primaries.values()) {
-        const support = outboundEngineSupport(primary.protocol, sharedInbound(primary));
-        if (support.directOnly) continue;
-        if (!activeProcesses.has(primary.id)) continue;
-        if (await startAnyTlsServer(primary, 'outbound settings changed')) restarted++;
+      beginCoreBatch();
+      try {
+        for (const primary of primaries.values()) {
+          const support = outboundEngineSupport(primary.protocol, sharedInbound(primary));
+          if (support.directOnly) continue;
+          if (!activeProcesses.has(primary.id)) continue;
+          if (await startAnyTlsServer(primary, 'outbound settings changed')) restarted++;
+        }
+      } finally {
+        await endCoreBatch();
       }
     }
     reconcileLocationSidecars();
@@ -7152,8 +7227,13 @@ async function startServer() {
       `${members[0].remark} ref=${members[0].externalRef || '-'} +${addDays}d +${addTrafficGB}GB${apiActorLabel(req)}`,
     );
     saveData(appData);
-    for (const member of members) {
-      if (member.status === 'active' && !isExpired(member)) await activateConfig(member);
+    beginCoreBatch();
+    try {
+      for (const member of members) {
+        if (member.status === 'active' && !isExpired(member)) await activateConfig(member);
+      }
+    } finally {
+      await endCoreBatch();
     }
     res.json(salesUserPayload(groupMembers(appData.configs, members[0])));
   });
@@ -7172,13 +7252,21 @@ async function startServer() {
       res.status(400).json({ error: 'User is expired; renew before enabling' });
       return;
     }
-    for (const member of members) {
-      if (enabled) {
-        if (!isExpired(member)) await activateConfig(member);
-      } else if (member.status === 'active') {
-        await deactivateConfig(member, 'disabled');
+    const cleanup: Array<() => Promise<void>> = [];
+    if (!enabled) await syncTrafficCounters().catch(() => {});
+    beginCoreBatch();
+    try {
+      for (const member of members) {
+        if (enabled) {
+          if (!isExpired(member)) await activateConfig(member);
+        } else if (member.status === 'active') {
+          await deactivateConfig(member, 'disabled', { skipTrafficSync: true, cleanup });
+        }
       }
+    } finally {
+      await endCoreBatch();
     }
+    await runCleanupBatch(cleanup);
     addAudit(
       appData,
       enabled ? 'sales.enable' : 'sales.disable',
@@ -7217,6 +7305,8 @@ async function startServer() {
       const members = groupMembers(appData.configs, base);
       const haveDirect = new Set(members.filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)));
       const created: StoredConfig[] = [];
+      beginCoreBatch();
+      try {
       for (const protocol of ALL_CONFIG_PROTOCOLS) {
         if (haveDirect.has(protocol)) continue;
         const result = await createConfigFromBody({
@@ -7240,6 +7330,9 @@ async function startServer() {
         for (const member of groupMembers(appData.configs, base).filter((m) => !m.locationTwin)) {
           created.push(...(await createLocationTwins(member, rotation.ids)));
         }
+      }
+      } finally {
+        await endCoreBatch();
       }
       addAudit(appData, 'config.add-protocol', `${base.remark} +all x${created.length} (group)`);
       res.json({ success: true, created: created.map(toAdminConfig), group: groupMembers(appData.configs, base).map(toAdminConfig) });
@@ -7494,34 +7587,50 @@ async function startServer() {
     }
 
     const results: { id: string; success: boolean; error?: string }[] = [];
-    for (const id of ids) {
-      const cfg = appData.configs.find((c) => c.id === id);
-      if (!cfg) {
-        results.push({ id, success: false, error: 'Configuration not found' });
-        continue;
-      }
-      try {
-        if (action === 'enable') {
-          if (isExpired(cfg)) {
-            results.push({ id, success: false, error: 'Config is expired; renew it first' });
-            continue;
-          }
-          await activateConfig(cfg);
-        } else if (action === 'disable') {
-          await deactivateConfig(cfg, 'disabled');
-        } else if (action === 'delete') {
-          await deleteConfig(cfg);
-        } else if (action === 'renew' && renewOpts) {
-          applyRenew(cfg, renewOpts);
-          if (cfg.status === 'active' && !isExpired(cfg)) {
-            await activateConfig(cfg);
-          }
-        }
-        results.push({ id, success: true });
-      } catch (err: any) {
-        results.push({ id, success: false, error: err.message });
-      }
+    // 1.2.32: profile delete/disable/enable is a bulk action over every
+    // member config. Batch consolidated cores so each profile family
+    // reconciles ONCE at the end (previously every member delete fully
+    // rebuilt/reloaded/restarted its core: ~1-2 minutes for an All
+    // profile with locations, worse while the phone was connected).
+    // One traffic sync up front; nft/ufw cleanup runs in parallel after.
+    const cleanup: Array<() => Promise<void>> = [];
+    if (action === 'delete' || action === 'disable') {
+      await syncTrafficCounters().catch(() => {});
     }
+    beginCoreBatch();
+    try {
+      for (const id of ids) {
+        const cfg = appData.configs.find((c) => c.id === id);
+        if (!cfg) {
+          results.push({ id, success: false, error: 'Configuration not found' });
+          continue;
+        }
+        try {
+          if (action === 'enable') {
+            if (isExpired(cfg)) {
+              results.push({ id, success: false, error: 'Config is expired; renew it first' });
+              continue;
+            }
+            await activateConfig(cfg);
+          } else if (action === 'disable') {
+            await deactivateConfig(cfg, 'disabled', { skipTrafficSync: true, cleanup });
+          } else if (action === 'delete') {
+            await deleteConfig(cfg, { skipTrafficSync: true, cleanup });
+          } else if (action === 'renew' && renewOpts) {
+            applyRenew(cfg, renewOpts);
+            if (cfg.status === 'active' && !isExpired(cfg)) {
+              await activateConfig(cfg);
+            }
+          }
+          results.push({ id, success: true });
+        } catch (err: any) {
+          results.push({ id, success: false, error: err.message });
+        }
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    await runCleanupBatch(cleanup);
     addAudit(appData, `config.bulk-${action}`, `${results.filter((r) => r.success).length}/${ids.length} configs`);
     saveData(appData);
     res.json({ success: true, results });

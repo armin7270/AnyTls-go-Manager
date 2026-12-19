@@ -1,5 +1,24 @@
 # Changelog — تغییرات
 
+## 1.2.32 — 2026-12-19
+
+- **Fast profile delete/disable/enable**: deleting an All profile with
+  locations (44 configs) took ~1–2 minutes, especially while the phone
+  was connected, and looked like it never finished. Root cause: the
+  bulk action deleted members sequentially and every member delete
+  re-synced all traffic counters (nft setup + counter list per config,
+  ~14k nft execs) and fully reconciled its consolidated core
+  (sing-box reload wait / Xray restart per member). Now bulk actions
+  batch consolidated cores (one reconcile per profile family, in
+  parallel), sync traffic once, and run nft/ufw rule removal as a
+  parallel cleanup batch; nft setup/counter keys and `ufw status` are
+  cached for 30s with invalidation on teardown/read failure. Sales
+  enable/disable/renew, outbound-settings restarts, expiry rebuilds
+  and add-all-protocols use the same batching. Local smoke (44-config
+  profile, active client streams): delete 37.7s → 2.6s, no
+  orphan ports/processes, the other profile keeps running, deleted
+  subscription token returns 404.
+
 ## 1.2.31 — 2026-12-19
 
 - **Subscription URL compatibility with the hidden panel path**: a
