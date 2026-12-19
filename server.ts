@@ -8405,6 +8405,15 @@ async function startServer() {
   };
   app.get('/api/sub/:token/:format', handleSubscription);
   app.get('/api/sub/:token', handleSubscription);
+  // 1.2.31 compat: a subscription URL copied from the panel address bar
+  // carries the hidden panel path (<secret>/api/sub/:token/...). The
+  // secret-path dispatcher strips the prefix and lands on the admin
+  // router, which had no subscription route and 404'd, so the phone
+  // kept a stale profile. Register the same handler on the admin
+  // router: identical token auth, rate limit and formats; no other
+  // admin route becomes public.
+  api.get('/sub/:token/:format', handleSubscription);
+  api.get('/sub/:token', handleSubscription);
 
   // -------------------------------------------------- Server status
   api.get('/server/status', requireAuth, async (_req: Request, res: Response) => {

@@ -1,5 +1,16 @@
 # Changelog — تغییرات
 
+## 1.2.31 — 2026-12-19
+
+- **Subscription URL compatibility with the hidden panel path**: a
+  subscription link copied from the panel address bar carries the
+  secret path (`<secret>/api/sub/:token/...`) and used to 404 on the
+  admin router, so the phone kept a stale profile (still showing
+  removed WireGuard). The subscription handler is now registered on
+  the admin router too, so hidden-path and root subscription URLs
+  behave identically (same token auth, rate limit and formats; wrong
+  token still a uniform 404). No other admin route becomes public.
+
 ## 1.2.30 — 2026-12-19
 
 - **Sales API for the Telegram bot / sales site** (external-sales
