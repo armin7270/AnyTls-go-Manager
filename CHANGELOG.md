@@ -1,5 +1,24 @@
 # Changelog — تغییرات
 
+## 1.2.30 — 2026-12-19
+
+- **Sales API for the Telegram bot / sales site** (external-sales
+  branch): a dedicated `sales` token scope (separate from read/write;
+  shown once, stored hashed, revocable/rotatable in Settings) and
+  versioned endpoints under `/api/sales/v1`: list plans, create a sold
+  profile from a saved plan (or explicit days/volume/device cap),
+  status, renew (remaining days preserved, volume added),
+  disable/enable. Lookup by external reference (bot order / telegram
+  id); idempotency keys on create/renew so bot retries never
+  double-create or double-extend; rate limiting and audit entries
+  (no secrets). Sold profiles get the standard All multi-protocol
+  subscription; Tor/Psiphon location twins are an admin setting in
+  Settings → Sales API (default direct-only, cap 4, for 1GB RAM).
+- Ready 1/3/6/12-month plans are seeded only when the admin has none
+  (migration `1.2.30-sales-api`); prices stay in bot/site.
+- Backup export no longer carries API tokens (even hashed) or the
+  idempotency ledger. Integration guide: `docs/SALES-API-FA.md`.
+
 ## 1.2.29 — 2026-12-19
 
 - **Plain WireGuard removed completely** (Armin's order: it is blocked

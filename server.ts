@@ -236,6 +236,13 @@ import {
   type SavedPlan,
   buildUsersCsv,
   validateUsersCsv,
+  SALES_LOCATION_CAP,
+  normalizeSalesSettings,
+  seedSalesPlans,
+  validateSalesCreateInput,
+  validateSalesRenewInput,
+  buildSalesUserView,
+  stripBackupSecrets,
 } from './server/core';
 import { LocationSidecars } from './server/sidecars';
 
@@ -399,10 +406,11 @@ function freshData(): AppData {
     outboundSettings: defaultOutboundSettings(),
     apiTokens: [],
     amneziawg: defaultAmneziaWgSettings(),
-    plans: [],
+    plans: seedSalesPlans([]),
+    sales: normalizeSalesSettings(undefined),
     loginGuard: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api'],
   };
 }
 
@@ -787,6 +795,23 @@ function normalizeData(data: AppData): boolean {
       changed = true;
       console.warn('[Panel] Migration 1.2.14: two-factor/login-guard/device-limit/plans/CSV ready (all off/unlimited until the admin opts in).');
       addAudit(data, 'panel.security-plans-migrated', 'Two-factor, login guard, device limit, saved plans and CSV ready; nothing enabled automatically');
+    }
+  }
+  // 1.2.30 sales API migration: sales settings default direct-only,
+  // ready 1/3/6/12-month plans seeded only when the admin has none.
+  // No sales token exists until the admin creates one (sales scope).
+  {
+    const sales = normalizeSalesSettings(d.sales);
+    if (JSON.stringify(d.sales || null) !== JSON.stringify(sales)) {
+      d.sales = sales;
+      changed = true;
+    }
+    if (!d.migrations.includes('1.2.30-sales-api')) {
+      const before = normalizePlans(d.plans).length;
+      d.plans = seedSalesPlans(normalizePlans(d.plans));
+      d.migrations.push('1.2.30-sales-api');
+      changed = true;
+      addAudit(data, 'panel.sales-api-migrated', `Sales API ready (direct-only default${before === 0 ? ', ready 1/3/6/12-month plans seeded' : ''}; create a sales-scope token in Settings)`);
     }
   }
   return changed;
@@ -6903,6 +6928,273 @@ async function startServer() {
     },
   );
 
+
+  // -------------------------------------------------- Sales API (1.2.30)
+  // Bot/site auto-provisioning. Sales-scope tokens only; generic
+  // read/write tokens cannot call these, sales tokens cannot call the
+  // generic v1 API. See docs/SALES-API-FA.md.
+  const salesSettings = () => {
+    appData.sales = normalizeSalesSettings(appData.sales);
+    return appData.sales;
+  };
+  const findSalesUser = (ref: string): StoredConfig[] | null => {
+    const cfg =
+      appData.configs.find((c) => c.externalRef && c.externalRef === ref) ||
+      appData.configs.find((c) => (c.groupId || c.id) === ref) ||
+      appData.configs.find((c) => c.id === ref);
+    return cfg ? groupMembers(appData.configs, cfg) : null;
+  };
+  const salesUserPayload = (members: StoredConfig[]) => ({
+    success: true,
+    user: buildSalesUserView(members, subscriptionUrls(members[0])),
+  });
+  const recordIdempotency = (
+    action: 'create' | 'renew',
+    key: string,
+    externalRef: string,
+    userId: string,
+  ) => {
+    if (!key) return;
+    const sales = salesSettings();
+    sales.idempotency = sales.idempotency.filter(
+      (r) => !(r.key === key && r.action === action),
+    );
+    sales.idempotency.push({
+      key,
+      action,
+      externalRef,
+      userId,
+      createdAt: new Date().toISOString(),
+    });
+    sales.idempotency = normalizeSalesSettings(sales).idempotency;
+  };
+  const idempotentReplay = (action: 'create' | 'renew', key: string) => {
+    if (!key) return null;
+    const record = salesSettings().idempotency.find(
+      (r) => r.key === key && r.action === action,
+    );
+    if (!record) return null;
+    return findSalesUser(record.userId) || findSalesUser(record.externalRef);
+  };
+
+  api.get('/settings/sales', requireAuth, (_req: Request, res: Response) => {
+    const sales = salesSettings();
+    res.json({
+      locationOutboundIds: sales.locationOutboundIds,
+      locationCap: SALES_LOCATION_CAP,
+      locations: locationOutbounds().map((o) => ({
+        id: o.id,
+        label: locationOutboundLabel(o),
+        type: o.type,
+      })),
+      plans: normalizePlans(appData.plans),
+      salesBasePath: `${basePath()}/api/sales/v1`,
+    });
+  });
+
+  api.put('/settings/sales', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    const wanted = Array.isArray(body.locationOutboundIds)
+      ? body.locationOutboundIds.filter((x: unknown) => typeof x === 'string' && x)
+      : [];
+    const valid = locationOutbounds().map((o) => o.id);
+    const ids = [...new Set<string>(wanted)].filter((id) => valid.includes(id));
+    if (ids.length !== [...new Set<string>(wanted)].length) {
+      res.status(400).json({ error: 'Chosen location outbound does not exist or is disabled' });
+      return;
+    }
+    if (ids.length > SALES_LOCATION_CAP) {
+      res.status(400).json({ error: `At most ${SALES_LOCATION_CAP} sales locations` });
+      return;
+    }
+    salesSettings().locationOutboundIds = ids;
+    addAudit(appData, 'sales.settings', `sales locations=${ids.length ? ids.join(',') : 'direct-only'}`);
+    saveData(appData);
+    res.json({ success: true, locationOutboundIds: ids });
+  });
+
+  api.get('/sales/v1/plans', requireApiToken('sales'), (_req: Request, res: Response) => {
+    res.json({
+      plans: normalizePlans(appData.plans).map((p) => ({
+        id: p.id,
+        name: p.name,
+        expireDays: p.expireDays,
+        trafficLimitGB: p.trafficLimitGB,
+        deviceLimit: p.deviceLimit,
+      })),
+    });
+  });
+
+  api.post('/sales/v1/users', requireApiToken('sales'), async (req: Request, res: Response) => {
+    const validated = validateSalesCreateInput(
+      req.body || {},
+      req.headers['idempotency-key'] as string | undefined,
+    );
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const input = validated.value;
+    const replay = idempotentReplay('create', input.idempotencyKey);
+    if (replay) {
+      res.json({ ...salesUserPayload(replay), idempotentReplay: true });
+      return;
+    }
+    const existing = findSalesUser(input.externalRef);
+    if (existing && existing[0].externalRef === input.externalRef) {
+      res.status(409).json({
+        error: 'externalRef already exists; renew it or use a new reference',
+        ...salesUserPayload(existing),
+      });
+      return;
+    }
+    const plan = input.planId
+      ? normalizePlans(appData.plans).find((p) => p.id === input.planId)
+      : undefined;
+    if (input.planId && !plan) {
+      res.status(404).json({ error: 'Plan not found', field: 'planId' });
+      return;
+    }
+    let remark =
+      input.username ||
+      `sale-${input.externalRef.replace(/[^A-Za-z0-9_.-]+/g, '-').slice(0, 32)}`;
+    if (appData.configs.some((c) => c.remark.trim().toLowerCase() === remark.toLowerCase())) {
+      remark = `${remark}-${crypto.randomBytes(3).toString('hex')}`;
+    }
+    const locationIds = salesSettings().locationOutboundIds.filter((id) =>
+      locationOutbounds().some((o) => o.id === id),
+    );
+    const result = await createConfigFromBody(
+      {
+        protocol: 'all',
+        remark,
+        expireDays: input.expireDays ?? plan?.expireDays ?? 30,
+        trafficLimitGB: input.trafficLimitGB ?? plan?.trafficLimitGB ?? 0,
+        deviceLimit: input.deviceLimit ?? plan?.deviceLimit ?? 0,
+        userGroup: plan?.userGroup || 'sales',
+        notes: `sales externalRef=${input.externalRef}`,
+        tags: ['sales'],
+        insecure: true,
+        locationRotationOutboundIds: locationIds,
+      },
+      apiActorLabel(req),
+    );
+    if (!result.config) {
+      res.status(result.status).json(result.payload);
+      return;
+    }
+    const members = groupMembers(appData.configs, result.config);
+    for (const member of members) member.externalRef = input.externalRef;
+    const userId = result.config.groupId || result.config.id;
+    recordIdempotency('create', input.idempotencyKey, input.externalRef, userId);
+    addAudit(
+      appData,
+      'sales.create',
+      `${remark} ref=${input.externalRef} plan=${plan?.name || 'explicit'} configs=${members.length}${apiActorLabel(req)}`,
+    );
+    saveData(appData);
+    res.status(201).json(salesUserPayload(members));
+  });
+
+  api.get('/sales/v1/users/:ref', requireApiToken('sales'), async (req: Request, res: Response) => {
+    await expireOverdueConfigs();
+    const members = findSalesUser(decodeURIComponent(req.params.ref));
+    if (!members) {
+      res.status(404).json({ error: 'Sales user not found' });
+      return;
+    }
+    res.json(salesUserPayload(members));
+  });
+
+  api.post('/sales/v1/users/:ref/renew', requireApiToken('sales'), async (req: Request, res: Response) => {
+    const validated = validateSalesRenewInput(
+      req.body || {},
+      req.headers['idempotency-key'] as string | undefined,
+    );
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const input = validated.value;
+    const replay = idempotentReplay('renew', input.idempotencyKey);
+    if (replay) {
+      res.json({ ...salesUserPayload(replay), idempotentReplay: true });
+      return;
+    }
+    const members = findSalesUser(decodeURIComponent(req.params.ref));
+    if (!members) {
+      res.status(404).json({ error: 'Sales user not found' });
+      return;
+    }
+    const plan = input.planId
+      ? normalizePlans(appData.plans).find((p) => p.id === input.planId)
+      : undefined;
+    if (input.planId && !plan) {
+      res.status(404).json({ error: 'Plan not found', field: 'planId' });
+      return;
+    }
+    const addDays = input.addDays ?? plan?.expireDays ?? 0;
+    const addTrafficGB =
+      input.addTrafficGB || (plan && plan.trafficLimitGB > 0 ? plan.trafficLimitGB : 0);
+    for (const member of members) {
+      applyRenew(member, { addDays, addTrafficGB, resetTraffic: false });
+      if (plan) member.deviceLimit = plan.deviceLimit || undefined;
+    }
+    recordIdempotency(
+      'renew',
+      input.idempotencyKey,
+      members[0].externalRef || '',
+      members[0].groupId || members[0].id,
+    );
+    addAudit(
+      appData,
+      'sales.renew',
+      `${members[0].remark} ref=${members[0].externalRef || '-'} +${addDays}d +${addTrafficGB}GB${apiActorLabel(req)}`,
+    );
+    saveData(appData);
+    for (const member of members) {
+      if (member.status === 'active' && !isExpired(member)) await activateConfig(member);
+    }
+    res.json(salesUserPayload(groupMembers(appData.configs, members[0])));
+  });
+
+  const setSalesUserEnabled = async (
+    req: Request,
+    res: Response,
+    enabled: boolean,
+  ): Promise<void> => {
+    const members = findSalesUser(decodeURIComponent(req.params.ref));
+    if (!members) {
+      res.status(404).json({ error: 'Sales user not found' });
+      return;
+    }
+    if (enabled && members.every((m) => isExpired(m))) {
+      res.status(400).json({ error: 'User is expired; renew before enabling' });
+      return;
+    }
+    for (const member of members) {
+      if (enabled) {
+        if (!isExpired(member)) await activateConfig(member);
+      } else if (member.status === 'active') {
+        await deactivateConfig(member, 'disabled');
+      }
+    }
+    addAudit(
+      appData,
+      enabled ? 'sales.enable' : 'sales.disable',
+      `${members[0].remark} ref=${members[0].externalRef || '-'}${apiActorLabel(req)}`,
+    );
+    saveData(appData);
+    res.json(salesUserPayload(groupMembers(appData.configs, members[0])));
+  };
+
+  api.post('/sales/v1/users/:ref/disable', requireApiToken('sales'), (req: Request, res: Response) => {
+    void setSalesUserEnabled(req, res, false);
+  });
+  api.post('/sales/v1/users/:ref/enable', requireApiToken('sales'), (req: Request, res: Response) => {
+    void setSalesUserEnabled(req, res, true);
+  });
+
   // Add the OTHER protocol to the same user group (1.1.1): the existing
   // config keeps running untouched; the new one joins its subscription.
   api.post('/configs/:id/add-protocol', requireAuth, async (req: Request, res: Response) => {
@@ -8530,7 +8822,7 @@ async function startServer() {
     res.setHeader('Content-Disposition', `attachment; filename="tipui-backup-${stamp}.json"`);
     res.send(
       JSON.stringify(
-        { version: PANEL_VERSION, exportedAt: new Date().toISOString(), data: appData },
+        { version: PANEL_VERSION, exportedAt: new Date().toISOString(), data: stripBackupSecrets(appData) },
         null,
         2,
       ),

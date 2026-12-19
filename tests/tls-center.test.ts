@@ -57,7 +57,7 @@ function cfg(partial: Partial<StoredConfig>): StoredConfig {
 }
 
 test('1.2.0 tls center: catalog seeding merges in-use dests/SNIs, keeps user catalog', () => {
-  assert.equal(PANEL_VERSION, '1.2.29');
+  assert.equal(PANEL_VERSION, '1.2.30');
   const configs = [
     cfg({ id: 'a', protocol: 'vless', sni: 'www.example.org', sniList: ['www.example.org'] }),
     cfg({ id: 'b', protocol: 'anytls', sni: 'cdn.example.net', sniList: ['cdn.example.net', 'zoom.us'] }),

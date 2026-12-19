@@ -28,6 +28,7 @@ import type {
   UpdateCheckResponse,
   PanelUpdateState,
   ApiTokensResponse,
+  SalesSettingsView,
   CreateApiTokenResponse,
   ApiTokenScope,
   AmneziaWgView,
@@ -366,6 +367,17 @@ export const api = {
     await apiRequest(`/api/settings/api-tokens/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: JSON.stringify({ currentPassword }),
+    });
+  },
+
+  async getSalesSettings(): Promise<SalesSettingsView> {
+    return apiRequest<SalesSettingsView>('/api/settings/sales');
+  },
+
+  async updateSalesSettings(locationOutboundIds: string[]): Promise<void> {
+    await apiRequest('/api/settings/sales', {
+      method: 'PUT',
+      body: JSON.stringify({ locationOutboundIds }),
     });
   },
 

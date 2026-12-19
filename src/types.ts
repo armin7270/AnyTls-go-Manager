@@ -148,7 +148,7 @@ export interface OutboundSettingsPayload {
 
 // Token API (1.2.6). The raw token is returned once at creation; list
 // responses carry only the hint/scopes/dates, never the hash or token.
-export type ApiTokenScope = 'read' | 'write';
+export type ApiTokenScope = 'read' | 'write' | 'sales';
 
 export interface ApiTokenView {
   id: string;
@@ -738,4 +738,12 @@ export interface SniProbeResult {
   ok: boolean;
   ms: number | null;
   error: string | null;
+}
+
+export interface SalesSettingsView {
+  locationOutboundIds: string[];
+  locationCap: number;
+  locations: Array<{ id: string; label: string; type: string }>;
+  plans: Array<{ id: string; name: string; expireDays: number; trafficLimitGB: number; deviceLimit: number }>;
+  salesBasePath: string;
 }

@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.29';
+export const PANEL_VERSION = '1.2.30';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -796,6 +796,9 @@ export interface StoredConfig {
    *  the same protocol/user, egressing via a Tor/Psiphon location so
    *  the subscription carries Direct + location side by side. */
   locationTwin?: boolean;
+  /** Sales API (1.2.30): external reference from bot/site (order or
+   *  telegram id). Same value on every config of the sold profile. */
+  externalRef?: string;
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -860,6 +863,8 @@ export interface AppData {
   amneziawg?: AmneziaWgSettings;
   /** Saved plans (1.2.14); missing = none yet. */
   plans?: SavedPlan[];
+  /** Sales API settings + idempotency ledger (1.2.30). */
+  sales?: SalesSettings;
   /** Login guard (1.2.14): per-IP failure/block records, persisted so
    *  a panel restart does not clear a block. */
   loginGuard?: LoginGuardRecord[];
@@ -1897,7 +1902,7 @@ export function validateUsersCsv(text: unknown): CsvImportResult {
 //   Reality / inner keys or external-sub URLs.
 // ---------------------------------------------------------------------------
 
-export type ApiTokenScope = 'read' | 'write';
+export type ApiTokenScope = 'read' | 'write' | 'sales';
 export const API_TOKEN_PREFIX = 'tipui_';
 export const API_TOKENS_MAX = 20;
 /** Default per-token request budget; server may override via env. */
@@ -1945,13 +1950,13 @@ export function validateApiTokenInput(input: unknown): ValidationResult<ApiToken
   }
   let scopes: ApiTokenScope[] = ['read'];
   if (input.scopes !== undefined && input.scopes !== null) {
-    if (!Array.isArray(input.scopes) || input.scopes.length < 1 || input.scopes.length > 2) {
-      return fail("scopes must be a non-empty array containing 'read' and/or 'write'", 'scopes');
+    if (!Array.isArray(input.scopes) || input.scopes.length < 1 || input.scopes.length > 3) {
+      return fail("scopes must be a non-empty array containing 'read', 'write' and/or 'sales'", 'scopes');
     }
     const cleaned: ApiTokenScope[] = [];
     for (const scope of input.scopes) {
-      if (scope !== 'read' && scope !== 'write') {
-        return fail("scopes entries must be 'read' or 'write'", 'scopes');
+      if (scope !== 'read' && scope !== 'write' && scope !== 'sales') {
+        return fail("scopes entries must be 'read', 'write' or 'sales'", 'scopes');
       }
       if (!cleaned.includes(scope)) cleaned.push(scope);
     }
@@ -2041,6 +2046,7 @@ export function apiTokenHasScope(
   scope: ApiTokenScope,
 ): boolean {
   if (scope === 'read') return record.scopes.includes('read') || record.scopes.includes('write');
+  if (scope === 'sales') return record.scopes.includes('sales');
   return record.scopes.includes('write');
 }
 
@@ -2066,7 +2072,7 @@ export function normalizeApiTokens(raw: unknown): ApiTokenRecord[] {
     const scopesRaw = Array.isArray(item.scopes) ? item.scopes : [];
     const scopes: ApiTokenScope[] = [];
     for (const scope of scopesRaw) {
-      if ((scope === 'read' || scope === 'write') && !scopes.includes(scope)) scopes.push(scope);
+      if ((scope === 'read' || scope === 'write' || scope === 'sales') && !scopes.includes(scope)) scopes.push(scope);
     }
     if (scopes.length === 0) continue;
     if (scopes.includes('write') && !scopes.includes('read')) scopes.unshift('read');
@@ -2093,6 +2099,227 @@ export function normalizeApiTokens(raw: unknown): ApiTokenRecord[] {
   }
   return out;
 }
+
+// --- Sales API (1.2.30) -----------------------------------------------------
+// External sales (Telegram bot / sales site) auto-provisioning on top of
+// the existing user/plan/subscription model. A sales token carries ONLY
+// the 'sales' scope: it can create/renew/disable/status sold profiles
+// and list plans, nothing else in the panel. Prices live in bot/site.
+
+export const SALES_LOCATION_CAP = 4;
+export const SALES_IDEMPOTENCY_MAX = 500;
+export const SALES_IDEMPOTENCY_TTL_MS = 30 * 86400000;
+
+export interface SalesIdempotencyRecord {
+  key: string;
+  action: 'create' | 'renew';
+  externalRef: string;
+  userId: string;
+  createdAt: string;
+}
+
+export interface SalesSettings {
+  /** Tor/Psiphon location outbound ids twinned into every sold profile.
+   *  Empty (default) = direct only, so a 1GB-RAM server stays lean. */
+  locationOutboundIds: string[];
+  idempotency: SalesIdempotencyRecord[];
+}
+
+export function defaultSalesSettings(): SalesSettings {
+  return { locationOutboundIds: [], idempotency: [] };
+}
+
+export function normalizeSalesSettings(raw: unknown, now: Date = new Date()): SalesSettings {
+  const out = defaultSalesSettings();
+  if (!isPlainObject(raw)) return out;
+  if (Array.isArray(raw.locationOutboundIds)) {
+    for (const id of raw.locationOutboundIds) {
+      if (typeof id === 'string' && id.trim() && !out.locationOutboundIds.includes(id.trim())) {
+        out.locationOutboundIds.push(id.trim());
+      }
+      if (out.locationOutboundIds.length >= SALES_LOCATION_CAP) break;
+    }
+  }
+  if (Array.isArray(raw.idempotency)) {
+    for (const item of raw.idempotency) {
+      if (!isPlainObject(item)) continue;
+      const key = typeof item.key === 'string' ? item.key.trim() : '';
+      const action = item.action === 'create' || item.action === 'renew' ? item.action : null;
+      const externalRef = typeof item.externalRef === 'string' ? item.externalRef.trim() : '';
+      const userId = typeof item.userId === 'string' ? item.userId.trim() : '';
+      const createdAt =
+        typeof item.createdAt === 'string' && Number.isFinite(Date.parse(item.createdAt))
+          ? item.createdAt
+          : null;
+      if (!key || key.length > 128 || !action || !userId || !createdAt) continue;
+      if (now.getTime() - Date.parse(createdAt) > SALES_IDEMPOTENCY_TTL_MS) continue;
+      if (out.idempotency.some((r) => r.key === key && r.action === action)) continue;
+      out.idempotency.push({ key, action, externalRef, userId, createdAt });
+      if (out.idempotency.length >= SALES_IDEMPOTENCY_MAX) break;
+    }
+  }
+  return out;
+}
+
+/** Ready 1/3/6/12-month plans, seeded only when the admin has none. */
+export function seedSalesPlans(existing: SavedPlan[], now: Date = new Date()): SavedPlan[] {
+  if (existing.length > 0) return existing;
+  const iso = now.toISOString();
+  return [
+    { id: 'plan-1m', name: '1 ماهه', trafficLimitGB: 0, expireDays: 30, deviceLimit: 0, userGroup: 'sales', createdAt: iso, updatedAt: iso },
+    { id: 'plan-3m', name: '3 ماهه', trafficLimitGB: 0, expireDays: 90, deviceLimit: 0, userGroup: 'sales', createdAt: iso, updatedAt: iso },
+    { id: 'plan-6m', name: '6 ماهه', trafficLimitGB: 0, expireDays: 180, deviceLimit: 0, userGroup: 'sales', createdAt: iso, updatedAt: iso },
+    { id: 'plan-12m', name: '12 ماهه', trafficLimitGB: 0, expireDays: 365, deviceLimit: 0, userGroup: 'sales', createdAt: iso, updatedAt: iso },
+  ];
+}
+
+export interface SalesCreateInput {
+  externalRef: string;
+  planId: string;
+  username: string;
+  expireDays: number | null;
+  trafficLimitGB: number | null;
+  deviceLimit: number | null;
+  idempotencyKey: string;
+}
+
+const cleanRef = (v: unknown): string =>
+  typeof v === 'string' ? v.trim().slice(0, 128) : '';
+
+export function validateSalesCreateInput(
+  input: unknown,
+  idempotencyHeader?: string,
+): ValidationResult<SalesCreateInput> {
+  if (!isPlainObject(input)) return fail('Request body must be a JSON object');
+  const externalRef = cleanRef(input.externalRef);
+  if (!externalRef || /[\u0000-\u001f\u007f]/.test(externalRef)) {
+    return fail('externalRef is required (bot order id or telegram id)', 'externalRef');
+  }
+  const planId = typeof input.planId === 'string' ? input.planId.trim() : '';
+  const username = typeof input.username === 'string' ? input.username.trim() : '';
+  if (username.length > 48 || /[\u0000-\u001f\u007f]/.test(username)) {
+    return fail('username must be at most 48 characters', 'username');
+  }
+  const num = (
+    v: unknown,
+    field: string,
+    max: number,
+    integer: boolean,
+  ): { value: number | null; error?: string } => {
+    if (v === undefined || v === null) return { value: null };
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > max || (integer && !Number.isInteger(v))) {
+      return { value: null, error: `${field} must be a number between 0 and ${max}` };
+    }
+    return { value: v };
+  };
+  const days = num(input.expireDays, 'expireDays', 3650, true);
+  if (days.error) return fail(days.error, 'expireDays');
+  const traffic = num(input.trafficLimitGB, 'trafficLimitGB', 100000, false);
+  if (traffic.error) return fail(traffic.error, 'trafficLimitGB');
+  const devices = num(input.deviceLimit, 'deviceLimit', DEVICE_LIMIT_MAX, true);
+  if (devices.error) return fail(devices.error, 'deviceLimit');
+  if (!planId && days.value === null) {
+    return fail('planId or expireDays is required', 'planId');
+  }
+  const idempotencyKey = cleanRef(idempotencyHeader) || cleanRef(input.idempotencyKey);
+  return {
+    ok: true,
+    value: {
+      externalRef,
+      planId,
+      username,
+      expireDays: days.value,
+      trafficLimitGB: traffic.value,
+      deviceLimit: devices.value,
+      idempotencyKey,
+    },
+  };
+}
+
+export interface SalesRenewInput {
+  planId: string;
+  addDays: number | null;
+  addTrafficGB: number;
+  idempotencyKey: string;
+}
+
+export function validateSalesRenewInput(
+  input: unknown,
+  idempotencyHeader?: string,
+): ValidationResult<SalesRenewInput> {
+  const body = isPlainObject(input) ? input : {};
+  const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+  let addDays: number | null = null;
+  if (body.addDays !== undefined && body.addDays !== null) {
+    if (typeof body.addDays !== 'number' || !Number.isInteger(body.addDays) || body.addDays < 0 || body.addDays > 3650) {
+      return fail('addDays must be an integer between 0 and 3650', 'addDays');
+    }
+    addDays = body.addDays;
+  }
+  let addTrafficGB = 0;
+  if (body.addTrafficGB !== undefined && body.addTrafficGB !== null) {
+    if (typeof body.addTrafficGB !== 'number' || !Number.isFinite(body.addTrafficGB) || body.addTrafficGB < 0 || body.addTrafficGB > 100000) {
+      return fail('addTrafficGB must be a number between 0 and 100000', 'addTrafficGB');
+    }
+    addTrafficGB = body.addTrafficGB;
+  }
+  if (!planId && addDays === null) return fail('planId or addDays is required', 'planId');
+  return {
+    ok: true,
+    value: {
+      planId,
+      addDays,
+      addTrafficGB,
+      idempotencyKey: cleanRef(idempotencyHeader) || cleanRef(body.idempotencyKey),
+    },
+  };
+}
+
+/** Aggregate view of one sold profile (all configs of the group). */
+export function buildSalesUserView(
+  members: StoredConfig[],
+  subscription: Record<string, string>,
+  now: Date = new Date(),
+): Record<string, unknown> {
+  const primary = members[0];
+  const expireAt = members.reduce<string | null>(
+    (max, c) => (c.expireAt && (!max || c.expireAt > max) ? c.expireAt : max),
+    null,
+  );
+  const usedBytes = members.reduce((sum, c) => sum + (c.trafficUsedBytes || 0), 0);
+  const limitGB = primary?.trafficLimitGB || 0;
+  const enabled = members.some((c) => c.status === 'active');
+  const expired = Boolean(expireAt && Date.parse(expireAt) <= now.getTime());
+  return {
+    userId: primary?.groupId || primary?.id || '',
+    externalRef: primary?.externalRef || '',
+    username: primary?.remark || '',
+    enabled: enabled && !expired,
+    expired,
+    expireAt,
+    expireDays: primary?.expireDays || 0,
+    trafficLimitGB: limitGB,
+    trafficUsedBytes: usedBytes,
+    trafficRemainingBytes:
+      limitGB > 0 ? Math.max(0, Math.round(limitGB * 1024 ** 3) - usedBytes) : null,
+    deviceLimit: primary?.deviceLimit || 0,
+    protocols: [...new Set(members.map((c) => normalizeProtocol(c.protocol)))],
+    configCount: members.length,
+    subscription,
+  };
+}
+
+/** Backup export must never carry API keys (even hashed) or the
+ *  idempotency ledger; the admin re-creates keys after a restore. */
+export function stripBackupSecrets<T extends Record<string, any>>(data: T): T {
+  const clone = JSON.parse(JSON.stringify(data)) as Record<string, any>;
+  delete clone.apiTokens;
+  if (clone.sales && typeof clone.sales === 'object') {
+    clone.sales = { locationOutboundIds: clone.sales.locationOutboundIds || [] };
+  }
+  return clone as T;
+}
+
 
 // --- Public (secret-free) views for the token API ---------------------------
 

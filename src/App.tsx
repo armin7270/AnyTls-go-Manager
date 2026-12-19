@@ -89,6 +89,7 @@ import type {
   UpdateCheckResponse,
   PanelUpdateState,
   ApiTokenView,
+  SalesSettingsView,
   AmneziaWgView,
   SecurityView,
   SavedPlan,
@@ -2598,7 +2599,7 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
   const [apiBasePath, setApiBasePath] = useState('/api/v1');
   const [rateLimit, setRateLimit] = useState(120);
   const [name, setName] = useState('');
-  const [scope, setScope] = useState<'read' | 'write'>('read');
+  const [scope, setScope] = useState<'read' | 'write' | 'sales'>('read');
   const [expiryDays, setExpiryDays] = useState('0');
   const [password, setPassword] = useState('');
   const [createdToken, setCreatedToken] = useState('');
@@ -2631,7 +2632,7 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
       const res = await api.createApiToken({
         currentPassword: password,
         name: name.trim(),
-        scopes: scope === 'write' ? ['read', 'write'] : ['read'],
+        scopes: scope === 'write' ? ['read', 'write'] : scope === 'sales' ? ['sales'] : ['read'],
         expiresInDays: days,
       });
       setCreatedToken(res.token);
@@ -2739,8 +2740,8 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
               <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
                 {token.tokenHint}
               </span>
-              <span className={token.scopes.includes('write') ? 'badge badge-amber' : 'badge badge-blue'}>
-                {token.scopes.includes('write') ? 'read+write' : 'read'}
+              <span className={token.scopes.includes('sales') ? 'badge badge-green' : token.scopes.includes('write') ? 'badge badge-amber' : 'badge badge-blue'}>
+                {token.scopes.includes('sales') ? 'sales' : token.scopes.includes('write') ? 'read+write' : 'read'}
               </span>
               {token.expired ? (
                 <span className="badge badge-red">{t('apiTokenExpired')}</span>
@@ -2773,9 +2774,10 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={48} />
         </Field>
         <Field label={t('apiTokenScope')}>
-          <select className="input" value={scope} onChange={(e) => setScope(e.target.value as 'read' | 'write')}>
+          <select className="input" value={scope} onChange={(e) => setScope(e.target.value as 'read' | 'write' | 'sales')}>
             <option value="read">{t('apiScopeRead')}</option>
             <option value="write">{t('apiScopeWrite')}</option>
+            <option value="sales">{t('apiScopeSales')}</option>
           </select>
         </Field>
         <Field label={t('apiTokenExpiryDays')}>
@@ -2811,6 +2813,115 @@ function ApiTokensSection({ askConfirm }: { askConfirm: (state: ConfirmState) =>
         <KeyRound size={16} />
         {t('apiTokenCreate')}
       </button>
+    </div>
+  );
+}
+
+
+function SalesSection() {
+  const { t, toast, copyText } = useUi();
+  const [view, setView] = useState<SalesSettingsView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const refresh = useCallback(async () => {
+    try {
+      setView(await api.getSalesSettings());
+    } catch {
+      setView(null);
+    }
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const toggle = async (id: string) => {
+    if (!view || busy) return;
+    const selected = view.locationOutboundIds.includes(id)
+      ? view.locationOutboundIds.filter((x) => x !== id)
+      : [...view.locationOutboundIds, id];
+    if (selected.length > view.locationCap) {
+      setError(t('salesLocationCap', { count: view.locationCap }));
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.updateSalesSettings(selected);
+      setView({ ...view, locationOutboundIds: selected });
+      toast(t('salesSaved'));
+    } catch (err) {
+      setError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const salesBaseUrl = view ? `${window.location.origin}${view.salesBasePath}` : '';
+  return (
+    <div
+      className="rounded-[20px] p-4 flex flex-col gap-3"
+      style={{
+        background: 'var(--surface2)',
+        border: '1px solid var(--border)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+      }}
+    >
+      <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+        {t('salesHint')}
+      </p>
+      {view === null ? (
+        <Loader2 size={18} className="spin" />
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="badge badge-blue">
+              {t('apiBaseUrl')}:{' '}
+              <span className="mono" dir="ltr">
+                {salesBaseUrl}
+              </span>
+            </span>
+            <button type="button" className="btn btn-sm" onClick={() => copyText(salesBaseUrl)}>
+              <Copy size={14} />
+              {t('copy')}
+            </button>
+          </div>
+          <p className="text-sm font-bold">{t('salesLocations')}</p>
+          {view.locations.length === 0 ? (
+            <p className="text-sm" style={{ color: 'var(--muted)' }}>
+              {t('salesNoLocations')}
+            </p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {view.locations.map((loc) => (
+                <label
+                  key={loc.id}
+                  className="flex items-center gap-2 rounded-xl px-3 py-2 text-sm cursor-pointer"
+                  style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={view.locationOutboundIds.includes(loc.id)}
+                    disabled={busy}
+                    onChange={() => void toggle(loc.id)}
+                  />
+                  <span className="font-bold">{loc.label}</span>
+                  <span className="badge">{loc.type}</span>
+                </label>
+              ))}
+            </div>
+          )}
+          <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>
+            {t('salesPlansHint')}:{' '}
+            {view.plans.map((p) => `${p.name} (${p.expireDays})`).join('، ') || '—'}
+          </p>
+        </>
+      )}
+      {error && (
+        <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -4049,6 +4160,9 @@ function SettingsModal({
 
       {sectionTitle(<KeyRound size={18} />, t('secApiTokens'))}
       <ApiTokensSection askConfirm={askConfirm} />
+
+      {sectionTitle(<KeyRound size={18} />, t('secSales'))}
+      <SalesSection />
 
       {sectionTitle(<History size={18} />, t('secAudit'))}
       {audit === null ? (
