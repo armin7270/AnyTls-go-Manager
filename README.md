@@ -1,11 +1,11 @@
 # TipsTopNetwork TipUI
 
-پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 و WireGuard و AmneziaWG زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
+پنل مدیریت وب چندپروتکلی TipsTopNetwork: ‏AnyTLS و VLESS Reality/WebSocket/gRPC و VMess و Trojan و Shadowsocks 2022 و TUIC و ShadowTLS و SSH و Hysteria2 و AmneziaWG زیر یک پروفایل کاربر و یک اشتراک واحد. هسته AnyTLS بر پایه [anytls/anytls-go](https://github.com/anytls/anytls-go) است.
 فورک پنل: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
 The TipsTopNetwork multi-protocol web panel: AnyTLS, VLESS
 Reality/WebSocket/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, ShadowTLS, SSH,
-Hysteria2, WireGuard and AmneziaWG under one user profile and one subscription. The AnyTLS core
+Hysteria2 and AmneziaWG under one user profile and one subscription. The AnyTLS core
 is based on [anytls/anytls-go](https://github.com/anytls/anytls-go).
 Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go-Manager)
 
@@ -315,23 +315,8 @@ subscription before enabling SSL; since 1.0.7 SSL setup rejects such a
 conflict before changing anything and never kills a process. IP certificates (SSL submenu option 6) are
 short-lived via acme.sh; a domain is always the stable choice.
 
-## WireGuard و Tailscale — WireGuard & Tailscale (از 1.2.7)
+## Tailscale (از 1.2.7)
 
-- **WireGuard کرنلی:** یک اینترفیس مشترک `tipwg0` برای همه کاربران
-  WireGuard؛ هر کاربر peer جدا با کلید و IP داخلی اختصاصی خودش
-  (پیش‌فرض پورت UDP ‏51820 و زیرشبکه `10.66.0.0/24`، قابل تنظیم در
-  بخش WireGuard پنل همراه DNS و MTU و چرخش کلید سرور با رمز فعلی).
-  زیر همان پروفایل و اشتراک واحد کاربر است: در پروفایل TipPro به‌صورت
-  endpoint کنار بقیه پروتکل‌ها می‌نشیند (AnyTLS پیش‌فرض selector
-  می‌ماند) و لینک `wireguard://`، فایل `.conf` و QR استاندارد (اپ
-  رسمی WireGuard مستقیم می‌خواند) و خروجی Clash هم دارد. شمارش
-  ترافیک دقیق per-peer از کرنل است، پس سقف حجم و انقضا و غیرفعال‌کردن
-  شخصی اعمال می‌شود و حذف یک کاربر بقیه را قطع نمی‌کند. خروجی NAT
-  مستقیم است و مسیریابی outbound روی آن اعمال نمی‌شود؛ تونل فقط
-  IPv4 است. نصب‌کننده `wireguard-tools` و `iproute2` را نصب و
-  IPv4 forwarding را فعال می‌کند، ولی تا ساخت اولین کاربر WireGuard
-  هیچ اینترفیس/کلیدی ساخته نمی‌شود. **پورت UDP باید در فایروال
-  ارائه‌دهنده/VPS هم باز باشد.**
 - **Tailscale (اختیاری):** در بخش خروجی‌ها یک outbound از نوع
   Tailscale بسازید: auth key فقط نوشتنی است (هرگز به مرورگر
   برنمی‌گردد و در لاگ/گزارش ماسک است)، hostname نود، آدرس Headscale
@@ -340,26 +325,14 @@ short-lived via acme.sh; a domain is always the stable choice.
   می‌شود و هر inbound به‌عنوان دستگاه جدا وارد tailnet می‌شود؛
   بازه `100.64.0.0/10` خودکار به همین endpoint مسیریابی می‌شود.
 
-**WireGuard & Tailscale (since 1.2.7):** one shared kernel interface
-`tipwg0` for every WireGuard user — each user is a separate peer with
-their own keys and dedicated tunnel IP (default UDP 51820,
-`10.66.0.0/24`; port/subnet/DNS/MTU and server-key rotation live in
-the panel's WireGuard section). It sits in the same unified
-profile/subscription: a sing-box endpoint in the TipPro profile
-(AnyTLS stays the selector default), `wireguard://` link, standard
-`.conf` download and QR (imported directly by the official WireGuard
-apps) and Clash output. Traffic counting is exact per peer from the
-kernel, so personal cap/expiry/disable apply and deleting one user
-never cuts the others. Egress is direct NAT (outbound routing does
-not apply); IPv4 tunnel only. The installer adds `wireguard-tools` +
-`iproute2` and enables IPv4 forwarding, but no interface/key exists
-until the first WireGuard user. **Open the UDP port in the provider
-firewall too.** Tailscale is an optional outbound type: write-only
+**Tailscale (since 1.2.7):** an optional outbound type: write-only
 auth key (masked everywhere), node hostname, Headscale control URL
 (empty = Tailscale SaaS), exit node or advertise-as-exit,
 accept-routes and advertised routes; sing-box engines only, each
 inbound joins the tailnet as its own device, and `100.64.0.0/10` is
-routed to the endpoint automatically.
+routed to the endpoint automatically. (Plain WireGuard was removed
+in 1.2.29 — blocked on Iranian paths; AmneziaWG is the kernel
+protocol.)
 
 ## AmneziaWG (از 1.2.12)
 
@@ -411,7 +384,7 @@ user. Real server/phone testing is still pending.
   نمونه استفاده‌نشده اجرا نمی‌شود. در فرم هر کانفیگ هم می‌شود خروجی/
   لوکیشن همان کانفیگ را انتخاب کرد (پیش‌فرض سراسری اگر انتخاب نشود)؛
   قوانین مسیریابی اول بررسی می‌شوند. روی sing-box/Xray/Hysteria2 اعمال
-  می‌شود؛ AnyTLS تکی، SSH و WireGuard/AmneziaWG کرنلی همیشه مستقیم‌اند.
+  می‌شود؛ AnyTLS تکی، SSH و AmneziaWG کرنلی همیشه مستقیم‌اند.
 - **صادقانه:** این خروجی‌ها فقط TCP هستند و سرعتشان کمتر است؛ UDP رد
   نمی‌شود و هرگز پنهانی مستقیم نمی‌رود (قانون UDP به آن‌ها هشدار
   می‌گیرد). کشور Tor تضمینی نیست؛ وضعیت زنده، IP و کشور واقعی خروجی و
@@ -425,7 +398,7 @@ runs one local-only SOCKS5 sidecar per used instance (server-allocated
 port 19000-19999) and each config can pick its own outbound/location
 in its form (global default otherwise; routing rules still win first).
 Applies on sing-box/Xray/Hysteria2; single AnyTLS, SSH and kernel
-WireGuard/AmneziaWG stay direct. Honestly TCP-only and slower; UDP
+AmneziaWG stays direct. Honestly TCP-only and slower; UDP
 never passes and is never silently sent direct, and the Tor country is
 not guaranteed — live status, real exit IP/country and a test button
 are shown in the Outbounds section. Since 1.2.18 the Psiphon base config is supplied automatically by the panel (nothing to paste, unrelated to VLESS); a custom base config is optional/advanced. The installer
@@ -451,7 +424,7 @@ and never block the panel.
 - **سقف دستگاه هر کاربر:** در فرم کاربر/پروفایل (۰ = نامحدود). صادقانه:
   پنل برای بیشتر موتورها هویت دقیق هر اتصال را ندارد، پس IPهای متمایز
   دیده‌شده در ۲۴ ساعت اخیر (از دریافت اشتراک و endpointهای
-  WireGuard/AmneziaWG) شمرده و روی کارت کاربر نشان داده می‌شود؛ عبور
+  AmneziaWG) شمرده و روی کارت کاربر نشان داده می‌شود؛ عبور
   از سقف فقط هشدار است و هیچ مشتری‌ای قطع یا قفل نمی‌شود. NAT و IP
   مشترک و عوض‌شدن IP اینترنت موبایل می‌تواند عدد را بالا نشان دهد.
 - **پلن ذخیره‌شده و CSV کاربران:** بخش «پلن‌ها و CSV» پلن (نام، حجم،
@@ -475,7 +448,7 @@ sign-ins in 15 minutes (15 min, doubling to a 24 h cap; even correct
 credentials get 429 while blocked) with the block list and unblock
 (password required) in Settings. The per-user device limit
 (0 = unlimited) honestly counts distinct client IPs seen in the
-last 24 h (subscription fetches, WireGuard/AmneziaWG endpoints)
+last 24 h (subscription fetches, AmneziaWG endpoints)
 across the profile and is warning-only — nobody is cut off; NAT,
 shared IPs and mobile IP churn can inflate the count. The Plans &
 CSV section stores named plans (traffic, duration, device limit,

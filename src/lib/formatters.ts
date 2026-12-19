@@ -165,8 +165,8 @@ export function subscriptionFetchWarning(origin: string): boolean {
 export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
   // Kernel protocols have no share-link form the panel can mint from
   // the admin view (the peer private key never leaves the server):
-  // WireGuard/AmneziaWG links and .conf come from the subscription.
-  if (config.protocol === 'wireguard' || config.protocol === 'amneziawg') return '';
+  // AmneziaWG links and .conf come from the subscription.
+  if (config.protocol === 'amneziawg') return '';
   const cleanHost = (host || '127.0.0.1').trim();
   if (config.protocol === 'ssh') {
     return `ssh://${encodeURIComponent(config.sshUsername || 'tip-tunnel')}:${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
@@ -245,7 +245,7 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
  * TipPro's own settings (see the in-panel guide).
  */
 export function generateSingBoxJson(config: AnyTlsConfig, host: string): string {
-  if (config.protocol === 'wireguard' || config.protocol === 'amneziawg') {
+  if (config.protocol === 'amneziawg') {
     // The real endpoint (with the peer private key) is only in the
     // user's TipPro subscription; never fabricate one here.
     return JSON.stringify({ _note: 'Use the TipPro subscription link for this profile: it contains the kernel endpoint.' }, null, 2);
@@ -454,9 +454,6 @@ function yamlQuote(value: string): string {
 export function generateClashYaml(config: AnyTlsConfig, host: string): string {
   if (config.protocol === 'amneziawg') {
     return '# AmneziaWG is not supported by Clash/Mihomo; use the TipPro subscription or the AmneziaWG .conf instead.\nproxies: []\n';
-  }
-  if (config.protocol === 'wireguard') {
-    return '# WireGuard for this profile comes from the TipPro subscription or the .conf download.\nproxies: []\n';
   }
   const cleanHost = (host || '127.0.0.1').trim();
   const cleanSni = effectiveSni(config.sni);

@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.28');
+  assert.equal(PANEL_VERSION, '1.2.29');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -188,7 +188,7 @@ test('engine matrix is honest: anytls on consolidated sing-box, sshd direct, hys
   assert.deepEqual(hy.protocolRouting, []);
   assert.deepEqual(outboundEngineSupport('vless').protocolRouting, ['http', 'tls', 'quic', 'bittorrent']);
   assert.equal(outboundEngineSupport('trojan').protocolRouting.length, 9);
-  assert.equal(outboundEngineMatrix().length, 13); // one row per protocol (1.2.27: AnyTLS single sing-box row)
+  assert.equal(outboundEngineMatrix().length, 12); // one row per protocol (1.2.27: AnyTLS single sing-box row)
 });
 
 test('factory settings reproduce the 1.2.4 core configs exactly', () => {
@@ -500,7 +500,6 @@ test('builders: tor/psiphon become local SOCKS (tcp) on sing-box/xray/hysteria',
   assert.equal(outboundEngineSupport('anytls', false).tor, true);
   assert.equal(outboundEngineSupport('anytls', true).psiphon, true);
   assert.equal(outboundEngineSupport('ssh').psiphon, false);
-  assert.equal(outboundEngineSupport('wireguard').tor, false);
   assert.equal(outboundEngineSupport('amneziawg').psiphon, false);
   // Per-config pick overrides the global default for that inbound.
   const perConfig = outboundSettingsForConfig(s, 'ob-psi-de');

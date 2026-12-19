@@ -13,7 +13,6 @@ import {
   AWG_INBOUND_ID,
   AWG_DEFAULT_PORT,
   AWG_DEFAULT_SUBNET,
-  WG_DEFAULT_SUBNET,
   defaultAmneziaWgSettings,
   normalizeAmneziaWgSettings,
   validateAmneziaWgSettingsInput,
@@ -89,12 +88,11 @@ function awgParams(overrides: Partial<LinkParams> = {}): LinkParams {
 }
 
 test('1.2.15 version, constants, defaults carry no key/params (migration inert)', () => {
-  assert.equal(PANEL_VERSION, '1.2.28');
+  assert.equal(PANEL_VERSION, '1.2.29');
   assert.equal(AWG_INTERFACE, 'tipawg0');
   assert.equal(AWG_INBOUND_ID, 'amneziawg-tipawg0');
   assert.equal(AWG_DEFAULT_PORT, 51821);
   assert.equal(AWG_DEFAULT_SUBNET, '10.67.0.0/24');
-  assert.notEqual(AWG_DEFAULT_SUBNET, WG_DEFAULT_SUBNET);
   const d = defaultAmneziaWgSettings();
   assert.equal(d.port, 51821);
   assert.equal(d.subnet, AWG_DEFAULT_SUBNET);
@@ -179,16 +177,16 @@ test('settings input validation incl. optional obfuscation', () => {
   assert.equal(badPort.ok, false);
 });
 
-test('address allocation: unique, lowest-first, separate from WireGuard', () => {
+test('address allocation: unique, lowest-first', () => {
   const settings = defaultAmneziaWgSettings();
   assert.equal(allocateAmneziaWgAddress(settings, []), '10.67.0.2/32');
   assert.equal(
     allocateAmneziaWgAddress(settings, [cfg(), cfg({ id: 'x', awgAddress: '10.67.0.4/32' })]),
     '10.67.0.3/32',
   );
-  // A WireGuard peer never consumes an AmneziaWG address.
-  const wgPeer = cfg({ id: 'wg', protocol: 'wireguard', wgAddress: '10.67.0.2/32', awgAddress: undefined });
-  assert.equal(allocateAmneziaWgAddress(settings, [wgPeer]), '10.67.0.2/32');
+  // A non-AmneziaWG config never consumes an AmneziaWG address.
+  const other = cfg({ id: 'x2', protocol: 'ssh', awgAddress: undefined });
+  assert.equal(allocateAmneziaWgAddress(settings, [other]), '10.67.0.2/32');
   // Full subnet -> null (honest failure, no wrap-around).
   const tiny = { ...settings, subnet: '10.67.0.0/30' };
   assert.equal(allocateAmneziaWgAddress(tiny, [cfg()]), null);

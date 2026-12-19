@@ -49,7 +49,7 @@ test('1.1.7 four protocols of one user become ONE profile card', () => {
   // AnyTLS first (default), then VLESS, SSH, Hysteria2.
   assert.deepEqual(mine.protocols, ['anytls', 'vless', 'ssh', 'hysteria2']);
   assert.equal(mine.primary.protocol, 'anytls');
-  assert.deepEqual(mine.missingProtocols, ['vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg']);
+  assert.deepEqual(mine.missingProtocols, ['vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg']);
   assert.equal(mine.runningCount, 4);
 });
 
@@ -59,7 +59,7 @@ test('1.1.7 legacy rows without groupId group by remark, missing protocols liste
     cfg({ groupId: undefined, protocol: 'ssh', remark: 'KHODAM.mobile' }),
   ]);
   assert.equal(profiles.length, 1);
-  assert.deepEqual(profiles[0].missingProtocols, ['vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'hysteria2', 'tuic', 'shadowtls', 'wireguard', 'amneziawg']);
+  assert.deepEqual(profiles[0].missingProtocols, ['vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'hysteria2', 'tuic', 'shadowtls', 'amneziawg']);
 });
 
 test('1.1.7 profile totals: traffic sum, limit sum, nearest expiry, aggregate status', () => {

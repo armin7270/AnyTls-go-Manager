@@ -14,9 +14,9 @@ import {
 } from '../server/core.ts';
 
 test('All covers every panel protocol exactly once', () => {
-  assert.equal(ALL_CONFIG_PROTOCOLS.length, 13);
-  assert.equal(new Set(ALL_CONFIG_PROTOCOLS).size, 13);
-  for (const p of ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg']) {
+  assert.equal(ALL_CONFIG_PROTOCOLS.length, 12);
+  assert.equal(new Set(ALL_CONFIG_PROTOCOLS).size, 12);
+  for (const p of ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg']) {
     assert.ok(ALL_CONFIG_PROTOCOLS.includes(p as never), p);
   }
 });
@@ -26,7 +26,7 @@ test('location egress only on engines that can really do it', () => {
     assert.equal(supportsLocationEgress(p), true, p);
   }
   // 1.2.28: UDP-native TUIC/Hysteria2 get no location twin (TCP-only exits).
-  for (const p of ['ssh', 'wireguard', 'amneziawg', 'tuic', 'hysteria2']) {
+  for (const p of ['ssh', 'amneziawg', 'tuic', 'hysteria2']) {
     assert.equal(supportsLocationEgress(p), false, p);
   }
 });

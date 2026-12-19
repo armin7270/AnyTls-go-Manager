@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.28';
+export const PANEL_VERSION = '1.2.29';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -68,7 +68,7 @@ export function allocateShadowTlsInnerPort(
   for (const c of configs) {
     if (excludeId && c.id === excludeId) continue;
     const proto = normalizeProtocol(c.protocol);
-    if (proto !== 'hysteria2' && proto !== 'tuic' && proto !== 'wireguard' && proto !== 'amneziawg') {
+    if (proto !== 'hysteria2' && proto !== 'tuic' && proto !== 'amneziawg') {
       if (typeof c.port === 'number') used.add(c.port);
     }
     if (proto === 'shadowtls' && typeof c.shadowtlsInnerPort === 'number') used.add(c.shadowtlsInnerPort);
@@ -529,7 +529,7 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard' | 'amneziawg';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg';
 /** TUIC congestion control (1.2.1); bbr is the sensible default. */
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 export const TUIC_CONGESTIONS: TuicCongestion[] = ['bbr', 'cubic', 'new_reno'];
@@ -542,7 +542,7 @@ export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
     value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess' ||
     value === 'trojan' || value === 'ss2022' || value === 'tuic' || value === 'shadowtls' ||
-    value === 'wireguard' || value === 'amneziawg'
+    value === 'amneziawg'
     ? value
     : 'anytls';
 }
@@ -559,14 +559,14 @@ export function isSingBoxProtocol(p: unknown): boolean {
 /** UDP-only protocols (own UDP port, ufw UDP rules). */
 export function isUdpProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' || v === 'tuic' || v === 'wireguard' || v === 'amneziawg';
+  return v === 'hysteria2' || v === 'tuic' || v === 'amneziawg';
 }
-/** Kernel-interface protocols (1.2.7 WireGuard, 1.2.12 AmneziaWG):
+/** Kernel-interface protocol (AmneziaWG):
  *  one shared interface per protocol, one peer per user, exact
  *  per-peer counting, direct NAT egress. */
 export function isKernelProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'wireguard' || v === 'amneziawg';
+  return v === 'amneziawg';
 }
 /** UUID-credential protocols (client UUID stored in password). */
 export function isUuidProtocol(p: unknown): boolean {
@@ -575,11 +575,11 @@ export function isUuidProtocol(p: unknown): boolean {
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : v === 'tuic' ? 10 : v === 'wireguard' ? 11 : 12;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : v === 'tuic' ? 10 : 11;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : v === 'wireguard' ? 'WireGuard' : v === 'amneziawg' ? 'AmneziaWG' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : v === 'amneziawg' ? 'AmneziaWG' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -608,7 +608,7 @@ export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 're
  */
 export const SHARED_INBOUND_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
-  'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'wireguard', 'amneziawg',
+  'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'amneziawg',
 ];
 export function isSharedInboundProtocol(p: unknown): boolean {
   return SHARED_INBOUND_PROTOCOLS.includes(normalizeProtocol(p));
@@ -767,19 +767,6 @@ export interface StoredConfig {
   extraHosts?: string[];
   /** External subscriptions merged into this config's subscription. */
   externalSubs?: ExternalSub[];
-  /** WireGuard (1.2.7): per-user peer on the one kernel interface.
-   *  Client private key is a client credential (delivered only inside
-   *  that user's subscription / .conf / QR); the server key lives in
-   *  AppData.wireguard and never leaves the server. */
-  wgPrivateKey?: string;
-  wgPublicKey?: string;
-  wgPresharedKey?: string;
-  /** Dedicated tunnel address with /32, e.g. 10.66.0.2/32. */
-  wgAddress?: string;
-  /** Last `wg show transfer` counters for exact per-peer accounting. */
-  wgLastRxBytes?: number | null;
-  wgLastTxBytes?: number | null;
-  wgLastHandshakeAt?: string | null;
   /** AmneziaWG (1.2.12): per-user peer on the one tipawg0 interface.
    *  Same credential rules as WireGuard; the server key + obfuscation
    *  parameters live in AppData.amneziawg. */
@@ -796,7 +783,7 @@ export interface StoredConfig {
    *  user profile; 0/absent = unlimited. Warning-only (see core notes). */
   deviceLimit?: number;
   /** Recently seen client IPs (1.2.14): subscription fetches and
-   *  WireGuard/AmneziaWG peer endpoints only — the sources the panel
+   *  AmneziaWG peer endpoints only — the sources the panel
    *  can honestly attribute to this user. Capped + pruned. */
   seenIps?: SeenIpEntry[];
   /** Last device-limit audit warning (spam guard, 1.2.14). */
@@ -867,9 +854,6 @@ export interface AppData {
   outboundSettings?: OutboundSettings;
   /** API access tokens (1.2.6); only SHA-256 hashes are stored. */
   apiTokens?: ApiTokenRecord[];
-  /** WireGuard server (1.2.7): one kernel interface, one peer per user.
-   *  Missing on pre-1.2.7 data = defaults, no key until first use. */
-  wireguard?: WireGuardSettings;
   /** AmneziaWG server (1.2.12): one kernel interface, one peer per
    *  user. Missing on pre-1.2.12 data = defaults, no key/obfuscation
    *  until first use. */
@@ -899,7 +883,7 @@ export interface AppData {
 //  3) Per-user device limit: distinct recently-seen IPs. Honest scope:
 //     most engines give the panel no reliable per-connection client IP,
 //     so seen IPs come only from sources the panel can attribute to the
-//     user — subscription fetches and WireGuard/AmneziaWG peer
+//     user — subscription fetches and AmneziaWG peer
 //     endpoints. NAT/shared IPs count once, one person on mobile data
 //     can appear as several IPs. Therefore this is display + warning
 //     only; it never hard-cuts a real customer.
@@ -1295,7 +1279,7 @@ export function normalizeLoginGuard(raw: unknown): LoginGuardRecord[] {
 
 // --- 3) Device limit (seen IPs, warning-only) --------------------------------
 
-export type SeenIpSource = 'subscription' | 'wireguard' | 'amneziawg';
+export type SeenIpSource = 'subscription' | 'amneziawg';
 
 export interface SeenIpEntry {
   ip: string;
@@ -1326,7 +1310,7 @@ export function normalizeSeenIps(raw: unknown, now: Date = new Date()): SeenIpEn
     }
     if (now.getTime() - Date.parse(item.lastSeenAt) > DEVICE_SEEN_RETENTION_MS) continue;
     const source: SeenIpSource =
-      item.source === 'wireguard' || item.source === 'amneziawg' ? item.source : 'subscription';
+      item.source === 'amneziawg' ? item.source : 'subscription';
     const existing = byIp.get(ip);
     if (!existing || Date.parse(item.lastSeenAt) > Date.parse(existing.lastSeenAt)) {
       byIp.set(ip, { ip, lastSeenAt: item.lastSeenAt, source });
@@ -1774,7 +1758,7 @@ export function validateUsersCsv(text: unknown): CsvImportResult {
   }
   const protocols: ConfigProtocol[] = [
     'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
-    'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg',
+    'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg',
   ];
   const rows: CsvImportRow[] = [];
   const errors: Array<{ row: number; error: string }> = [];
@@ -3128,41 +3112,32 @@ export function outboundSummary(settings?: OutboundSettings | null): string {
 
 
 // ---------------------------------------------------------------------------
-// WireGuard server (1.2.7): ONE kernel interface (tipwg0), one peer per
-// user config, under the same unified profile/subscription as every other
-// protocol. Clean-room TipUI design:
-// - The server keypair + UDP port + tunnel subnet + DNS + MTU live in
-//   AppData.wireguard; each user config carries its own client keypair,
-//   preshared key and dedicated /32 tunnel address.
-// - All WireGuard configs share inboundId WG_INBOUND_ID and the settings
-//   port, so the existing shared-inbound lifecycle rebuilds the peer set
-//   when a user is created/disabled/expired/deleted — only that peer is
-//   removed, nobody else is cut off.
-// - Traffic is counted EXACTLY per peer from `wg show tipwg0 transfer`
-//   (rx+tx deltas), so the personal cap, first-use expiry and online
-//   indicator work per user like single configs. nftables port counters
-//   are deliberately NOT used for WireGuard (they would double-count and
-//   cannot separate peers on the shared UDP port).
-// - Egress is kernel NAT (masquerade) + forwarding managed by the panel
-//   in its own nftables table; chained/WARP/Tailscale outbound routing
-//   does not apply to kernel WireGuard and the UI says so honestly.
-// - IPv4 tunnel only: AllowedIPs is 0.0.0.0/0 and clients get no IPv6
-//   address, so IPv6 cannot bypass or black-hole inside the tunnel.
+// AmneziaWG server (1.2.12; plain WireGuard removed in 1.2.29 —
+// blocked on Iranian paths, Armin's order): ONE kernel interface
+// (tipawg0), one peer per user config, under the same unified
+// profile/subscription as every other protocol. The shared key/
+// subnet/transfer helpers below keep their WireGuard names because
+// AmneziaWG is wire-format compatible and uses the same tooling.
+// - Server keypair + obfuscation + UDP port + tunnel subnet + DNS +
+//   MTU live in AppData.amneziawg; each user config carries its own
+//   client keypair, preshared key and dedicated /32 tunnel address.
+// - Traffic is counted EXACTLY per peer from `awg show tipawg0
+//   transfer` (rx+tx deltas); nftables port counters are deliberately
+//   NOT used (double-count, cannot separate peers on the shared port).
+// - Egress is kernel NAT (masquerade) + forwarding in the panel's own
+//   nftables table; chained/WARP/Tailscale routing does not apply and
+//   the UI says so honestly. IPv4 tunnel only (AllowedIPs 0.0.0.0/0).
 // ---------------------------------------------------------------------------
 
-export const WG_INTERFACE = 'tipwg0';
-export const WG_INBOUND_ID = 'wireguard-tipwg0';
-export const WG_DEFAULT_PORT = 51820;
-export const WG_DEFAULT_SUBNET = '10.66.0.0/24';
 export const WG_DEFAULT_DNS = ['1.1.1.1', '1.0.0.1'];
 export const WG_DEFAULT_MTU = 1420;
 export const WG_ALLOWED_IPS = ['0.0.0.0/0'];
 export const WG_KEEPALIVE_SEC = 25;
 
 export interface WireGuardSettings {
-  /** Shared UDP listen port of the tipwg0 interface. */
+  /** Shared UDP listen port of the tipawg0 interface. */
   port: number;
-  /** Private IPv4 tunnel subnet, e.g. 10.66.0.0/24 (server is .1). */
+  /** Private IPv4 tunnel subnet, e.g. 10.67.0.0/24 (server is .1). */
   subnet: string;
   /** DNS servers handed to clients (inside the tunnel). */
   dns: string[];
@@ -3170,15 +3145,6 @@ export interface WireGuardSettings {
   /** Server private key. Server-side only; never sent to UI/API/logs. */
   serverPrivateKey?: string;
   serverPublicKey?: string;
-}
-
-export function defaultWireGuardSettings(): WireGuardSettings {
-  return {
-    port: WG_DEFAULT_PORT,
-    subnet: WG_DEFAULT_SUBNET,
-    dns: [...WG_DEFAULT_DNS],
-    mtu: WG_DEFAULT_MTU,
-  };
 }
 
 function ipv4ToNum(ip: string): number {
@@ -3225,74 +3191,11 @@ function cleanWireGuardDns(raw: unknown): string[] {
   return out;
 }
 
-/**
- * Safe migration for stored WireGuard settings: missing data (every
- * pre-1.2.7 install/backup) becomes the defaults with NO server key —
- * the key is generated lazily on first WireGuard use, so upgrading
- * alone changes nothing on the server. Invalid stored fields fall back
- * to defaults; a valid stored keypair is preserved untouched.
- */
-export function normalizeWireGuardSettings(raw: unknown): WireGuardSettings {
-  const d = defaultWireGuardSettings();
-  if (!isPlainObject(raw)) return d;
-  const port = Number(raw.port);
-  const mtu = Number(raw.mtu);
-  const dns = cleanWireGuardDns(raw.dns);
-  const out: WireGuardSettings = {
-    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : d.port,
-    subnet: normalizeWireGuardSubnet(raw.subnet) || d.subnet,
-    dns: dns.length ? dns : d.dns,
-    mtu: Number.isInteger(mtu) && mtu >= 576 && mtu <= 1500 ? mtu : d.mtu,
-  };
-  if (isValidWireGuardKey(raw.serverPrivateKey)) {
-    out.serverPrivateKey = (raw.serverPrivateKey as string).trim();
-    // Public key is always re-derived so a hand-edited pair cannot
-    // silently diverge from the private key clients must trust.
-    out.serverPublicKey = wireGuardPublicKeyFromPrivate(out.serverPrivateKey) || undefined;
-  }
-  return out;
-}
-
 export interface WireGuardSettingsInput {
   port: number;
   subnet: string;
   dns: string[];
   mtu: number;
-}
-
-/** Strict validation for the panel API (server key is never an input). */
-export function validateWireGuardSettingsInput(
-  input: unknown,
-): ValidationResult<WireGuardSettingsInput> {
-  if (!isPlainObject(input)) return fail('Request body must be a JSON object', 'wireguard');
-  const port = Number(input.port ?? WG_DEFAULT_PORT);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return fail('WireGuard port must be an integer between 1 and 65535', 'port');
-  }
-  const subnet = normalizeWireGuardSubnet(input.subnet ?? WG_DEFAULT_SUBNET);
-  if (!subnet) {
-    return fail(
-      'WireGuard subnet must be a private IPv4 network such as 10.66.0.0/24 (prefix 16-28)',
-      'subnet',
-    );
-  }
-  const dnsRaw = Array.isArray(input.dns)
-    ? input.dns
-    : typeof input.dns === 'string'
-      ? input.dns.split(/[,\s]+/).filter(Boolean)
-      : WG_DEFAULT_DNS;
-  if (dnsRaw.length < 1 || dnsRaw.length > 4) {
-    return fail('WireGuard DNS must contain 1 to 4 IP addresses', 'dns');
-  }
-  const dns = cleanWireGuardDns(dnsRaw);
-  if (dns.length !== dnsRaw.length) {
-    return fail('WireGuard DNS entries must be valid IP addresses', 'dns');
-  }
-  const mtu = Number(input.mtu ?? WG_DEFAULT_MTU);
-  if (!Number.isInteger(mtu) || mtu < 576 || mtu > 1500) {
-    return fail('WireGuard MTU must be an integer between 576 and 1500', 'mtu');
-  }
-  return { ok: true, value: { port, subnet, dns, mtu } };
 }
 
 export interface WireGuardView {
@@ -3307,28 +3210,6 @@ export interface WireGuardView {
   peerCount: number;
   activePeerCount: number;
   counting: 'per-peer';
-}
-
-/** Masked view for the panel API: the server private key never leaves. */
-export function buildWireGuardView(
-  settings: WireGuardSettings | null | undefined,
-  configs: StoredConfig[] = [],
-): WireGuardView {
-  const s = normalizeWireGuardSettings(settings);
-  const peers = configs.filter((c) => normalizeProtocol(c.protocol) === 'wireguard');
-  return {
-    port: s.port,
-    subnet: s.subnet,
-    serverAddress: wireGuardServerAddress(s),
-    dns: s.dns,
-    mtu: s.mtu,
-    interfaceName: WG_INTERFACE,
-    serverPublicKey: s.serverPublicKey || null,
-    hasServerKey: Boolean(s.serverPrivateKey),
-    peerCount: peers.length,
-    activePeerCount: peers.filter((c) => c.status === 'active' && !isExpired(c)).length,
-    counting: 'per-peer',
-  };
 }
 
 /**
@@ -3386,29 +3267,17 @@ export function isValidWireGuardAddress(
   return num >= base + 2 && num <= base + size - 2;
 }
 
-/**
- * Next free dedicated tunnel address, or null when the subnet is full.
- * Deterministic lowest-free so addresses stay stable and auditable.
- */
-export function allocateWireGuardAddress(
-  settings: WireGuardSettings,
-  configs: StoredConfig[],
-  excludeId?: string,
-): string | null {
-  return allocateKernelAddress(settings, configs, excludeId, 'wireguard');
-}
-
 function allocateKernelAddress(
   settings: WireGuardSettings,
   configs: StoredConfig[],
   excludeId: string | undefined,
-  protocol: 'wireguard' | 'amneziawg',
+  protocol: 'amneziawg',
 ): string | null {
   const used = new Set<string>();
   for (const c of configs) {
     if (c.id === excludeId) continue;
     if (normalizeProtocol(c.protocol) !== protocol) continue;
-    const ip = ((protocol === 'wireguard' ? c.wgAddress : c.awgAddress) || '').split('/')[0];
+    const ip = (c.awgAddress || '').split('/')[0];
     if (ip) used.add(ip);
   }
   const [net, prefixRaw] = settings.subnet.split('/');
@@ -3427,32 +3296,6 @@ export interface WireGuardPeer {
   presharedKey?: string;
   address: string;
   remark?: string;
-}
-
-/**
- * Server interface config for `wg syncconf tipwg0 <file>` (mode 600:
- * contains the server private key + preshared keys). Address/MTU/NAT
- * are applied by the panel with ip/nft so syncconf can swap peers
- * without dropping the interface or existing sessions.
- */
-export function buildWireGuardServerConfig(
-  settings: WireGuardSettings,
-  peers: WireGuardPeer[],
-): string {
-  const lines = [
-    '# TipUI WireGuard server (tipwg0) — managed by the panel, do not edit',
-    '[Interface]',
-    `PrivateKey = ${settings.serverPrivateKey || ''}`,
-    `ListenPort = ${settings.port}`,
-    '',
-  ];
-  for (const peer of peers) {
-    if (peer.remark) lines.push(`# ${peer.remark.replace(/[\r\n]/g, ' ').slice(0, 64)}`);
-    lines.push('[Peer]', `PublicKey = ${peer.publicKey}`);
-    if (peer.presharedKey) lines.push(`PresharedKey = ${peer.presharedKey}`);
-    lines.push(`AllowedIPs = ${peer.address}`, '');
-  }
-  return lines.join('\n');
 }
 
 /** Parse `wg show <iface> transfer` (pubkey \t rx \t tx per line). */
@@ -3483,38 +3326,16 @@ export function parseWireGuardHandshakes(output: string): Record<string, number>
   return out;
 }
 
-/**
- * Apply one peer's cumulative kernel counters to a config: exact
- * per-user rx+tx delta, first-use clock, online signal and history.
- * Counter resets (interface recreated / peer re-added) count from the
- * new baseline via counterDelta instead of going negative or double.
- */
-export function applyWireGuardTraffic(
-  cfg: StoredConfig,
-  rxBytes: number,
-  txBytes: number,
-  now: Date = new Date(),
-): number {
-  return applyKernelTraffic(cfg, rxBytes, txBytes, now, 'wg');
-}
-
 function applyKernelTraffic(
   cfg: StoredConfig,
   rxBytes: number,
   txBytes: number,
   now: Date,
-  prefix: 'wg' | 'awg',
+  prefix: 'awg',
 ): number {
-  const lastRx = prefix === 'wg' ? cfg.wgLastRxBytes : cfg.awgLastRxBytes;
-  const lastTx = prefix === 'wg' ? cfg.wgLastTxBytes : cfg.awgLastTxBytes;
-  const delta = counterDelta(rxBytes, lastRx) + counterDelta(txBytes, lastTx);
-  if (prefix === 'wg') {
-    cfg.wgLastRxBytes = rxBytes;
-    cfg.wgLastTxBytes = txBytes;
-  } else {
-    cfg.awgLastRxBytes = rxBytes;
-    cfg.awgLastTxBytes = txBytes;
-  }
+  const delta = counterDelta(rxBytes, cfg.awgLastRxBytes) + counterDelta(txBytes, cfg.awgLastTxBytes);
+  cfg.awgLastRxBytes = rxBytes;
+  cfg.awgLastTxBytes = txBytes;
   if (delta > 0) {
     cfg.trafficUsedBytes += delta;
     markTrafficUse(cfg, delta, now);
@@ -3802,7 +3623,7 @@ export function applyAmneziaWgTraffic(
 
 // --- Engine support matrix (honest per-core capabilities) ------------------
 
-export type OutboundEngine = 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel' | 'amneziawg-kernel';
+export type OutboundEngine = 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'amneziawg-kernel';
 export interface OutboundEngineSupport {
   protocol: ConfigProtocol;
   /** Shared-inbound variant (AnyTLS on sing-box instead of anytls-go). */
@@ -3854,7 +3675,7 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
   }
   return {
     protocol: p, shared: false,
-    engine: p === 'ssh' ? 'sshd' : p === 'wireguard' ? 'wireguard-kernel' : p === 'amneziawg' ? 'amneziawg-kernel' : 'anytls-go',
+    engine: p === 'ssh' ? 'sshd' : p === 'amneziawg' ? 'amneziawg-kernel' : 'anytls-go',
     chain: false, warp: false, tailscale: false, tor: false, psiphon: false, domainRouting: false, ipRouting: false,
     protocolRouting: [], networkRouting: false, directOnly: true,
   };
@@ -3864,7 +3685,7 @@ export function outboundEngineSupport(protocol: unknown, shared = false): Outbou
 export function outboundEngineMatrix(): OutboundEngineSupport[] {
   const protocols: ConfigProtocol[] = [
     'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
-    'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh', 'wireguard', 'amneziawg',
+    'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh', 'amneziawg',
   ];
   return protocols.map((p) => outboundEngineSupport(p, false));
 }
@@ -3872,7 +3693,7 @@ export function outboundEngineMatrix(): OutboundEngineSupport[] {
 /** All protocols the All create mode builds for one user (1.2.22). */
 export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
-  'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg',
+  'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg',
 ];
 /** Protocols that get a Tor/Psiphon location twin (1.2.28).
  *  UDP-native transports (TUIC, Hysteria2) are excluded: the location
@@ -5314,8 +5135,7 @@ export interface NormalizedConfigInput {
   extraHosts: string[];
   /** External subscriptions merged into this config's outputs (1.2.4). */
   externalSubs: Array<{ id?: string; name: string; url: string; enabled: boolean }>;
-  /** WireGuard (1.2.7) requested tunnel address /32; undefined = auto. */
-  wgAddress?: string;
+  /** AmneziaWG requested tunnel address /32; undefined = auto. */
   /** AmneziaWG (1.2.12) requested tunnel address /32; undefined = auto. */
   awgAddress?: string;
   /** Per-inbound egress outbound id (1.2.13); undefined = global default. */
@@ -5341,8 +5161,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg'].includes(input.protocol as string)) {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard' or 'amneziawg'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg'].includes(input.protocol as string)) {
+      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls' or 'amneziawg'", 'protocol');
     }
     protocol = input.protocol as ConfigProtocol;
   }
@@ -5413,15 +5233,15 @@ export function validateConfigInput(
       }
       sni = input.sni.trim().toLowerCase();
     }
-  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022' || protocol === 'wireguard' || protocol === 'amneziawg') {
-    // SSH/WS/gRPC/VMess/SS2022/WireGuard/AmneziaWG have no user-chosen SNI.
+  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022' || protocol === 'amneziawg') {
+    // SSH/WS/gRPC/VMess/SS2022/AmneziaWG have no user-chosen SNI.
     sni = '';
   } else if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic' || protocol === 'wireguard' || protocol === 'amneziawg') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic' || protocol === 'amneziawg') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless' || protocol === 'shadowtls') {
@@ -5574,13 +5394,6 @@ export function validateConfigInput(
     hopIntervalSec = input.hopIntervalSec;
   }
 
-  let wgAddress: string | undefined;
-  if (protocol === 'wireguard' && input.wgAddress !== undefined && input.wgAddress !== null && input.wgAddress !== '') {
-    if (typeof input.wgAddress !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}\/32$/.test(input.wgAddress.trim()) || !isValidIpv4(input.wgAddress.trim().split('/')[0])) {
-      return fail('wgAddress must be an IPv4 /32 such as 10.66.0.2/32 (leave empty to auto-assign)', 'wgAddress');
-    }
-    wgAddress = input.wgAddress.trim();
-  }
   let awgAddress: string | undefined;
   if (protocol === 'amneziawg' && input.awgAddress !== undefined && input.awgAddress !== null && input.awgAddress !== '') {
     if (typeof input.awgAddress !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}\/32$/.test(input.awgAddress.trim()) || !isValidIpv4(input.awgAddress.trim().split('/')[0])) {
@@ -5600,7 +5413,7 @@ export function validateConfigInput(
   const externalSubsChecked = validateExternalSubs(input.externalSubs);
   if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, wgAddress, awgAddress, outboundId, deviceLimit } };
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, awgAddress, outboundId, deviceLimit } };
 }
 
 // ---------------------------------------------------------------------------
@@ -5873,13 +5686,7 @@ export interface LinkParams {
   /** TUIC congestion control; missing = bbr. */
   congestionControl?: TuicCongestion;
   shadowtlsInnerKey?: string;
-  /** WireGuard (1.2.7) client credential + server peer data. */
-  wgPrivateKey?: string;
-  wgServerPublicKey?: string;
-  wgPresharedKey?: string;
-  wgAddress?: string;
-  wgDns?: string[];
-  wgMtu?: number;
+  /** AmneziaWG client credential + server peer data. */
   /** AmneziaWG (1.2.12) client credential + server peer data. */
   awgPrivateKey?: string;
   awgServerPublicKey?: string;
@@ -6539,51 +6346,6 @@ export function generateShadowTlsLink(params: LinkParams): string {
   query.set('inner_method', SHADOWTLS_INNER_METHOD);
   return `shadowtls://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
-/** WireGuard share link (de-facto wireguard:// form). The private key
- *  is the userinfo, like every other protocol's credential link. */
-export function generateWireGuardLink(params: LinkParams): string {
-  const query = new URLSearchParams();
-  if (params.wgServerPublicKey) query.set('publickey', params.wgServerPublicKey);
-  if (params.wgPresharedKey) query.set('presharedkey', params.wgPresharedKey);
-  if (params.wgAddress) query.set('address', params.wgAddress);
-  query.set('allowedips', WG_ALLOWED_IPS.join(','));
-  if (params.wgDns?.length) query.set('dns', params.wgDns.join(','));
-  query.set('mtu', String(params.wgMtu || WG_DEFAULT_MTU));
-  query.set('persistentkeepalive', String(WG_KEEPALIVE_SEC));
-  return (
-    `wireguard://${encodeURIComponent(params.wgPrivateKey || '')}@${hostForUrl(kernelEndpointHost(params))}:${params.port}` +
-    `?${query.toString()}#${encodeURIComponent(params.remark)}`
-  );
-}
-
-/** Standard WireGuard client .conf (also the QR payload: the official
- *  WireGuard apps import exactly this text from a QR code). */
-export function generateWireGuardClientConfig(params: LinkParams): string {
-  const epHost = kernelEndpointHost(params);
-  const endpoint = isValidIpv6(epHost) ? `[${epHost}]:${params.port}` : `${epHost}:${params.port}`;
-  const lines = [
-    `# ${params.remark.replace(/[\r\n]/g, ' ').slice(0, 64)} — TipUI WireGuard`,
-    '[Interface]',
-    `PrivateKey = ${params.wgPrivateKey || ''}`,
-    `Address = ${params.wgAddress || ''}`,
-  ];
-  if (params.wgDns?.length) lines.push(`DNS = ${params.wgDns.join(', ')}`);
-  lines.push(
-    `MTU = ${params.wgMtu || WG_DEFAULT_MTU}`,
-    '',
-    '[Peer]',
-    `PublicKey = ${params.wgServerPublicKey || ''}`,
-  );
-  if (params.wgPresharedKey) lines.push(`PresharedKey = ${params.wgPresharedKey}`);
-  lines.push(
-    `Endpoint = ${endpoint}`,
-    `AllowedIPs = ${WG_ALLOWED_IPS.join(', ')}`,
-    `PersistentKeepalive = ${WG_KEEPALIVE_SEC}`,
-    '',
-  );
-  return lines.join('\n');
-}
-
 /** AmneziaWG client .conf (also the QR payload: the AmneziaVPN /
  *  AmneziaWG apps import exactly this text). There is no standard
  *  amneziawg:// share-link form, so the direct link IS this .conf —
@@ -6640,7 +6402,6 @@ export function generateDirectLink(params: LinkParams): string {
     : p === 'ss2022' ? generateSs2022Link(params)
     : p === 'tuic' ? generateTuicLink(params)
     : p === 'shadowtls' ? generateShadowTlsLink(params)
-    : p === 'wireguard' ? generateWireGuardLink(params)
     : p === 'amneziawg' ? generateAmneziaWgClientConfig(params)
     : generateAnyTlsLink(params);
 }
@@ -6902,34 +6663,6 @@ export function singBoxOutbounds(
       ...direct,
     ];
   }
-  if (normalizeProtocol(params.protocol) === 'wireguard') {
-    // sing-box models WireGuard as an ENDPOINT, not an outbound; the
-    // full-config builder moves it to endpoints[] and the selector /
-    // route final reference its tag like any outbound.
-    return [
-      {
-        type: 'wireguard',
-        tag: tagBase,
-        mtu: params.wgMtu || WG_DEFAULT_MTU,
-        address: [params.wgAddress || ''],
-        private_key: params.wgPrivateKey || '',
-        peers: [
-          {
-            address: kernelEndpointHost(params),
-            port: params.port,
-            public_key: params.wgServerPublicKey || '',
-            ...(params.wgPresharedKey ? { pre_shared_key: params.wgPresharedKey } : {}),
-            allowed_ips: [...WG_ALLOWED_IPS],
-            persistent_keepalive_interval: WG_KEEPALIVE_SEC,
-          },
-        ],
-        ...(options.hiddify
-          ? {}
-          : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
-      },
-      ...direct,
-    ];
-  }
   if (normalizeProtocol(params.protocol) === 'amneziawg') {
     // TipPro core models AmneziaWG as an ENDPOINT of type "awg"
     // (like WireGuard), with obfuscation parameters in an `awg`
@@ -7123,7 +6856,7 @@ export function generateSingBoxFullMulti(
   // Our own entries stay first (AnyTLS is the selector default);
   // external entries follow inside the same one profile.
   const allSelectorTags = [...selectorTags, ...extraTags.filter((tag) => !selectorTags.includes(tag))];
-  // WireGuard/AmneziaWG (and any external endpoint) belongs in endpoints[], not
+  // AmneziaWG (and any external endpoint) belongs in endpoints[], not
   // outbounds[] — sing-box rejects it there. Selector tags reference
   // endpoint tags exactly like outbound tags.
   const isEndpoint = (o: Record<string, unknown>) => o.type === 'wireguard' || o.type === 'awg' || o.type === 'tailscale';
@@ -7438,21 +7171,6 @@ export function generateClashMulti(
         `    cipher: ${SHADOWTLS_INNER_METHOD}`,`    password: ${yamlString(item.shadowtlsInnerKey || '')}`,'    udp: false',
         '    plugin: shadow-tls','    plugin-opts:',`      host: ${yamlString(effectiveSni(item.sni || DEFAULT_REALITY_SNI))}`,
         `      password: ${yamlString(item.password)}`,'      version: 3',
-      );
-    } else if (proto === 'wireguard') {
-      lines.push(
-        `  - name: ${yamlString(names[0])}`,
-        '    type: wireguard',
-        `    server: ${yamlString(kernelEndpointHost(item))}`,
-        `    port: ${item.port}`,
-        `    ip: ${yamlString((item.wgAddress || '').split('/')[0])}`,
-        `    private-key: ${yamlString(item.wgPrivateKey || '')}`,
-        `    public-key: ${yamlString(item.wgServerPublicKey || '')}`,
-        ...(item.wgPresharedKey ? [`    pre-shared-key: ${yamlString(item.wgPresharedKey)}`] : []),
-        `    allowed-ips: [${WG_ALLOWED_IPS.map((x) => yamlString(x)).join(', ')}]`,
-        `    persistent-keepalive: ${WG_KEEPALIVE_SEC}`,
-        `    mtu: ${item.wgMtu || WG_DEFAULT_MTU}`,
-        '    udp: true',
       );
     } else if (isSsh) {
       lines.push(
@@ -8242,15 +7960,6 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       deviceLimit: v.deviceLimit || undefined,
       seenIps: normalizeSeenIps(raw.seenIps).length ? normalizeSeenIps(raw.seenIps) : undefined,
       lastDeviceWarnAt: typeof raw.lastDeviceWarnAt === 'string' && Number.isFinite(new Date(raw.lastDeviceWarnAt).getTime()) ? raw.lastDeviceWarnAt : null,
-      wgPrivateKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey) ? (raw.wgPrivateKey as string).trim() : undefined,
-      wgPublicKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPrivateKey)
-        ? wireGuardPublicKeyFromPrivate(raw.wgPrivateKey) || undefined
-        : undefined,
-      wgPresharedKey: v.protocol === 'wireguard' && isValidWireGuardKey(raw.wgPresharedKey) ? (raw.wgPresharedKey as string).trim() : undefined,
-      wgAddress: v.protocol === 'wireguard' ? v.wgAddress : undefined,
-      wgLastRxBytes: v.protocol === 'wireguard' && typeof raw.wgLastRxBytes === 'number' && Number.isFinite(raw.wgLastRxBytes) ? raw.wgLastRxBytes : undefined,
-      wgLastTxBytes: v.protocol === 'wireguard' && typeof raw.wgLastTxBytes === 'number' && Number.isFinite(raw.wgLastTxBytes) ? raw.wgLastTxBytes : undefined,
-      wgLastHandshakeAt: v.protocol === 'wireguard' && typeof raw.wgLastHandshakeAt === 'string' && Number.isFinite(new Date(raw.wgLastHandshakeAt).getTime()) ? raw.wgLastHandshakeAt : undefined,
       awgPrivateKey: v.protocol === 'amneziawg' && isValidWireGuardKey(raw.awgPrivateKey) ? (raw.awgPrivateKey as string).trim() : undefined,
       awgPublicKey: v.protocol === 'amneziawg' && isValidWireGuardKey(raw.awgPrivateKey)
         ? wireGuardPublicKeyFromPrivate(raw.awgPrivateKey) || undefined
@@ -8334,28 +8043,17 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
   };
 
   if (!Array.isArray((data as any).configs)) return fail('Backup configs must be an array');
-  const backupWireGuard = normalizeWireGuardSettings((data as any).wireguard);
   const backupAmneziaWg = normalizeAmneziaWgSettings((data as any).amneziawg);
   const configs: StoredConfig[] = [];
   const seenIds = new Set<string>();
   const seenPorts = new Set<string>();
   for (const rawCfg of (data as any).configs) {
+    // 1.2.29: plain WireGuard removed; old backup rows are skipped,
+    // never converted or resurrected.
+    if (isPlainObject(rawCfg) && String((rawCfg as any).protocol || '') === 'wireguard') continue;
     const normalized = normalizeStoredConfig(rawCfg);
     if (!normalized.ok) return fail(normalized.error || 'Invalid config in backup', normalized.field);
     const cfg = normalized.value;
-    if (normalizeProtocol(cfg.protocol) === 'wireguard') {
-      // Heal to the one kernel interface identity (hand-edited or
-      // pre-1.2.7-shaped rows): shared inbound + settings port; an
-      // address outside the tunnel subnet is dropped and reallocated
-      // on first start instead of breaking the whole restore.
-      cfg.inboundId = WG_INBOUND_ID;
-      cfg.port = backupWireGuard.port;
-      cfg.sni = '';
-      cfg.sniList = [];
-      if (cfg.wgAddress && !isValidWireGuardAddress(backupWireGuard, cfg.wgAddress)) {
-        cfg.wgAddress = undefined;
-      }
-    }
     if (normalizeProtocol(cfg.protocol) === 'amneziawg') {
       cfg.inboundId = AWG_INBOUND_ID;
       cfg.port = backupAmneziaWg.port;
@@ -8382,14 +8080,6 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       return fail(`Duplicate config port in backup: ${cfg.port}`);
     }
     if (!isUdpProtocol(cfg.protocol) && cfg.port === panelPort) return fail(`Config port ${cfg.port} conflicts with the panel port`);
-    if (normalizeProtocol(cfg.protocol) === 'wireguard') {
-      if (cfg.wgAddress && configs.some((c) => c.wgAddress === cfg.wgAddress)) {
-        return fail(`Duplicate WireGuard tunnel address in backup: ${cfg.wgAddress}`);
-      }
-      if (cfg.wgPublicKey && configs.some((c) => c.wgPublicKey === cfg.wgPublicKey)) {
-        return fail('Duplicate WireGuard peer key in backup');
-      }
-    }
     if (normalizeProtocol(cfg.protocol) === 'amneziawg') {
       if (cfg.awgAddress && configs.some((c) => c.awgAddress === cfg.awgAddress)) {
         return fail(`Duplicate AmneziaWG tunnel address in backup: ${cfg.awgAddress}`);
@@ -8446,7 +8136,6 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       tlsCenter: normalizeTlsCenter((data as any).tlsCenter, configs),
       outboundSettings: normalizeOutboundSettings((data as any).outboundSettings),
       apiTokens: normalizeApiTokens((data as any).apiTokens),
-      wireguard: backupWireGuard,
       amneziawg: backupAmneziaWg,
       plans: normalizePlans((data as any).plans),
       loginGuard: normalizeLoginGuard((data as any).loginGuard),
@@ -8791,19 +8480,6 @@ export interface DiagnosticInput {
   panelUrlMasked?: string;
   subscriptionUrl?: string;
   processes: DiagnosticProcess[];
-  /** WireGuard interface summary (1.2.7); never carries keys. */
-  wireguard?: {
-    installed: boolean;
-    interfaceUp: boolean;
-    /** Last peer syncconf outcome (1.2.25); null = never attempted. */
-    syncOk?: boolean | null;
-    syncError?: string | null;
-    port: number;
-    subnet: string;
-    peerCount: number;
-    activePeerCount: number;
-    peers?: Array<{ remark: string; lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null }>;
-  } | null;
   /** AmneziaWG interface summary (1.2.12); never carries keys. */
   amneziawg?: {
     installed: boolean;
@@ -8997,11 +8673,6 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     `${L.traffic}: ${ta.enabled ? L.trafficOn : L.trafficOff}, method=${ta.method}` +
       `${ta.lastSyncAt ? `, ${L.lastSync}: ${ta.lastSyncAt}` : ''}${ta.error ? `, error: ${ta.error}` : ''}`,
   );
-  if (input.wireguard) {
-    lines.push(
-      `WireGuard (${WG_INTERFACE}): installed=${input.wireguard.installed ? L.yes : L.no} up=${input.wireguard.interfaceUp ? L.yes : L.no} sync=${input.wireguard.syncOk === true ? 'ok' : input.wireguard.syncOk === false ? 'FAILED' : 'never'}${input.wireguard.syncError ? ` syncError=${input.wireguard.syncError}` : ''} port=${input.wireguard.port}/udp subnet=${input.wireguard.subnet} peers=${input.wireguard.activePeerCount}/${input.wireguard.peerCount} counting=per-peer`,
-    );
-  }
   const peerLines = (label: string, port: number, peers?: Array<{ remark: string; lastHandshakeAt?: string | null; rxBytes?: number | null; txBytes?: number | null }>) => {
     for (const peer of peers || []) {
       const verdict = kernelPeerVerdict(peer, new Date(input.generatedAt).getTime());
@@ -9017,7 +8688,6 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
       );
     }
   };
-  if (input.wireguard) peerLines('WireGuard', input.wireguard.port, input.wireguard.peers);
   if (input.amneziawg) {
     lines.push(
       `AmneziaWG (${AWG_INTERFACE}): awg=${input.amneziawg.installed ? L.yes : L.no} module=${input.amneziawg.moduleLoaded ? L.yes : L.no} up=${input.amneziawg.interfaceUp ? L.yes : L.no} sync=${input.amneziawg.syncOk === true ? 'ok' : input.amneziawg.syncOk === false ? 'FAILED' : 'never'}${input.amneziawg.syncError ? ` syncError=${input.amneziawg.syncError}` : ''} port=${input.amneziawg.port}/udp subnet=${input.amneziawg.subnet} peers=${input.amneziawg.activePeerCount}/${input.amneziawg.peerCount} obfuscation=${input.amneziawg.hasObfuscation ? L.yes : L.no} counting=per-peer`,
@@ -9051,7 +8721,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   } else {
     for (const p of input.processes) {
       lines.push(
-        `- ${p.remark} [${p.protocol || 'anytls'}] :${p.port}${p.protocol === 'hysteria2' || p.protocol === 'tuic' || p.protocol === 'wireguard' || p.protocol === 'amneziawg' ? '/udp' : '/tcp'} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
+        `- ${p.remark} [${p.protocol || 'anytls'}] :${p.port}${p.protocol === 'hysteria2' || p.protocol === 'tuic' || p.protocol === 'amneziawg' ? '/udp' : '/tcp'} status=${p.status} ${L.pid}=${p.pid ?? '-'} ` +
           `${p.listening ? L.listening : L.notListening} ` +
           (p.protocol === 'hysteria2'
             ? `cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'} obfs=${p.obfs || 'off'}${p.portRangeEnd ? ` hop=${p.port}-${p.portRangeEnd}/udp` : ''}`
@@ -9071,9 +8741,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
                           ? `transport=udp/quic alpn=h3 congestion=${p.tuicCongestion || 'bbr'} cert=${p.certMode || (p.insecure ? 'pinSHA256' : 'domain')} server_name=${p.sni || L.none}`
                           : p.protocol === 'ss2022'
                             ? `method=${SS2022_METHOD} network=tcp+udp`
-                            : p.protocol === 'wireguard'
-                              ? `transport=udp interface=${WG_INTERFACE} counting=per-peer`
-                              : p.protocol === 'amneziawg'
+                            : p.protocol === 'amneziawg'
                                 ? `transport=udp interface=${AWG_INTERFACE} counting=per-peer`
                       : `sni=${p.sni || L.none} insecure=${p.insecure ? '1' : '0'}`) +
           ` uptime=${p.uptimeSeconds ?? '-'}s restarts=${p.restartCount ?? 0}` +

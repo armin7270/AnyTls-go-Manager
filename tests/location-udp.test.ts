@@ -7,7 +7,7 @@ import {
   isImpossibleLocationTwin,
   kernelEndpointHost,
   kernelPeerVerdict,
-  generateWireGuardClientConfig,
+  generateAmneziaWgClientConfig,
   generateHiddifySingBoxMulti,
   type LinkParams,
 } from '../server/core.ts';
@@ -24,25 +24,27 @@ test('UDP-native protocols get no location twin; TCP carriers keep theirs', () =
   assert.equal(isImpossibleLocationTwin('shadowtls', true), false);
 });
 
-const wgParams: LinkParams = {
-  host: 'data.example.com', protocol: 'wireguard', port: 51820, password: 'x',
+const awgParams: LinkParams = {
+  host: 'data.example.com', protocol: 'amneziawg', port: 51821, password: 'x',
   remark: 'khodam.mobile', kernelEndpointHost: '203.0.113.7',
-  wgPrivateKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-  wgServerPublicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-  wgPresharedKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-  wgAddress: '10.66.0.2/32', wgDns: ['8.8.8.8'], wgMtu: 1420,
+  awgPrivateKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+  awgServerPublicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+  awgPresharedKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+  awgAddress: '10.67.0.2/32', awgDns: ['8.8.8.8'], awgMtu: 1420,
+  awgObfuscation: { jc: 4, jmin: 40, jmax: 70, s1: 15, s2: 15, h1: 5, h2: 6, h3: 7, h4: 8 },
 };
 
 test('kernel endpoint is the public IPv4 literal, not the panel domain', () => {
-  assert.equal(kernelEndpointHost(wgParams), '203.0.113.7');
-  assert.equal(kernelEndpointHost({ ...wgParams, kernelEndpointHost: 'not-an-ip' }), 'data.example.com');
-  const conf = generateWireGuardClientConfig(wgParams);
-  assert.ok(conf.includes('Endpoint = 203.0.113.7:51820'), conf);
-  const sub: any = generateHiddifySingBoxMulti([wgParams]);
-  const ep = (sub.endpoints || []).find((e: any) => e.type === 'wireguard');
-  assert.ok(ep, 'wireguard endpoint emitted');
+  assert.equal(kernelEndpointHost(awgParams), '203.0.113.7');
+  assert.equal(kernelEndpointHost({ ...awgParams, kernelEndpointHost: 'not-an-ip' }), 'data.example.com');
+  const conf = generateAmneziaWgClientConfig(awgParams);
+  assert.ok(conf.includes('Endpoint = 203.0.113.7:51821'), conf);
+  const sub: any = generateHiddifySingBoxMulti([awgParams]);
+  assert.equal((sub.endpoints || []).some((e: any) => e.type === 'wireguard'), false, 'no plain wireguard endpoint (1.2.29)');
+  const ep = (sub.endpoints || []).find((e: any) => e.type === 'awg');
+  assert.ok(ep, 'awg endpoint emitted');
   assert.equal(ep.peers[0].address, '203.0.113.7');
-  assert.equal(ep.peers[0].port, 51820);
+  assert.equal(ep.peers[0].port, 51821);
 });
 
 test('kernel peer verdict separates no-handshake from handshake-no-traffic', () => {
@@ -111,22 +113,15 @@ test('consolidated: UDP fallback is inbound-scoped, not global', () => {
   assert.ok(udpIdx >= 0 && locIdx > udpIdx, JSON.stringify(rules));
 });
 
-test('AWG/WG subscription endpoints carry known IPv4 peer and IPv4-only allowed IPs', () => {
-  const awgParams: LinkParams = {
-    ...wgParams, protocol: 'amneziawg', port: 51821,
-    awgPrivateKey: wgParams.wgPrivateKey, awgServerPublicKey: wgParams.wgServerPublicKey,
-    awgPresharedKey: wgParams.wgPresharedKey, awgAddress: '10.67.0.2/32', awgMtu: 1420,
-    awgObfuscation: { jc: 4, jmin: 40, jmax: 70, s1: 15, s2: 15, h1: 1, h2: 2, h3: 3, h4: 4 },
-  };
-  const sub: any = generateHiddifySingBoxMulti([wgParams, awgParams]);
-  for (const type of ['wireguard', 'awg']) {
-    const ep = (sub.endpoints || []).find((e: any) => e.type === type);
-    assert.ok(ep, `${type} endpoint emitted`);
-    assert.equal(ep.peers[0].address, '203.0.113.7', type);
-    assert.ok(ep.peers[0].port > 0, type);
-    assert.deepEqual(ep.peers[0].allowed_ips, ['0.0.0.0/0'], type);
-    assert.ok(ep.address.every((a: string) => !a.includes(':')), `${type} IPv4-only local address`);
-  }
+test('AWG subscription endpoint: known IPv4 peer, IPv4-only allowed IPs, no plain WG', () => {
+  const sub: any = generateHiddifySingBoxMulti([awgParams]);
+  assert.equal((sub.endpoints || []).some((e: any) => e.type === 'wireguard'), false);
+  const ep = (sub.endpoints || []).find((e: any) => e.type === 'awg');
+  assert.ok(ep, 'awg endpoint emitted');
+  assert.equal(ep.peers[0].address, '203.0.113.7');
+  assert.ok(ep.peers[0].port > 0);
+  assert.deepEqual(ep.peers[0].allowed_ips, ['0.0.0.0/0']);
+  assert.ok(ep.address.every((x: string) => !x.includes(':')), 'IPv4-only local address');
 });
 
 import { buildSingBoxServerConfig } from '../server/core.ts';

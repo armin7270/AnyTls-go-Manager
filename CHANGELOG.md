@@ -1,5 +1,25 @@
 # Changelog — تغییرات
 
+## 1.2.29 — 2026-12-19
+
+- **Plain WireGuard removed completely** (Armin's order: it is blocked
+  on Iranian paths and was never wanted; AmneziaWG is the only kernel
+  protocol). Gone everywhere: create/edit/All protocol option, panel
+  menu section, `/api/wireguard` settings/rotate routes, subscription
+  endpoint/link/`.conf`/QR/Clash entries, diagnostic section,
+  nftables counting for `tipwg0`, installer `wireguard-tools` setup,
+  and UI strings. AmneziaWG is untouched (same interface, port,
+  peers, obfuscation, subscription endpoint).
+  - Migration `1.2.29-remove-wireguard`: stored plain-WireGuard
+    configs and settings are deleted on upgrade; the `tipwg0`
+    interface, its nftables table and config files are cleaned up
+    best-effort at startup. Old backups containing plain-WireGuard
+    rows import with those rows skipped, never resurrected.
+  - Refresh subscriptions in TipPro after updating: the plain
+    WireGuard entry disappears, the AmneziaWG entry is unchanged.
+  - Chained WARP egress (sing-box `wireguard` outbound) and Tailscale
+    are separate features and stay.
+
 ## 1.2.28 — 2026-12-19
 
 - **Dead location/UDP entries fixed**: on the live server every

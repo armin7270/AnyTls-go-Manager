@@ -2,7 +2,7 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'wireguard' | 'amneziawg';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg';
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';
@@ -110,7 +110,7 @@ export interface RoutingRule {
 export interface OutboundEngineSupport {
   protocol: ConfigProtocol;
   shared: boolean;
-  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'wireguard-kernel' | 'amneziawg-kernel';
+  engine: 'sing-box' | 'xray' | 'hysteria2' | 'anytls-go' | 'sshd' | 'amneziawg-kernel';
   chain: boolean;
   warp: boolean;
   tailscale: boolean;
@@ -219,9 +219,6 @@ export interface AnyTlsConfig {
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
   shadowtlsInnerKey?: string;
-  wgPublicKey?: string;
-  wgAddress?: string;
-  wgLastHandshakeAt?: string | null;
   awgPublicKey?: string;
   awgAddress?: string;
   awgLastHandshakeAt?: string | null;
@@ -345,7 +342,7 @@ export interface SharedInboundInfo {
   counting: 'shared' | 'per-peer';
 }
 
-/** WireGuard server view (1.2.7); server private key never leaves. */
+/** Kernel (AmneziaWG) server view; server private key never leaves. */
 export interface WireGuardView {
   port: number;
   subnet: string;
@@ -440,8 +437,6 @@ export interface ConfigsResponse {
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
   singboxInstalled?: boolean;
-  wireguardInstalled?: boolean;
-  wireguard?: WireGuardView;
   amneziawgInstalled?: boolean;
   amneziawg?: AmneziaWgView;
   onlineCount?: number;
@@ -470,7 +465,6 @@ export interface ConfigPayload {
   hopIntervalSec?: number;
   tuicUuid?: string;
   tuicCongestion?: TuicCongestion;
-  wgAddress?: string;
   awgAddress?: string;
   userGroup?: string;
   expireOnFirstUse?: boolean;
@@ -575,8 +569,6 @@ export interface ServerStatus {
   sshInstalled?: boolean;
   xrayInstalled?: boolean;
   singboxInstalled?: boolean;
-  wireguardInstalled?: boolean;
-  wireguard?: WireGuardView;
   amneziawgInstalled?: boolean;
   amneziawg?: AmneziaWgView;
   hysteriaVersion?: string;
@@ -696,20 +688,13 @@ export interface SubInfo {
     certMode?: string;
     tlsSource?: TlsSource;
     tuicCongestion?: TuicCongestion;
-    wgAddress?: string;
-    awgAddress?: string;
+      awgAddress?: string;
   }>;
   sharedInbound?: {
     memberCount: number;
     totalUsedBytes: number;
     counting: 'shared' | 'per-peer';
     note: string;
-  } | null;
-  wireguard?: {
-    address: string | null;
-    port: number;
-    conf: string | null;
-    confUrl: string;
   } | null;
   amneziawg?: {
     address: string | null;

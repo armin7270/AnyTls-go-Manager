@@ -30,7 +30,6 @@ import type {
   ApiTokensResponse,
   CreateApiTokenResponse,
   ApiTokenScope,
-  WireGuardView,
   AmneziaWgView,
   SecurityView,
   TotpSetupResponse,
@@ -326,24 +325,6 @@ export const api = {
     return apiRequest<OutboundView>(`/api/outbounds/${encodeURIComponent(id)}/test`, {
       method: 'POST',
       body: JSON.stringify({}),
-    });
-  },
-
-  async getWireGuard(): Promise<WireGuardView> {
-    return apiRequest<WireGuardView>('/api/wireguard');
-  },
-
-  async updateWireGuard(payload: { port: number; subnet: string; dns: string[]; mtu: number }): Promise<WireGuardView> {
-    return apiRequest<WireGuardView>('/api/wireguard', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  async rotateWireGuardKey(currentPassword: string): Promise<WireGuardView> {
-    return apiRequest<WireGuardView>('/api/wireguard/rotate-key', {
-      method: 'POST',
-      body: JSON.stringify({ currentPassword }),
     });
   },
 

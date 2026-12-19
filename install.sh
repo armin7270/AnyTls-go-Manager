@@ -236,18 +236,19 @@ echo ""
 echo -e "${CYAN}Step 1/5: Updating system packages and installing dependencies...${NC}"
 apt-get update -y -q
 # nftables is required for real per-config traffic accounting.
-# wireguard-tools + iproute2 power the kernel WireGuard engine (1.2.7,
-# interface tipwg0); the panel creates NAT/forwarding in its own
-# nftables table (inet tipui_wg) when the first WireGuard user exists.
-apt-get install -y -q curl wget git ufw tar build-essential unzip nftables openssh-server wireguard-tools iproute2
-# IPv4 forwarding for WireGuard NAT: persisted + applied, idempotent.
+# iproute2 powers the kernel AmneziaWG engine (interface tipawg0);
+# the panel creates NAT/forwarding in its own nftables table
+# (inet tipui_awg) when the first AmneziaWG user exists. Plain
+# WireGuard was removed in 1.2.29 (blocked on Iranian paths).
+apt-get install -y -q curl wget git ufw tar build-essential unzip nftables openssh-server iproute2
+# IPv4 forwarding for AmneziaWG NAT: persisted + applied, idempotent.
 # (No interface or NAT rule is created here; unused installs stay clean.)
 mkdir -p /etc/sysctl.d
-printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/99-tipui-wireguard.conf
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Could not enable net.ipv4.ip_forward now; WireGuard NAT needs it (persisted in /etc/sysctl.d/99-tipui-wireguard.conf).${NC}"
+printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/99-tipui-amneziawg.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Could not enable net.ipv4.ip_forward now; AmneziaWG NAT needs it (persisted in /etc/sysctl.d/99-tipui-amneziawg.conf).${NC}"
 # Network tuning for every engine (1.2.20): BBR+fq for TCP protocols
 # (AnyTLS/Reality/Trojan/SSH/WS/gRPC/VMess/ShadowTLS), big UDP socket
-# buffers for QUIC/WireGuard (Hysteria2/TUIC/WG/AWG), TCP Fast Open,
+# buffers for QUIC/UDP (Hysteria2/TUIC/AWG), TCP Fast Open,
 # larger accept/backlog queues. Persisted + applied, idempotent,
 # best-effort: a kernel without BBR keeps its current congestion
 # control and the install continues. tip-ui BBR menu can still toggle.
@@ -268,10 +269,6 @@ modprobe tcp_bbr >/dev/null 2>&1 || true
 } > /etc/sysctl.d/99-tipui-network.conf
 sysctl -p /etc/sysctl.d/99-tipui-network.conf >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Network tuning sysctl not fully applied now (persisted in /etc/sysctl.d/99-tipui-network.conf).${NC}"
 echo -e "${GREEN}Network tuning: congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?') qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')${NC}"
-modprobe wireguard >/dev/null 2>&1 || echo -e "${YELLOW}[Warning] Kernel WireGuard module not loadable yet; the panel will report it honestly when a WireGuard user is created.${NC}"
-if command -v wg >/dev/null 2>&1; then
-    echo -e "${GREEN}WireGuard tools installed: $(wg --version 2>/dev/null | head -n 1)${NC}"
-fi
 # AmneziaWG engine (1.2.12, interface tipawg0): best-effort install of
 # amneziawg-tools + the kernel module from the OFFICIAL Amnezia PPA
 # (ppa:amnezia/ppa) on Ubuntu. Every step is non-fatal: when the PPA,

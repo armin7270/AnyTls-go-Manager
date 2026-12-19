@@ -55,7 +55,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 const RFC_SECRET = base32Encode(Buffer.from('12345678901234567890', 'ascii'));
 
 test('1.2.15 version', () => {
-  assert.equal(PANEL_VERSION, '1.2.28');
+  assert.equal(PANEL_VERSION, '1.2.29');
 });
 
 test('TOTP matches RFC 6238 known vectors (SHA-1, 8 and 6 digits)', () => {
@@ -204,7 +204,7 @@ test('device limit: input validation and seen-IP counting (warning-only data)', 
   assert.equal(recordSeenIp(a, '203.0.113.1', 'subscription', now), true);
   assert.equal(recordSeenIp(a, '203.0.113.1', 'subscription', now), false); // same minute: no write
   assert.equal(recordSeenIp(b, '203.0.113.2', 'subscription', now), true);
-  assert.equal(recordSeenIp(b, '198.51.100.7', 'wireguard', now), true);
+  assert.equal(recordSeenIp(b, '198.51.100.7', 'amneziawg', now), true);
   // Old sighting outside the 24h window does not count.
   recordSeenIp(a, '192.0.2.55', 'subscription', new Date(now.getTime() - 25 * 3600000));
   const usage = deviceUsageForProfile([a, b], now);
@@ -222,7 +222,7 @@ test('device limit: input validation and seen-IP counting (warning-only data)', 
   assert.ok(!JSON.stringify(pub).includes('203.0.113'));
 });
 
-test('WireGuard endpoints parser extracts peer IPs only', () => {
+test('AmneziaWG (wg-format) endpoints parser extracts peer IPs only', () => {
   const key = 'A'.repeat(43) + '=';
   const out = parseWireGuardEndpoints(
     `${key}\t203.0.113.9:51820\n${'B'.repeat(43)}=\t[2001:db8::5]:1234\n${'C'.repeat(43)}=\t(none)\njunk line\n`,

@@ -189,24 +189,14 @@ import {
   buildApiStats,
   type ApiTokenRecord,
   type ApiTokenScope,
-  WG_INTERFACE,
-  WG_INBOUND_ID,
-  defaultWireGuardSettings,
-  normalizeWireGuardSettings,
-  validateWireGuardSettingsInput,
-  buildWireGuardView,
   generateWireGuardKeyPair,
   generateWireGuardPresharedKey,
   wireGuardPublicKeyFromPrivate,
   isValidWireGuardKey,
   isValidWireGuardAddress,
-  allocateWireGuardAddress,
   wireGuardServerAddress,
-  buildWireGuardServerConfig,
   parseWireGuardTransfer,
   parseWireGuardHandshakes,
-  applyWireGuardTraffic,
-  generateWireGuardClientConfig,
   type WireGuardSettings,
   AWG_INTERFACE,
   AWG_INBOUND_ID,
@@ -408,7 +398,6 @@ function freshData(): AppData {
     tlsCenter: defaultTlsCenter(),
     outboundSettings: defaultOutboundSettings(),
     apiTokens: [],
-    wireguard: defaultWireGuardSettings(),
     amneziawg: defaultAmneziaWgSettings(),
     plans: [],
     loginGuard: [],
@@ -721,30 +710,25 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.api-tokens-migrated', 'Token API ready; no tokens exist until the admin creates one');
     }
   }
-  // 1.2.7 WireGuard/Tailscale migration (safe, behaviour-preserving):
-  // pre-1.2.7 data gets WireGuard defaults with NO server key and no
-  // interface — nothing changes on the server until the admin creates
-  // the first WireGuard user. Existing profiles/processes untouched.
-  // WireGuard rows (from a 1.2.7 backup) are healed to the shared
-  // interface identity: same inboundId + settings port.
-  {
-    const normalized = normalizeWireGuardSettings(d.wireguard);
-    if (JSON.stringify(d.wireguard || null) !== JSON.stringify(normalized)) {
-      d.wireguard = normalized;
-      changed = true;
+  // 1.2.29 migration: plain WireGuard is removed from the panel
+  // (blocked on Iranian paths; AmneziaWG is the kernel protocol).
+  // Stored plain-WireGuard configs and settings are deleted; the
+  // tipwg0 interface/config cleanup runs once at startup. AmneziaWG
+  // rows, ports and credentials are untouched. Raw protocol check:
+  // normalizeProtocol no longer knows 'wireguard'.
+  if (!d.migrations.includes('1.2.29-remove-wireguard')) {
+    const before = (d.configs as StoredConfig[]).length;
+    d.configs = (d.configs as StoredConfig[]).filter(
+      (cfg) => String((cfg as any).protocol || '') !== 'wireguard',
+    );
+    const removed = before - d.configs.length;
+    if (d.wireguard !== undefined) { delete d.wireguard; changed = true; }
+    if (removed > 0) {
+      addAudit(data, 'config.wireguard-removed', `${removed} plain WireGuard config(s) removed (protocol removed in 1.2.29; AmneziaWG kept)`);
+      console.warn(`[Panel] Migration 1.2.29: removed ${removed} plain WireGuard config(s); refresh subscriptions in TipPro.`);
     }
-    for (const cfg of d.configs as StoredConfig[]) {
-      if (normalizeProtocol(cfg.protocol) !== 'wireguard') continue;
-      if (cfg.inboundId !== WG_INBOUND_ID) { cfg.inboundId = WG_INBOUND_ID; changed = true; }
-      if (cfg.port !== normalized.port) { cfg.port = normalized.port; changed = true; }
-      if (cfg.sni) { cfg.sni = ''; cfg.sniList = []; changed = true; }
-    }
-    if (!d.migrations.includes('1.2.7-wireguard-tailscale')) {
-      d.migrations.push('1.2.7-wireguard-tailscale');
-      changed = true;
-      console.warn('[Panel] Migration 1.2.7: WireGuard/Tailscale ready (no interface until first WireGuard user).');
-      addAudit(data, 'panel.wireguard-migrated', 'WireGuard/Tailscale ready; no server key or interface created yet');
-    }
+    d.migrations.push('1.2.29-remove-wireguard');
+    changed = true;
   }
   // 1.2.12 AmneziaWG migration (safe, behaviour-preserving): pre-1.2.12
   // data gets AmneziaWG defaults with NO server key, NO obfuscation
@@ -889,14 +873,11 @@ function knownSecrets(): string[] {
     if (cfg.shadowtlsInnerKey) secrets.push(cfg.shadowtlsInnerKey);
     if (cfg.realityPrivateKey) secrets.push(cfg.realityPrivateKey);
     if (cfg.sharedServerKey) secrets.push(cfg.sharedServerKey);
-    if (cfg.wgPrivateKey) secrets.push(cfg.wgPrivateKey);
-    if (cfg.wgPresharedKey) secrets.push(cfg.wgPresharedKey);
     if (cfg.awgPrivateKey) secrets.push(cfg.awgPrivateKey);
     if (cfg.awgPresharedKey) secrets.push(cfg.awgPresharedKey);
     for (const sub of cfg.externalSubs || []) if (sub.url) secrets.push(sub.url);
   }
   secrets.push(...outboundSecrets(appData.outboundSettings));
-  if (appData.wireguard?.serverPrivateKey) secrets.push(appData.wireguard.serverPrivateKey);
   if (appData.amneziawg?.serverPrivateKey) secrets.push(appData.amneziawg.serverPrivateKey);
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   if (appData.admin.totp?.secret) secrets.push(appData.admin.totp.secret);
@@ -1188,17 +1169,17 @@ function outboundViewWithRuntime() {
   });
 }
 
-// --- Kernel interfaces: WireGuard (1.2.7) + AmneziaWG (1.2.12) -----------
-// One shared interface per protocol (tipwg0 / tipawg0), one peer per
-// user. The panel owns ONLY these interfaces and its own nftables
-// tables (inet tipui_wg / inet tipui_awg); foreign interfaces/rules
-// are never touched. Peer changes go through `wg|awg syncconf`, so
-// existing sessions survive user create/disable. Isolated tests inject
-// stub binaries via WG_BINARY/AWG_BINARY/IP_BINARY/NFT_BINARY +
-// TIP_WIREGUARD_STUB=1 / TIP_AMNEZIAWG_STUB=1 (skips root/sysctl/
-// modprobe); the real tools are never run on a dev machine.
+// --- Kernel interface: AmneziaWG (1.2.12; plain WireGuard removed
+// in 1.2.29) ------------------------------------------------------------
+// One shared interface (tipawg0), one peer per user. The panel owns
+// ONLY this interface and its own nftables table (inet tipui_awg);
+// foreign interfaces/rules are never touched. Peer changes go through
+// `awg syncconf`, so existing sessions survive user create/disable.
+// Isolated tests inject stub binaries via AWG_BINARY/IP_BINARY/
+// NFT_BINARY + TIP_AMNEZIAWG_STUB=1 (skips root/sysctl/modprobe); the
+// real tools are never run on a dev machine.
 
-type KernelProtocol = 'wireguard' | 'amneziawg';
+type KernelProtocol = 'amneziawg';
 
 interface KernelSpec {
   protocol: KernelProtocol;
@@ -1217,20 +1198,6 @@ interface KernelSpec {
 }
 
 const KERNEL_SPECS: Record<KernelProtocol, KernelSpec> = {
-  wireguard: {
-    protocol: 'wireguard',
-    label: 'WireGuard',
-    iface: WG_INTERFACE,
-    inboundId: WG_INBOUND_ID,
-    nftTable: 'tipui_wg',
-    dataDir: 'wireguard',
-    binaryEnv: 'WG_BINARY',
-    binaryName: 'wg',
-    binaryCandidates: ['/usr/bin/wg', '/usr/sbin/wg', '/bin/wg'],
-    stubEnv: 'TIP_WIREGUARD_STUB',
-    moduleName: 'wireguard',
-    prefix: 'wg',
-  },
   amneziawg: {
     protocol: 'amneziawg',
     label: 'AmneziaWG',
@@ -1249,42 +1216,24 @@ const KERNEL_SPECS: Record<KernelProtocol, KernelSpec> = {
 
 function kernelKindOf(protocol: unknown): KernelProtocol | null {
   const p = normalizeProtocol(protocol);
-  return p === 'wireguard' || p === 'amneziawg' ? p : null;
+  return p === 'amneziawg' ? p : null;
 }
 
 function kernelStubbed(kind: KernelProtocol): boolean {
   return process.env[KERNEL_SPECS[kind].stubEnv] === '1';
 }
-function wireGuardStubbed(): boolean {
-  return kernelStubbed('wireguard');
-}
 
-/** Last peer-sync outcome per kernel interface (1.2.25). An interface
- *  can exist while syncconf fails (live 1.2.24 diagnostic: tipwg0
- *  "up" with 2/2 peers while every syncconf died with Permission
- *  denied), so status/diagnostic must carry the sync result, not
- *  just interface existence. */
+/** Last peer-sync outcome for the kernel interface (1.2.25). An
+ *  interface can exist while syncconf fails, so status/diagnostic
+ *  must carry the sync result, not just interface existence. */
 const kernelSyncState: Record<KernelProtocol, { ok: boolean | null; error: string; at: string | null }> = {
-  wireguard: { ok: null, error: '', at: null },
   amneziawg: { ok: null, error: '', at: null },
 };
 
-/**
- * Where the syncconf file lives (1.2.25). Ubuntu's AppArmor profile
- * for /usr/bin/wg only allows reading config files under
- * /etc/wireguard and drops DAC override, so `wg syncconf tipwg0
- * /opt/anytls-panel/data/wireguard/tipwg0.conf` failed with
- * "fopen: Permission denied" even as root, while unconfined awg
- * worked through the identical code path. Production WireGuard
- * therefore writes /etc/wireguard/tipwg0.conf (dir 0700, file 0600:
- * secrets are not weakened). Stub/test mode stays in the isolated
- * data dir so tests never touch the host /etc/wireguard.
- */
+/** Syncconf file lives in the panel data dir (awg is not AppArmor-
+ *  confined the way /usr/bin/wg was; plain WireGuard is gone). */
 function kernelConfigPath(kind: KernelProtocol): string {
   const spec = KERNEL_SPECS[kind];
-  if (kind === 'wireguard' && !kernelStubbed(kind)) {
-    return path.join('/etc/wireguard', `${spec.iface}.conf`);
-  }
   return path.join(DATA_DIR, spec.dataDir, `${spec.iface}.conf`);
 }
 function getKernelBinaryPath(kind: KernelProtocol): string | null {
@@ -1299,9 +1248,6 @@ function getKernelBinaryPath(kind: KernelProtocol): string | null {
     try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
   }
   return null;
-}
-function getWireGuardBinaryPath(): string | null {
-  return getKernelBinaryPath('wireguard');
 }
 function getAmneziaWgBinaryPath(): string | null {
   return getKernelBinaryPath('amneziawg');
@@ -1319,30 +1265,13 @@ function ipBinary(): string {
   return process.env.IP_BINARY || 'ip';
 }
 
-function wireGuardSettings(): WireGuardSettings {
-  const normalized = normalizeWireGuardSettings(appData.wireguard);
-  appData.wireguard = normalized;
-  return normalized;
-}
 function amneziaWgSettings(): AmneziaWgSettings {
   const normalized = normalizeAmneziaWgSettings(appData.amneziawg);
   appData.amneziawg = normalized;
   return normalized;
 }
 function kernelSettings(kind: KernelProtocol): WireGuardSettings {
-  return kind === 'wireguard' ? wireGuardSettings() : amneziaWgSettings();
-}
-
-function ensureWireGuardServerKey(): WireGuardSettings {
-  const settings = wireGuardSettings();
-  if (!settings.serverPrivateKey || !settings.serverPublicKey) {
-    const kp = generateWireGuardKeyPair();
-    settings.serverPrivateKey = kp.privateKey;
-    settings.serverPublicKey = kp.publicKey;
-    addAudit(appData, 'wireguard.server-key-created', `WireGuard server key created for ${WG_INTERFACE} port ${settings.port}/udp`);
-    saveData(appData);
-  }
-  return settings;
+  return amneziaWgSettings();
 }
 
 /** Server key + obfuscation parameters are born together on first
@@ -1369,7 +1298,7 @@ function ensureAmneziaWgServerKey(): AmneziaWgSettings {
 }
 
 function ensureKernelServerKey(kind: KernelProtocol): WireGuardSettings {
-  return kind === 'wireguard' ? ensureWireGuardServerKey() : ensureAmneziaWgServerKey();
+  return ensureAmneziaWgServerKey();
 }
 
 /** Peer identity fields of a kernel config (wg* / awg* on StoredConfig). */
@@ -1427,19 +1356,13 @@ function prepareKernelConfig(
     if (clash) return `${spec.label} address ${wanted} is already used by "${clash.remark}"`;
     peerSet(cfg, kind, 'Address', wanted);
   } else {
-    const allocated =
-      kind === 'wireguard'
-        ? allocateWireGuardAddress(settings, appData.configs, cfg.id)
-        : allocateAmneziaWgAddress(settings as AmneziaWgSettings, appData.configs, cfg.id);
+    const allocated = allocateAmneziaWgAddress(settings as AmneziaWgSettings, appData.configs, cfg.id);
     if (!allocated) {
       return `${spec.label} subnet ${settings.subnet} is full; enlarge it in ${spec.label} settings`;
     }
     peerSet(cfg, kind, 'Address', allocated);
   }
   return null;
-}
-function prepareWireGuardConfig(cfg: StoredConfig, requestedAddress?: string): string | null {
-  return prepareKernelConfig('wireguard', cfg, requestedAddress);
 }
 function prepareAmneziaWgConfig(cfg: StoredConfig, requestedAddress?: string): string | null {
   return prepareKernelConfig('amneziawg', cfg, requestedAddress);
@@ -1450,7 +1373,7 @@ async function kernelInterfaceExists(kind: KernelProtocol): Promise<boolean> {
   // under process/thread pressure) can never make our own live
   // interface look absent — that false negative turned the port
   // check below into a bogus "already in use by another process"
-  // sync failure while tipwg0/tipawg0 were up and listening.
+  // sync failure while tipawg0 was up and listening.
   try {
     if (fs.existsSync(`/sys/class/net/${KERNEL_SPECS[kind].iface}`)) return true;
   } catch { /* fall through to ip */ }
@@ -1465,9 +1388,6 @@ async function kernelInterfaceExists(kind: KernelProtocol): Promise<boolean> {
     if (/EAGAIN|ENOMEM|EMFILE|ENFILE|ETIMEDOUT/.test(text)) return true;
     return false;
   }
-}
-async function wireGuardInterfaceExists(): Promise<boolean> {
-  return kernelInterfaceExists('wireguard');
 }
 /** True only when the interface exists AND its link is UP. Existence
  *  alone lied in the 1.2.24 diagnostic (interface created, syncconf
@@ -1550,11 +1470,7 @@ async function syncKernelInterfaceInner(kind: KernelProtocol, liveMembers: Store
   }
   const tool = getKernelBinaryPath(kind);
   if (!tool) {
-    throw new Error(
-      kind === 'amneziawg'
-        ? 'awg binary not found (amneziawg-tools is not installed). Run the panel update (install.sh) on the server to install it from the official amnezia PPA.'
-        : 'wg binary not found. Run the panel update (install.sh) on the server to install wireguard-tools.',
-    );
+    throw new Error('awg binary not found (amneziawg-tools is not installed). Run the panel update (install.sh) on the server to install it from the official amnezia PPA.');
   }
   if (!kernelStubbed(kind) && typeof process.getuid === 'function' && process.getuid() !== 0) {
     throw new Error(`${spec.label} engine needs the panel running as root (standalone install) to manage the kernel interface`);
@@ -1579,16 +1495,12 @@ async function syncKernelInterfaceInner(kind: KernelProtocol, liveMembers: Store
       throw new Error(`Could not enable IPv4 forwarding (net.ipv4.ip_forward): ${String(err.stderr || err.message).trim().split('\n')[0]}`);
     });
     try {
-      fs.writeFileSync('/etc/sysctl.d/99-tipui-wireguard.conf', 'net.ipv4.ip_forward=1\n', { mode: 0o644 });
+      fs.writeFileSync('/etc/sysctl.d/99-tipui-amneziawg.conf', 'net.ipv4.ip_forward=1\n', { mode: 0o644 });
     } catch {}
   }
   if (!exists) {
     await execFileAsync(ipBinary(), ['link', 'add', 'dev', spec.iface, 'type', spec.moduleName], 10000).catch((err: any) => {
-      throw new Error(
-        kind === 'amneziawg'
-          ? `Could not create ${spec.iface} (amneziawg kernel module unavailable — run the panel update (install.sh) to install it from the official amnezia PPA): ${String(err.stderr || err.message).trim().split('\n')[0]}`
-          : `Could not create ${spec.iface} (kernel WireGuard module unavailable?): ${String(err.stderr || err.message).trim().split('\n')[0]}`,
-      );
+      throw new Error(`Could not create ${spec.iface} (amneziawg kernel module unavailable — run the panel update (install.sh) to install it from the official amnezia PPA): ${String(err.stderr || err.message).trim().split('\n')[0]}`);
     });
   }
   const cfgPath = kernelConfigPath(kind);
@@ -1605,9 +1517,7 @@ async function syncKernelInterfaceInner(kind: KernelProtocol, liveMembers: Store
   const tmpPath = path.join(dir, `.${spec.iface}.conf.tmp-${process.pid}`);
   fs.writeFileSync(
     tmpPath,
-    kind === 'wireguard'
-      ? buildWireGuardServerConfig(settings, peers)
-      : buildAmneziaWgServerConfig(settings as AmneziaWgSettings, peers),
+    buildAmneziaWgServerConfig(settings as AmneziaWgSettings, peers),
     { mode: 0o600 },
   );
   try { fs.chmodSync(tmpPath, 0o600); } catch {}
@@ -1657,10 +1567,6 @@ async function syncKernelInterface(kind: KernelProtocol, liveMembers: StoredConf
     throw err;
   }
 }
-async function syncWireGuardInterface(liveMembers: StoredConfig[]): Promise<void> {
-  return syncKernelInterface('wireguard', liveMembers);
-}
-
 /** Remove one kernel interface + its NAT table (last peer gone). */
 async function teardownKernelInterface(kind: KernelProtocol): Promise<void> {
   const spec = KERNEL_SPECS[kind];
@@ -1672,8 +1578,27 @@ async function teardownKernelInterface(kind: KernelProtocol): Promise<void> {
     await execFileAsync(nft, ['delete', 'table', 'inet', spec.nftTable], 8000).catch(() => {});
   }
 }
-async function teardownWireGuardInterface(): Promise<void> {
-  return teardownKernelInterface('wireguard');
+
+/** 1.2.29: plain WireGuard removed — tear down the legacy tipwg0
+ *  interface, its nftables table and its config files (they hold the
+ *  old server private key). Best-effort and idempotent; foreign
+ *  interfaces/tables are never touched. Stub/test mode never touches
+ *  the host /etc/wireguard. */
+async function cleanupLegacyWireGuard(): Promise<void> {
+  try {
+    await execFileAsync(ipBinary(), ['link', 'del', 'dev', 'tipwg0'], 8000);
+  } catch {}
+  const nft = nftBinary();
+  if (nft) {
+    await execFileAsync(nft, ['delete', 'table', 'inet', 'tipui_wg'], 8000).catch(() => {});
+  }
+  const stubbed = process.env.TIP_AMNEZIAWG_STUB === '1' || process.env.TIP_WIREGUARD_STUB === '1';
+  const files = [path.join(DATA_DIR, 'wireguard', 'tipwg0.conf')];
+  if (!stubbed) files.push('/etc/wireguard/tipwg0.conf');
+  for (const f of files) {
+    try { fs.unlinkSync(f); } catch {}
+  }
+  try { fs.rmdirSync(path.join(DATA_DIR, 'wireguard')); } catch {}
 }
 
 /**
@@ -1708,8 +1633,7 @@ async function syncKernelTraffic(kind: KernelProtocol): Promise<boolean> {
     const counters = transfer[publicKey];
     if (counters) {
       const before = cfg.trafficUsedBytes;
-      if (kind === 'wireguard') applyWireGuardTraffic(cfg, counters.rxBytes, counters.txBytes, now);
-      else applyAmneziaWgTraffic(cfg, counters.rxBytes, counters.txBytes, now);
+      applyAmneziaWgTraffic(cfg, counters.rxBytes, counters.txBytes, now);
       if (cfg.trafficUsedBytes !== before) changed = true;
     }
     const endpointIp = endpoints[publicKey];
@@ -1727,9 +1651,6 @@ async function syncKernelTraffic(kind: KernelProtocol): Promise<boolean> {
     try { saveData(appData); } catch {}
   }
   return true;
-}
-async function syncWireGuardTraffic(): Promise<boolean> {
-  return syncKernelTraffic('wireguard');
 }
 
 function ensureRealityKeys(cfg: StoredConfig): void {
@@ -2269,7 +2190,7 @@ async function reclaimOrphanedCore(config: StoredConfig): Promise<boolean> {
 // inbounds) instead of one Go process per config instance. Two All
 // profiles with locations previously spawned ~76 tunnel processes on
 // a 956MB server and died with spawn EAGAIN. Hysteria2 (port hopping
-// + QUIC tuning) and sshd stay per-instance; WireGuard/AmneziaWG are
+// + QUIC tuning) and sshd stay per-instance; AmneziaWG is
 // kernel interfaces. sing-box reloads on SIGHUP without dropping
 // live connections; Xray restarts only its own profile group.
 // ---------------------------------------------------------------------------
@@ -3266,7 +3187,6 @@ function toAdminConfig(cfg: StoredConfig) {
   const proc = activeProcesses.get(primary.id);
   const {
     realityPrivateKey: _realityPrivateKey, sharedServerKey: _sharedServerKey,
-    wgPrivateKey: _wgPrivateKey, wgPresharedKey: _wgPresharedKey,
     awgPrivateKey: _awgPrivateKey, awgPresharedKey: _awgPresharedKey,
     seenIps: _seenIps, lastDeviceWarnAt: _lastDeviceWarnAt,
     ...safeCfg
@@ -3333,9 +3253,9 @@ function toAdminConfig(cfg: StoredConfig) {
     online:
       isRecentlyOnline(cfg) ||
       Boolean(
-        (cfg.wgLastHandshakeAt || cfg.awgLastHandshakeAt) &&
+        cfg.awgLastHandshakeAt &&
           Date.now() -
-            new Date((cfg.wgLastHandshakeAt || cfg.awgLastHandshakeAt) as string).getTime() <
+            new Date(cfg.awgLastHandshakeAt as string).getTime() <
             3 * 60 * 1000,
       ),
     subUrlPath: `/sub/${cfg.subToken}`,
@@ -3355,7 +3275,7 @@ function toAdminConfig(cfg: StoredConfig) {
 function noteSeenIp(
   cfg: StoredConfig,
   ip: string,
-  source: 'subscription' | 'wireguard' | 'amneziawg',
+  source: 'subscription' | 'amneziawg',
 ): void {
   const members = groupMembers(appData.configs, cfg);
   const before = deviceUsageForProfile(members);
@@ -3625,11 +3545,10 @@ async function nftTeardown(): Promise<void> {
 }
 
 async function syncTrafficCounters(): Promise<void> {
-  // WireGuard/AmneziaWG count exactly per peer from the kernel,
+  // AmneziaWG counts exactly per peer from the kernel,
   // independent of the nftables accounting toggle/availability;
   // cap/expiry then applies per user even when nft is switched off.
   const wgCounted =
-    (await syncKernelTraffic('wireguard').catch(() => false)) ||
     (await syncKernelTraffic('amneziawg').catch(() => false));
   if (!appData.settings.trafficAccounting) {
     if (wgCounted) await expireOverdueConfigs();
@@ -3985,17 +3904,6 @@ function createStoredConfig(
     tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
     shadowtlsInnerKey: v.protocol === 'shadowtls' ? generateSs2022Key() : undefined,
     shadowtlsInnerPort: v.protocol === 'shadowtls' ? allocateShadowTlsInnerPort([...appData.configs, { id: newId, protocol: v.protocol, port: v.port }], 30000 + (v.port % 20000), newId) : undefined,
-    ...(v.protocol === 'wireguard'
-      ? (() => {
-          const kp = generateWireGuardKeyPair();
-          return {
-            wgPrivateKey: kp.privateKey, wgPublicKey: kp.publicKey,
-            wgPresharedKey: generateWireGuardPresharedKey(),
-            wgAddress: v.wgAddress, wgLastRxBytes: 0, wgLastTxBytes: 0,
-            inboundId: WG_INBOUND_ID,
-          };
-        })()
-      : {}),
     ...(v.protocol === 'amneziawg'
       ? (() => {
           const kp = generateWireGuardKeyPair();
@@ -5948,7 +5856,7 @@ async function startServer() {
     res.json({ ...outboundViewWithRuntime(), restarted });
   });
 
-  // Kernel server settings (1.2.7 WireGuard, 1.2.12 AmneziaWG): one
+  // Kernel server settings (AmneziaWG): one
   // kernel interface per protocol, per-peer counting. Server private
   // key is never returned; rotating it needs the admin password and
   // every client must refresh its config (AmneziaWG rotation also
@@ -5958,38 +5866,30 @@ async function startServer() {
     // key/interface. The key is created on first user, settings save,
     // rotate or subscription heal.
     const spec = KERNEL_SPECS[kind];
-    const view =
-      kind === 'wireguard'
-        ? buildWireGuardView(appData.wireguard, appData.configs)
-        : buildAmneziaWgView(appData.amneziawg, appData.configs);
+    const view = buildAmneziaWgView(appData.amneziawg, appData.configs);
     return {
       ...view,
       installed: Boolean(getKernelBinaryPath(kind)),
-      ...(kind === 'amneziawg' ? { moduleLoaded: amneziaWgModuleLoaded() } : {}),
+      moduleLoaded: amneziaWgModuleLoaded(),
       interfaceUp: await kernelInterfaceUp(kind),
       syncOk: kernelSyncState[kind].ok,
       syncError: kernelSyncState[kind].error || null,
       lastSyncAt: kernelSyncState[kind].at,
       countingNote:
         `Traffic is counted exactly per peer from the kernel (${spec.binaryName} show transfer); personal cap, expiry and disable apply per user. Egress is NAT direct; outbound routing does not apply to kernel ${spec.label}.` +
-        (kind === 'amneziawg'
-          ? ' AmneziaWG is UDP: it may be restricted on Iranian networks, and the UDP port must be open in the provider firewall.'
-          : ''),
+        ' AmneziaWG is UDP: it may be restricted on Iranian networks, and the UDP port must be open in the provider firewall.',
     };
   };
 
   const registerKernelSettingsRoutes = (kind: KernelProtocol) => {
     const spec = KERNEL_SPECS[kind];
-    const base = kind === 'wireguard' ? '/wireguard' : '/amneziawg';
+    const base = '/amneziawg';
     api.get(base, requireAuth, async (_req: Request, res: Response) => {
       res.json(await kernelStatusPayload(kind));
     });
 
     api.put(base, requireAuth, async (req: Request, res: Response) => {
-      const validated =
-        kind === 'wireguard'
-          ? validateWireGuardSettingsInput(req.body || {})
-          : validateAmneziaWgSettingsInput(req.body || {});
+      const validated = validateAmneziaWgSettingsInput(req.body || {});
       if (!validated.ok) {
         res.status(400).json({ error: validated.error, field: validated.field });
         return;
@@ -6035,7 +5935,7 @@ async function startServer() {
       settings.dns = next.dns;
       settings.mtu = next.mtu;
       let obfuscationChanged = false;
-      if (kind === 'amneziawg') {
+      {
         const awgSettings = settings as AmneziaWgSettings;
         const wanted = (next as { obfuscation?: unknown }).obfuscation;
         if (wanted && JSON.stringify(wanted) !== JSON.stringify(awgSettings.obfuscation)) {
@@ -6043,8 +5943,6 @@ async function startServer() {
           obfuscationChanged = true;
         }
         appData.amneziawg = awgSettings;
-      } else {
-        appData.wireguard = settings;
       }
       // Peers keep their address when it still fits; otherwise they are
       // re-addressed lowest-first and clients must refresh the profile.
@@ -6090,15 +5988,11 @@ async function startServer() {
       const kp = generateWireGuardKeyPair();
       settings.serverPrivateKey = kp.privateKey;
       settings.serverPublicKey = kp.publicKey;
-      if (kind === 'amneziawg') {
-        // Fresh obfuscation parameters with the fresh key: clients
-        // must refresh either way, and stale parameters never linger.
-        (settings as AmneziaWgSettings).obfuscation = generateAmneziaObfuscation();
-        appData.amneziawg = settings as AmneziaWgSettings;
-      } else {
-        appData.wireguard = settings;
-      }
-      addAudit(appData, `${kind}.rotate-key`, `${spec.label} server key rotated${kind === 'amneziawg' ? ' with fresh obfuscation parameters' : ''}; clients must refresh their config`);
+      // Fresh obfuscation parameters with the fresh key: clients
+      // must refresh either way, and stale parameters never linger.
+      (settings as AmneziaWgSettings).obfuscation = generateAmneziaObfuscation();
+      appData.amneziawg = settings as AmneziaWgSettings;
+      addAudit(appData, `${kind}.rotate-key`, `${spec.label} server key rotated with fresh obfuscation parameters; clients must refresh their config`);
       saveData(appData);
       const live = appData.configs.filter(
         (c) => normalizeProtocol(c.protocol) === kind && c.status === 'active' && !isExpired(c),
@@ -6108,7 +6002,6 @@ async function startServer() {
       res.json({ ...(await kernelStatusPayload(kind)), restarted });
     });
   };
-  registerKernelSettingsRoutes('wireguard');
   registerKernelSettingsRoutes('amneziawg');
 
   api.get('/configs', requireAuth, async (_req: Request, res: Response) => {
@@ -6128,8 +6021,6 @@ async function startServer() {
       sshInstalled: Boolean(getSshdBinaryPath()),
       xrayInstalled: Boolean(getXrayBinaryPath()),
       singboxInstalled: Boolean(getSingBoxBinaryPath()),
-      wireguardInstalled: Boolean(getWireGuardBinaryPath()),
-      wireguard: buildWireGuardView(appData.wireguard, appData.configs),
       amneziawgInstalled: Boolean(getAmneziaWgBinaryPath()),
       amneziawg: buildAmneziaWgView(appData.amneziawg, appData.configs),
       onlineCount: appData.configs.filter((c) => isRecentlyOnline(c)).length,
@@ -6314,7 +6205,6 @@ async function startServer() {
           obfsPassword: undefined,
           portHopping: protocol === 'hysteria2' ? true : undefined,
           portRangeEnd: undefined,
-          wgAddress: undefined,
           awgAddress: undefined,
           sharedInboundId: undefined,
           outboundId: rotation.ids.length ? DIRECT_OUTBOUND_ID : body.outboundId,
@@ -6403,12 +6293,12 @@ async function startServer() {
       const err = prepareKernelConfig(
         configKernelKind,
         config,
-        configKernelKind === 'wireguard' ? validated.value.wgAddress : validated.value.awgAddress,
+        validated.value.awgAddress,
       );
       if (err) {
         return {
           status: 409,
-          payload: { error: err, field: configKernelKind === 'wireguard' ? 'wgAddress' : 'awgAddress' },
+          payload: { error: err, field: 'awgAddress' },
         };
       }
     }
@@ -6626,7 +6516,7 @@ async function startServer() {
     const center = normalizeTlsCenter(appData.tlsCenter, appData.configs);
     for (const row of rows) {
       let port = row.port;
-      if (!port && row.protocol !== 'wireguard' && row.protocol !== 'amneziawg') {
+      if (!port && row.protocol !== 'amneziawg') {
         port = 20000;
         while (port < 65436 && portConflict(port, undefined, row.protocol)) port += 1;
       }
@@ -7064,9 +6954,9 @@ async function startServer() {
       return;
     }
     const existingProtocols = new Set(groupMembers(appData.configs, base).filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)));
-    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'wireguard', 'amneziawg'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
+    const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'amneziawg'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'amneziawg'].includes(body.protocol) ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg'].includes(body.protocol) ? body.protocol : other;
     if (existingProtocols.has(protocol)) {
       res.status(409).json({ error: `This user already has ${protocol} in the profile`, field: 'protocol' });
       return;
@@ -7150,7 +7040,7 @@ async function startServer() {
     if (addKernelKind) {
       const err = prepareKernelConfig(addKernelKind, config);
       if (err) {
-        res.status(409).json({ error: err, field: addKernelKind === 'wireguard' ? 'wgAddress' : 'awgAddress' });
+        res.status(409).json({ error: err, field: 'awgAddress' });
         return;
       }
     }
@@ -7379,7 +7269,6 @@ async function startServer() {
       trafficResetDays: body.trafficResetDays !== undefined ? body.trafficResetDays : cfg.trafficResetDays,
       extraHosts: body.extraHosts !== undefined ? body.extraHosts : cfg.extraHosts,
       externalSubs: body.externalSubs !== undefined ? body.externalSubs : cfg.externalSubs,
-      wgAddress: body.wgAddress !== undefined ? body.wgAddress : cfg.wgAddress,
       awgAddress: body.awgAddress !== undefined ? body.awgAddress : cfg.awgAddress,
       outboundId: body.outboundId !== undefined ? body.outboundId : cfg.outboundId,
       deviceLimit: body.deviceLimit !== undefined ? body.deviceLimit : cfg.deviceLimit,
@@ -7448,11 +7337,11 @@ async function startServer() {
     // clash/out-of-subnet address fails cleanly with nothing changed.
     const updateKernelKind = kernelKindOf(v.protocol);
     const wantedKernelAddress =
-      updateKernelKind === 'wireguard' ? v.wgAddress : updateKernelKind === 'amneziawg' ? v.awgAddress : undefined;
+      updateKernelKind === 'amneziawg' ? v.awgAddress : undefined;
     if (updateKernelKind && wantedKernelAddress) {
       const settings = kernelSettings(updateKernelKind);
       const label = KERNEL_SPECS[updateKernelKind].label;
-      const field = updateKernelKind === 'wireguard' ? 'wgAddress' : 'awgAddress';
+      const field = 'awgAddress';
       if (!isValidWireGuardAddress(settings, wantedKernelAddress)) {
         res.status(409).json({
           error: `${label} address ${wantedKernelAddress} is outside the tunnel subnet ${settings.subnet} (or is the server/network/broadcast address)`,
@@ -7469,8 +7358,7 @@ async function startServer() {
       }
     }
     const oldOutboundId = cfg.outboundId;
-    const oldWgAddress = cfg.wgAddress;
-    const oldAwgAddress = cfg.awgAddress;
+        const oldAwgAddress = cfg.awgAddress;
     const oldPort = cfg.port;
     const oldProtocol = normalizeProtocol(cfg.protocol);
     const protocolChanged = v.protocol !== oldProtocol;
@@ -7553,7 +7441,7 @@ async function startServer() {
     if (updateKernelKind) {
       const err = prepareKernelConfig(updateKernelKind, cfg, wantedKernelAddress);
       if (err) {
-        res.status(409).json({ error: err, field: updateKernelKind === 'wireguard' ? 'wgAddress' : 'awgAddress' });
+        res.status(409).json({ error: err, field: 'awgAddress' });
         return;
       }
     }
@@ -7569,7 +7457,7 @@ async function startServer() {
       peerSet(cfg, oldKernelKind, 'LastRxBytes', undefined);
       peerSet(cfg, oldKernelKind, 'LastTxBytes', undefined);
       peerSet(cfg, oldKernelKind, 'LastHandshakeAt', undefined);
-      if (cfg.inboundId === KERNEL_SPECS[oldKernelKind].inboundId) cfg.inboundId = undefined;
+      const cfgAny = cfg as unknown as Record<string, unknown>; if (cfgAny.inboundId === KERNEL_SPECS.amneziawg.inboundId) cfgAny.inboundId = undefined;
     }
     if (v.protocol === 'shadowtls') { if (!isValidSs2022Key(cfg.shadowtlsInnerKey || '')) cfg.shadowtlsInnerKey = generateSs2022Key(); cfg.shadowtlsInnerPort = allocateShadowTlsInnerPort(appData.configs, cfg.shadowtlsInnerPort || 30000 + (v.port % 20000), cfg.id); if (!cfg.sni && !v.sni) { v.sni='www.microsoft.com'; v.sniList=[v.sni]; } } else { cfg.shadowtlsInnerKey = undefined; cfg.shadowtlsInnerPort = undefined; }
     if (tlsSourceChanged && v.tlsSource === 'panel') cfg.certPinSha256 = undefined;
@@ -7607,7 +7495,7 @@ async function startServer() {
     if (activeInboundMembers(cfg).length > 0) {
       if (hy2OptionsChanged && !portChanged) await nftRemoveConfigRules(cfg.port, normalizeProtocol(cfg.protocol));
       await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
-      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || cfg.wgAddress !== oldWgAddress || cfg.awgAddress !== oldAwgAddress || v.sni !== oldSniForConvert || cfg.outboundId !== oldOutboundId || processStatusFor(cfg) !== 'running' || isSharedMember) {
+      if (portChanged || passwordChanged || hy2OptionsChanged || tlsSourceChanged || tuicChanged || cfg.awgAddress !== oldAwgAddress || v.sni !== oldSniForConvert || cfg.outboundId !== oldOutboundId || processStatusFor(cfg) !== 'running' || isSharedMember) {
         await startAnyTlsServer(
           cfg,
           protocolChanged ? `protocol converted ${oldProtocol}->${v.protocol}` : 'config edited',
@@ -7782,7 +7670,7 @@ async function startServer() {
       return;
     }
     const protocol = normalizeProtocol(cfg.protocol);
-    const binaryPath = protocol === 'wireguard' ? getWireGuardBinaryPath() : protocol === 'amneziawg' ? getAmneziaWgBinaryPath() : protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) || (protocol === 'anytls' && sharedInbound(cfg)) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
+    const binaryPath = protocol === 'amneziawg' ? getAmneziaWgBinaryPath() : protocol === 'hysteria2' ? getHysteriaBinaryPath() : protocol === 'ssh' ? getSshdBinaryPath() : isXrayProtocol(protocol) ? getXrayBinaryPath() : isSingBoxProtocol(protocol) || (protocol === 'anytls' && sharedInbound(cfg)) ? getSingBoxBinaryPath() : getAnyTlsBinaryPath();
     const info = activeProcesses.get(inboundPrimary(cfg).id);
     const portCheck = await checkPortListening(cfg.port, protocol);
     res.json({
@@ -8022,12 +7910,6 @@ async function startServer() {
       uuid: m.tuicUuid,
       congestionControl: normalizeTuicCongestion(primary.tuicCongestion),
       shadowtlsInnerKey: primary.shadowtlsInnerKey,
-      wgPrivateKey: m.wgPrivateKey,
-      wgServerPublicKey: wireGuardSettings().serverPublicKey,
-      wgPresharedKey: m.wgPresharedKey,
-      wgAddress: m.wgAddress,
-      wgDns: wireGuardSettings().dns,
-      wgMtu: wireGuardSettings().mtu,
       awgPrivateKey: m.awgPrivateKey,
       awgServerPublicKey: amneziaWgSettings().serverPublicKey,
       awgPresharedKey: m.awgPresharedKey,
@@ -8076,25 +7958,24 @@ async function startServer() {
       res.setHeader('profile-web-page-url', `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`);
     };
 
-    if (format === 'wireguard-conf' || format === 'amneziawg-conf' || format === 'amneziawg') {
+    if (format === 'amneziawg-conf' || format === 'amneziawg') {
       // AmneziaWG has no standard share-link form: both the direct
       // format and the -conf format honestly serve the .conf text.
-      const isAwg = format !== 'wireguard-conf';
-      const kernelParams = paramsList.find((x) => x.protocol === (isAwg ? 'amneziawg' : 'wireguard'));
+      const kernelParams = paramsList.find((x) => x.protocol === 'amneziawg');
       if (!kernelParams) {
-        res.status(404).json({ error: `This profile has no ${isAwg ? 'AmneziaWG' : 'WireGuard'} config` });
+        res.status(404).json({ error: 'This profile has no AmneziaWG config' });
         return;
       }
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${kernelParams.remark.replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 32) || 'tipui'}-${isAwg ? 'amneziawg' : 'wireguard'}.conf"`,
+        `attachment; filename="${kernelParams.remark.replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 32) || 'tipui'}-amneziawg.conf"`,
       );
-      res.send(isAwg ? generateAmneziaWgClientConfig(kernelParams) : generateWireGuardClientConfig(kernelParams));
+      res.send(generateAmneziaWgClientConfig(kernelParams));
       return;
     }
-    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'wireguard', 'direct'].includes(format)) {
+    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'direct'].includes(format)) {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
@@ -8126,7 +8007,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'wireguard', 'wireguard-conf', 'amneziawg', 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'amneziawg', 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -8170,17 +8051,6 @@ async function startServer() {
             : 'Traffic counting is shared for this inbound: the total is real, per-user usage inside a shared inbound is not separated, so a personal traffic cap is not auto-enforced there. Expiry and disable still apply per user.',
         };
       })(),
-      wireguard: (() => {
-        const wg = members.find((m) => normalizeProtocol(m.protocol) === 'wireguard');
-        if (!wg) return null;
-        const wgParams = paramsList.find((x) => x.protocol === 'wireguard');
-        return {
-          address: wg.wgAddress || null,
-          port: wg.port,
-          conf: wgParams ? generateWireGuardClientConfig(wgParams) : null,
-          confUrl: `/api/sub/${cfg.subToken}/wireguard-conf`,
-        };
-      })(),
       amneziawg: (() => {
         const awg = members.find((m) => normalizeProtocol(m.protocol) === 'amneziawg');
         if (!awg) return null;
@@ -8218,7 +8088,6 @@ async function startServer() {
             ? normalizeTlsSource(m.tlsSource)
             : undefined,
           tuicCongestion: normalizeProtocol(m.protocol) === 'tuic' ? normalizeTuicCongestion(m.tuicCongestion) : undefined,
-          wgAddress: normalizeProtocol(m.protocol) === 'wireguard' ? m.wgAddress : undefined,
           awgAddress: normalizeProtocol(m.protocol) === 'amneziawg' ? m.awgAddress : undefined,
         };
       }),
@@ -8230,8 +8099,6 @@ async function startServer() {
         hysteria2: `/api/sub/${cfg.subToken}/hysteria2`,
         tuic: `/api/sub/${cfg.subToken}/tuic`,
         shadowtls: `/api/sub/${cfg.subToken}/shadowtls`,
-        wireguard: `/api/sub/${cfg.subToken}/wireguard`,
-        wireguardConf: `/api/sub/${cfg.subToken}/wireguard-conf`,
         amneziawg: `/api/sub/${cfg.subToken}/amneziawg`,
         amneziawgConf: `/api/sub/${cfg.subToken}/amneziawg-conf`,
         ssh: `/api/sub/${cfg.subToken}/ssh`,
@@ -8331,8 +8198,6 @@ async function startServer() {
       xrayVersion,
       singboxInstalled,
       singboxVersion,
-      wireguardInstalled: Boolean(getWireGuardBinaryPath()),
-      wireguard: buildWireGuardView(appData.wireguard, appData.configs),
       amneziawgInstalled: Boolean(getAmneziaWgBinaryPath()),
       amneziawg: buildAmneziaWgView(appData.amneziawg, appData.configs),
       coreStatus,
@@ -8514,11 +8379,8 @@ async function startServer() {
         providerCheckRequired: true as const,
       };
     };
-    // Fresh kernel counters so WG/AWG peer verdicts are current.
-    await Promise.all([
-      syncKernelTraffic('wireguard').catch(() => false),
-      syncKernelTraffic('amneziawg').catch(() => false),
-    ]);
+    // Fresh kernel counters so AWG peer verdicts are current.
+    await syncKernelTraffic('amneziawg').catch(() => false);
     const kernelPeers = (kind: KernelProtocol) =>
       appData.configs
         .filter((c) => normalizeProtocol(c.protocol) === kind)
@@ -8579,17 +8441,6 @@ async function startServer() {
         error: trafficState.error,
       },
       resources: tunnelResourceStats(),
-      wireguard: {
-        installed: Boolean(getWireGuardBinaryPath()),
-        interfaceUp: await kernelInterfaceUp('wireguard'),
-        syncOk: kernelSyncState.wireguard.ok,
-        syncError: kernelSyncState.wireguard.error || null,
-        port: wireGuardSettings().port,
-        subnet: wireGuardSettings().subnet,
-        peerCount: buildWireGuardView(appData.wireguard, appData.configs).peerCount,
-        activePeerCount: buildWireGuardView(appData.wireguard, appData.configs).activePeerCount,
-        peers: kernelPeers('wireguard'),
-      },
       amneziawg: {
         installed: Boolean(getAmneziaWgBinaryPath()),
         moduleLoaded: amneziaWgModuleLoaded(),
@@ -8702,7 +8553,7 @@ async function startServer() {
     }
     activeProcesses.clear();
     await nftTeardown();
-    await teardownKernelInterface('wireguard');
+    await cleanupLegacyWireGuard();
     await teardownKernelInterface('amneziawg');
 
     // Never persist a plaintext admin password from an old backup.
@@ -9186,6 +9037,7 @@ async function startServer() {
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
     try {
       await expireOverdueConfigs();
+      await cleanupLegacyWireGuard();
       reconcileLocationSidecars();
       await syncAllAnyTlsProcesses();
       startWatchdog();
