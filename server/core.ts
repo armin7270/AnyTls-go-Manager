@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.32';
+export const PANEL_VERSION = '1.2.33';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -68,8 +68,11 @@ export function allocateShadowTlsInnerPort(
   for (const c of configs) {
     if (excludeId && c.id === excludeId) continue;
     const proto = normalizeProtocol(c.protocol);
-    if (proto !== 'hysteria2' && proto !== 'tuic' && proto !== 'amneziawg') {
-      if (typeof c.port === 'number') used.add(c.port);
+    // 1.2.33: port numbers are unique panel-wide regardless of
+    // transport, so UDP/hop ranges reserve their numbers too.
+    if (typeof c.port === 'number') {
+      const end = proto === 'hysteria2' && typeof c.portRangeEnd === 'number' && c.portRangeEnd > c.port ? c.portRangeEnd : c.port;
+      for (let n = c.port; n <= end; n++) used.add(n);
     }
     if (proto === 'shadowtls' && typeof c.shadowtlsInnerPort === 'number') used.add(c.shadowtlsInnerPort);
   }
@@ -80,6 +83,66 @@ export function allocateShadowTlsInnerPort(
   for (let port = 30000; port <= 49999; port++) if (free(port)) return port;
   for (let port = 50000; port <= 65435; port++) if (free(port)) return port;
   return 30000;
+}
+
+/**
+ * 1.2.33 port-collision repair plan. Before 1.2.33 the allocator only
+ * avoided same-transport clashes, so one profile could hold e.g.
+ * AnyTLS 20000/tcp while Hysteria2 hopped 20000-20099/udp and TUIC
+ * sat on 20100/udp: nft counters are protocol-prefixed, but SS2022's
+ * counter also counts UDP on its number, ufw rules and the diagnostic
+ * become ambiguous, and any future same-number bind breaks. Port
+ * numbers are now unique panel-wide. This pure planner keeps, in
+ * priority order (kernel, Hysteria2 hop ranges, TUIC, then oldest
+ * first), every config whose number/range is still free and moves
+ * later colliders to the next free 100-step port (hop range moves
+ * with its base). Shared-inbound members share their primary's port
+ * by design and are never moved separately. Credentials untouched.
+ */
+export interface PortRepairMove { id: string; from: number; to: number; portRangeEnd?: number }
+export function planPortCollisionRepair(
+  configs: Array<{ id: string; protocol?: string; port?: number; portRangeEnd?: number; inboundId?: string; createdAt?: string; locationTwin?: boolean; shadowtlsInnerPort?: number }>,
+  reserved: number[] = [],
+): PortRepairMove[] {
+  const rank = (proto: string) => proto === 'amneziawg' ? 0 : proto === 'hysteria2' ? 1 : proto === 'tuic' ? 2 : 3;
+  const primaries = configs.filter((c) => !c.inboundId || c.inboundId === c.id);
+  const ordered = [...primaries].sort((a, b) =>
+    rank(normalizeProtocol(a.protocol)) - rank(normalizeProtocol(b.protocol)) ||
+    String(a.createdAt || '').localeCompare(String(b.createdAt || '')) ||
+    a.id.localeCompare(b.id));
+  const used = new Set<number>(reserved);
+  for (let n = 19000; n <= 19999; n++) used.add(n);
+  // ShadowTLS inner ports are NOT reserved here: if an inner port
+  // collides with a public number the inner port moves (normalize
+  // reallocates it), never the public config.
+  const rangeOf = (c: { protocol?: string; port?: number; portRangeEnd?: number }, port: number) =>
+    normalizeProtocol(c.protocol) === 'hysteria2' && typeof c.portRangeEnd === 'number' && c.portRangeEnd > (c.port || 0)
+      ? port + (c.portRangeEnd - (c.port || 0)) : port;
+  const free = (lo: number, hi: number) => { for (let n = lo; n <= hi; n++) if (used.has(n)) return false; return true; };
+  const claim = (lo: number, hi: number) => { for (let n = lo; n <= hi; n++) used.add(n); };
+  // Reserve every existing number first so a moved config never
+  // lands on a later config that was perfectly fine where it was.
+  for (const c of primaries) {
+    if (typeof c.port === 'number' && c.port > 0) claim(c.port, rangeOf(c, c.port));
+  }
+  const kept = new Set<number>(reserved);
+  for (let n = 19000; n <= 19999; n++) kept.add(n);
+  const moves: PortRepairMove[] = [];
+  for (const c of ordered) {
+    if (typeof c.port !== 'number' || c.port <= 0) continue;
+    const end = rangeOf(c, c.port);
+    let clash = false;
+    for (let n = c.port; n <= end; n++) if (kept.has(n)) clash = true;
+    if (!clash) { for (let n = c.port; n <= end; n++) kept.add(n); continue; }
+    let port = 20000;
+    while (port < 65436 && !free(port, rangeOf(c, port))) port += 100;
+    if (port >= 65436) continue;
+    const newEnd = rangeOf(c, port);
+    claim(port, newEnd);
+    for (let n = port; n <= newEnd; n++) kept.add(n);
+    moves.push({ id: c.id, from: c.port, to: port, portRangeEnd: newEnd > port ? newEnd : undefined });
+  }
+  return moves;
 }
 /** SS2022 key check: base64 of 16 bytes (aes-128) or 32 bytes (aes-256). */
 export function isValidSs2022Key(v: unknown): v is string {

@@ -49,6 +49,7 @@ import {
   buildConsolidatedXrayServerConfig,
   generateSs2022Key,
   allocateShadowTlsInnerPort,
+  planPortCollisionRepair,
   isValidSs2022Key,
   SINGBOX_VERSION,
   isUuidProtocol,
@@ -632,6 +633,38 @@ function normalizeData(data: AppData): boolean {
       console.warn(`[Panel] Migration 1.2.28: removed ${removed} TUIC/Hysteria2 location twin(s); refresh subscriptions in TipPro.`);
     }
     d.migrations.push('1.2.28-udp-location-twins');
+    changed = true;
+  }
+
+  // 1.2.33 migration: port numbers unique panel-wide regardless of
+  // transport. Older allocators allowed e.g. AnyTLS 20000/tcp beside
+  // Hysteria2 hop 20000-20099/udp and TUIC 20100/udp, which made
+  // counting/firewall/diagnostic ambiguous. Move only later
+  // colliders; credentials and subscription tokens are untouched,
+  // clients pick the new port up on subscription refresh.
+  if (!d.migrations.includes('1.2.33-unique-ports')) {
+    const moves = planPortCollisionRepair(d.configs as StoredConfig[], [80, 443, d.panelPort].filter((n) => typeof n === 'number'));
+    for (const move of moves) {
+      const cfg = (d.configs as StoredConfig[]).find((c) => c.id === move.id);
+      if (!cfg) continue;
+      cfg.port = move.to;
+      if (move.portRangeEnd) cfg.portRangeEnd = move.portRangeEnd;
+      cfg.lastCounterBytes = null;
+      for (const m of d.configs as StoredConfig[]) {
+        if (m.inboundId === cfg.id && m.id !== cfg.id) { m.port = move.to; if (move.portRangeEnd) m.portRangeEnd = move.portRangeEnd; }
+      }
+      changed = true;
+      console.warn(`[Panel] Migration 1.2.33: config "${cfg.remark}" (${cfg.protocol}) port ${move.from} -> ${move.to} (port numbers are now unique across TCP/UDP); refresh the subscription in TipPro.`);
+      addAudit(data, 'config.port-collision-repaired', `${cfg.remark} ${cfg.protocol} port ${move.from} -> ${move.to}`);
+    }
+    // Inner ShadowTLS ports yield to public numbers too.
+    for (const cfg of d.configs as StoredConfig[]) {
+      if (cfg.protocol === 'shadowtls' && (!cfg.inboundId || cfg.inboundId === cfg.id)) {
+        const inner = allocateShadowTlsInnerPort(d.configs as StoredConfig[], cfg.shadowtlsInnerPort, cfg.id);
+        if (cfg.shadowtlsInnerPort !== inner) { cfg.shadowtlsInnerPort = inner; changed = true; }
+      }
+    }
+    d.migrations.push('1.2.33-unique-ports');
     changed = true;
   }
 
@@ -2472,12 +2505,18 @@ function markGroupMembers(
   for (const id of group.memberIds) {
     const info = activeProcesses.get(id);
     if (!info) continue;
+    const wasRunningSameCore = info.status === 'running' && info.pid === group.pid && Boolean(info.startedAt);
     info.status = status;
     info.error = error;
     info.pid = status === 'running' ? group.pid : undefined;
     info.process = status === 'running' ? group.child : undefined;
     info.lastAttemptAt = Date.now();
-    if (status === 'running') info.startedAt = new Date().toISOString();
+    // 1.2.33: reconcile re-marks members running; resetting
+    // startedAt there made diagnostic uptime lie (every profile
+    // looked freshly restarted). Keep the real core start time.
+    if (status === 'running' && !wasRunningSameCore) {
+      info.startedAt = new Date().toISOString();
+    }
     setConfigProcessError(id, error);
   }
 }
@@ -2819,6 +2858,16 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     return activeProcesses.get(config.id)?.status === 'running';
   }
   const existing = activeProcesses.get(config.id);
+  // 1.2.33: a no-reason start of an already-running per-instance
+  // core (Hysteria2/sshd/AWG) used to stop+respawn it and bump the
+  // restart counter, so creating/activating one profile could cut
+  // another profile's live sessions. Explicit reasons still restart.
+  if (!reason && existing?.status === 'running' && existing.process &&
+      existing.port === config.port &&
+      normalizeProtocol(existing.protocol) === normalizeProtocol(config.protocol) &&
+      activeInboundMembers(config).length > 0) {
+    return true;
+  }
   const keepAlive = existing?.keepAlive ?? true;
   const previousLogs = existing?.logs ?? [];
   const restartCount = existing ? (existing.restartCount ?? 0) + 1 : 0;
@@ -3290,7 +3339,7 @@ function toAdminConfig(cfg: StoredConfig) {
     processRunning: proc?.status === 'running',
     processPid: proc?.pid ?? null,
     processStatus: processStatusFor(cfg),
-    processError: proc?.error || primary.processError || cfg.processError || '',
+    processError: proc?.status === 'running' ? '' : proc?.error || primary.processError || cfg.processError || '',
     online:
       isRecentlyOnline(cfg) ||
       Boolean(
@@ -3882,19 +3931,19 @@ function portConflict(
   if (port >= 19000 && end <= 19999 || (port <= 19999 && end >= 19000)) {
     return `Port ${port}/${l4} is reserved for Tor/Psiphon location sidecars (19000-19999); choose a different port.`;
   }
-  if (!isUdpProtocol(protocol) && port === appData.panelPort) {
+  if (port === appData.panelPort) {
     return `Port ${port} is the panel port; choose a different port for the tunnel config.`;
   }
   // Domain HTTPS owns 80/443 (and its panel HTTPS port). Caddy also serves
   // HTTP/3 on UDP 443, so Hysteria2 cannot take 443 while SSL is active.
   const sslActive = appData.ssl?.status === 'active' || appData.ssl?.status === 'pending';
   if (sslActive) {
-    const reserved = isUdpProtocol(protocol) ? [443] : sslReservedPorts(appData.ssl?.httpsPort);
+    const reserved = [...new Set([443, ...sslReservedPorts(appData.ssl?.httpsPort)])];
     if (reserved.some((r) => r >= port && r <= end)) {
       return `Port ${port}/${l4} is reserved by the domain-HTTPS reverse proxy (Caddy/nginx) for the subscription page. Choose a free port such as 8443.`;
     }
   }
-  if (usesTcp(protocol)) {
+  {
     const innerClash = appData.configs.find(
       (c) => c.id !== excludeId && normalizeProtocol(c.protocol) === 'shadowtls' &&
         (!c.inboundId || c.inboundId === c.id) &&
@@ -3907,9 +3956,9 @@ function portConflict(
   }
   const other = appData.configs.find((c) => {
     if (c.id === excludeId) return false;
-    const overlap =
-      (usesUdp(protocol) && usesUdp(normalizeProtocol(c.protocol))) ||
-      (usesTcp(protocol) && usesTcp(normalizeProtocol(c.protocol)));
+    // 1.2.33: a port number belongs to one config panel-wide,
+    // regardless of TCP/UDP (hop ranges included).
+    const overlap = true;
     if (!overlap) return false;
     // Members of the same shared inbound share protocol+port by design.
     if (sharedInboundId && (c.inboundId === sharedInboundId || c.id === sharedInboundId) && normalizeProtocol(c.protocol) === protocol && c.port === port) return false;
@@ -8926,7 +8975,7 @@ async function startServer() {
           isUdpProtocol(c.protocol)
             ? udpFirewallFor(c.port, processChecks[i].isListening)
             : undefined,
-        error: redactLogText(activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
+        error: redactLogText(processStatusFor(c) === 'running' ? '' : activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
       })),
       recentErrors,
     };

@@ -1,5 +1,24 @@
 # Changelog — تغییرات
 
+## 1.2.33 — 2026-12-20
+
+- **Port numbers are unique panel-wide (TCP/UDP)**: the allocator only
+  avoided same-transport clashes, so a profile could hold AnyTLS
+  20000-20400/tcp while Hysteria2 hopped 20000-20099/udp, TUIC sat on
+  20100/udp and another profile's Hysteria2 on 20400/udp — ambiguous
+  counting/firewall/diagnostic and a bind accident waiting to happen.
+  `portConflict` is now transport-blind (hop ranges and ShadowTLS
+  inner ports included), and migration `1.2.33-unique-ports` moves
+  only later colliders to free ports, keeping Hysteria2/TUIC and
+  every credential/subscription token; refresh subscriptions once
+  after updating so clients learn the moved ports.
+- **Honest process status**: diagnostic uptime no longer resets on
+  every core reconcile, a running process no longer shows its stale
+  exit error, and a no-reason start of an already-running
+  Hysteria2/sshd/AmneziaWG instance no longer stop+respawns it (and
+  bumps its restart counter) when another profile is created or
+  activated.
+
 ## 1.2.32 — 2026-12-19
 
 - **Fast profile delete/disable/enable**: deleting an All profile with
