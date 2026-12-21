@@ -45,8 +45,8 @@ function params(partial: Partial<LinkParams>): LinkParams {
   } as LinkParams;
 }
 
-test('version is 1.2.36', () => {
-  assert.equal(PANEL_VERSION, '1.2.36');
+test('version is 1.2.37', () => {
+  assert.equal(PANEL_VERSION, '1.2.37');
 });
 
 test('new protocols normalize and map to honest cores', () => {

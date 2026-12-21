@@ -1187,3 +1187,68 @@ html[lang='tr'] body, html[lang='es'] body {
   .top-title .sub { display: none; }
   .topbar-inner { flex-wrap: nowrap; }
 }
+
+/* ============================================================
+   TipUI 1.2.37 — softer light + smooth scrolling (Armin feedback:
+   light white too exaggerated; scroll/navigation laggy).
+   Causes removed: backdrop-blur on every card, fixed-attachment
+   multi-gradient background repainting on scroll, oversized
+   layered shadows, box-shadow pulse animation.
+   ============================================================ */
+[data-theme='light'] {
+  --bg: #dde7f2;
+  --surface: #eef3fa;
+  --surface2: #e2ebf6;
+  --surface-elevated: #f2f6fc;
+  --glass: rgba(233, 240, 249, 0.92);
+  --glass-strong: rgba(240, 246, 252, 0.96);
+  --input-bg: rgba(226, 235, 246, 0.9);
+  --specular: rgba(255, 255, 255, 0.55);
+  --border: rgba(30, 58, 95, 0.14);
+  --divider: rgba(30, 58, 95, 0.1);
+  --shadow: 0 8px 22px rgba(21, 60, 130, 0.1), 0 2px 6px rgba(21, 60, 130, 0.06);
+}
+[data-theme='light'] body {
+  background:
+    radial-gradient(900px 500px at 78% -140px, rgba(33, 150, 243, 0.2), transparent 62%),
+    radial-gradient(700px 460px at 4% 8%, rgba(34, 211, 238, 0.12), transparent 60%),
+    linear-gradient(180deg, #dbe7f4, #e4edf7 45%, #d8e4f1);
+}
+[data-theme='light'] .card {
+  background: linear-gradient(180deg, rgba(242, 247, 253, 0.97), rgba(228, 237, 248, 0.94));
+  border-color: rgba(30, 58, 95, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.6), 0 10px 26px rgba(21, 60, 130, 0.12);
+}
+[data-theme='light'] .inner-card { background: linear-gradient(180deg, #eef3fa, #e4edf7); box-shadow: inset 0 1px 0 rgba(255,255,255,.55), 0 8px 20px rgba(21,60,130,.09); }
+[data-theme='light'] .sidebar { background: linear-gradient(180deg, rgba(238,244,251,.97), rgba(222,233,246,.95)); box-shadow: inset 0 1px 0 rgba(255,255,255,.6), 0 14px 34px rgba(21,60,130,.14); }
+[data-theme='light'] .btn { background: linear-gradient(180deg, #f0f5fb, #e2ebf6); }
+[data-theme='light'] .menu-panel, [data-theme='light'] .modal-panel { background: linear-gradient(180deg, #eef3fa, #e2ebf6); }
+[data-theme='light'] .serverchip { background: linear-gradient(160deg, rgba(34,197,94,.13), rgba(233,240,249,.94)); }
+[data-theme='light'] .bottom-nav { background: linear-gradient(180deg, rgba(238,244,251,.97), rgba(224,235,247,.96)); box-shadow: inset 0 1px 0 rgba(255,255,255,.6), 0 14px 32px rgba(21,60,130,.18); }
+
+/* performance: no per-card blur, background scrolls with page */
+body, [data-theme='dark'] body, [data-theme='light'] body { background-attachment: scroll; }
+.card, .sidebar, .menu-panel, .dropdown-panel, .toast, .chip, .badge {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.bottom-nav { backdrop-filter: blur(8px) !important; -webkit-backdrop-filter: blur(8px) !important; }
+.modal-backdrop { backdrop-filter: blur(3px) !important; -webkit-backdrop-filter: blur(3px) !important; }
+.card { contain: layout style; }
+.data-table-wrap, .table-scroll { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+.dot-green { animation: none; box-shadow: 0 0 0 3px rgba(34,197,94,.25); }
+.sphere { box-shadow: 0 18px 38px rgba(33,150,243,.42), inset 0 3px 5px rgba(255,255,255,.85), inset 0 -14px 24px rgba(8,34,96,.5); }
+.sphere::after { animation: none; opacity: .5; }
+.card-hover:hover { transform: none; }
+@media (max-width: 767px) {
+  .sphere::before { animation-duration: 14s; }
+  .btn, .orb, .side-nav-item { transition: none; }
+  .btn:hover:not(:disabled), .orb:hover { transform: none; filter: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  html { scroll-behavior: auto; }
+}
+[data-theme='light'] .btn-primary { background: linear-gradient(90deg, #1e88e5, #2196f3 55%, #22d3ee); color: #fff; }
+[data-theme='light'] .btn-orange { background: linear-gradient(90deg, #ff8a1e, #ff6a00); color: #fff; }
+[data-theme='light'] .btn-danger { background: rgba(255,51,68,.12); color: #dc2626; }
