@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.38';
+export const PANEL_VERSION = '1.2.39';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -9502,6 +9502,31 @@ export interface DiagnosticInput {
   };
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
+  /** 1.2.39 «گزارش تشخیصی برای آنا» extras. All values are masked again
+   *  by buildDiagnosticReport; callers must still never pass raw secrets. */
+  ana?: {
+    recentActions: Array<{ t: string; action: string; detail: string }>;
+    stuckPoint: string;
+    lastError: { code: string; text: string; at: string } | null;
+    network: { pingMs: number | null; pingTarget: string; pingError: string | null };
+    settingsMasked: Record<string, string | number | boolean>;
+    selfTest: Array<{ name: string; ok: boolean | null; detail: string }>;
+    counts: {
+      inbounds: number;
+      configs: number;
+      users: number;
+      enabledConfigs: number;
+      byProtocol: Record<string, number>;
+    };
+  };
+}
+
+/** Mask UUIDs on top of the standard log redaction (diagnostic-for-Ana). */
+export function sanitizeDiagnosticText(text: string): string {
+  return redactLogText(String(text ?? '')).replace(
+    /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g,
+    '********-****-****-****-************',
+  );
 }
 
 export const ANTI_LEAK_CHECKLIST_FA: string[] = [
@@ -9592,6 +9617,46 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   const lines: string[] = [];
   lines.push(`=== ${L.title} ===`);
   lines.push(`${L.generated}: ${input.generatedAt}`);
+  if (input.ana) {
+    const a = input.ana;
+    const clean = sanitizeDiagnosticText;
+    lines.push('');
+    lines.push(fa ? '-- گزارش تشخیصی برای آنا --' : '-- Diagnostic report for Ana --');
+    lines.push(
+      `${fa ? 'شمارش' : 'Counts'}: ${fa ? 'اینباند' : 'inbounds'}=${a.counts.inbounds} ` +
+        `${fa ? 'کانفیگ' : 'configs'}=${a.counts.configs} ${fa ? 'فعال' : 'enabled'}=${a.counts.enabledConfigs} ` +
+        `${fa ? 'کاربر/پروفایل' : 'users/profiles'}=${a.counts.users}`,
+    );
+    const byProto = Object.entries(a.counts.byProtocol).sort().map(([k, v]) => `${k}=${v}`).join(' ');
+    lines.push(`${fa ? 'کانفیگ به تفکیک پروتکل' : 'Configs by protocol'}: ${byProto || L.none}`);
+    lines.push(
+      `${fa ? 'شبکه و پینگ' : 'Network & ping'}: ping ${a.network.pingTarget} = ` +
+        `${a.network.pingMs === null ? (fa ? 'ناموفق' : 'failed') : `${a.network.pingMs}ms`}` +
+        `${a.network.pingError ? ` (${clean(a.network.pingError)})` : ''}` +
+        ` | ${fa ? 'IP خروجی' : 'exit IP'}: ${input.egress.ipv4 || L.egressUnknown}`,
+    );
+    lines.push(`${fa ? 'نقطه گیر فعلی' : 'Current stuck point'}: ${clean(a.stuckPoint) || (fa ? 'موردی دیده نشد' : 'none detected')}`);
+    lines.push(
+      a.lastError
+        ? `${fa ? 'آخرین خطا' : 'Last error'}: [${a.lastError.at}] code=${clean(a.lastError.code)} ${clean(a.lastError.text)}`
+        : `${fa ? 'آخرین خطا' : 'Last error'}: ${fa ? 'خطایی ثبت نشده' : 'none recorded'}`,
+    );
+    lines.push(fa ? 'خودآزمایی:' : 'Self-test:');
+    for (const item of a.selfTest) {
+      lines.push(`  ${item.ok === null ? '?' : item.ok ? 'OK' : 'FAIL'} ${clean(item.name)}${item.detail ? ` — ${clean(item.detail)}` : ''}`);
+    }
+    lines.push(fa ? 'تنظیمات (راز پوشیده):' : 'Settings (secrets masked):');
+    for (const [key, value] of Object.entries(a.settingsMasked)) {
+      const secretKey = /pass|token|secret|key|uuid|credential|auth/i.test(key);
+      lines.push(`  ${key}=${secretKey ? '******' : clean(String(value))}`);
+    }
+    lines.push(fa ? 'آخرین اقدام‌ها:' : 'Recent actions:');
+    if (!a.recentActions.length) lines.push(`  ${fa ? 'اقدامی ثبت نشده' : 'none recorded'}`);
+    for (const act of a.recentActions.slice(-15)) {
+      lines.push(`  [${act.t}] ${clean(act.action)}${act.detail ? ` — ${clean(act.detail)}` : ''}`);
+    }
+    lines.push('');
+  }
   lines.push(`${L.panel}: ${input.panelVersion}`);
   lines.push(`${L.core}: ${input.coreInstalled ? input.coreVersion : L.coreMissing}`);
   lines.push(
@@ -9755,7 +9820,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push('');
   lines.push(`-- ${L.errors} --`);
   if (input.recentErrors.length === 0) lines.push(L.noErrors);
-  else for (const e of input.recentErrors.slice(-20)) lines.push(e);
+  else for (const e of input.recentErrors.slice(-20)) lines.push(sanitizeDiagnosticText(e));
   lines.push('');
   lines.push(`-- ${L.checklist} --`);
   const checklist = fa ? ANTI_LEAK_CHECKLIST_FA : ANTI_LEAK_CHECKLIST_EN;

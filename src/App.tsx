@@ -7019,6 +7019,7 @@ function LiveLogsSection() {
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState('');
   const [diagBusy, setDiagBusy] = useState(false);
+  const [diagReport, setDiagReport] = useState('');
   const lastIdRef = useRef(0);
   const clearedBeforeRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -7075,14 +7076,22 @@ function LiveLogsSection() {
     if (!shared) toast(t('shareFailed'), 'info');
   };
 
-  const diagnostic = async (mode: 'copy' | 'share') => {
+  const diagnostic = async (mode: 'copy' | 'share' | 'save' | 'preview') => {
     setDiagBusy(true);
     try {
       const res = await api.getDiagnostics(lang);
+      setDiagReport(res.report);
       if (mode === 'copy') {
         await copyText(res.report);
-      } else {
-        const shared = await shareOrDownload(t('diagnosticTitle'), res.report, `anytls-diagnostic-${stamp}.txt`);
+      } else if (mode === 'save') {
+        const url = URL.createObjectURL(new Blob([res.report], { type: 'text/plain;charset=utf-8' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tipui-diagnostic-for-ana-${stamp}.txt`;
+        a.click();
+        URL.revokeObjectURL(url);
+      } else if (mode === 'share') {
+        const shared = await shareOrDownload(t('diagnosticTitle'), res.report, `tipui-diagnostic-for-ana-${stamp}.txt`);
         if (!shared) toast(t('shareFailed'), 'info');
       }
     } catch (err) {
@@ -7120,10 +7129,21 @@ function LiveLogsSection() {
           {diagBusy ? <Loader2 size={16} className="spin" /> : <Copy size={16} />}
           {t('diagnosticCopy')}
         </button>
+        <button type="button" className="btn" disabled={diagBusy} onClick={() => void diagnostic('save')}>
+          <Download size={16} />
+          {t('diagnosticSave')}
+        </button>
+        <button type="button" className="btn" disabled={diagBusy} onClick={() => void diagnostic('preview')}>
+          <Eye size={16} />
+          {t('diagnosticPreview')}
+        </button>
         <button type="button" className="btn" disabled={diagBusy} onClick={() => void diagnostic('share')}>
           <Share2 size={16} />
           {t('diagnosticShare')}
         </button>
+        {diagReport ? (
+          <pre dir="ltr" className="w-full text-xs overflow-auto rounded-xl p-3" style={{ maxHeight: 420, whiteSpace: 'pre-wrap', textAlign: 'left', background: 'var(--surface-2, rgba(127,127,127,.12))' }}>{diagReport}</pre>
+        ) : null}
       </section>
 
       <section className="card p-4 flex flex-col gap-3">

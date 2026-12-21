@@ -12,8 +12,8 @@ import { PANEL_VERSION } from '../server/core';
 
 const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 
-test('version is 1.2.38', () => {
-  assert.equal(PANEL_VERSION, '1.2.38');
+test('version is 1.2.39', () => {
+  assert.equal(PANEL_VERSION, '1.2.39');
 });
 
 test('bulk-action batches cores, syncs traffic once, defers cleanup', () => {

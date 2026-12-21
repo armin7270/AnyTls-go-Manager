@@ -8,8 +8,8 @@ import {
   normalizeStoredInbound,
 } from '../server/core.ts';
 
-test('version is 1.2.38', () => {
-  assert.equal(PANEL_VERSION, '1.2.38');
+test('version is 1.2.39', () => {
+  assert.equal(PANEL_VERSION, '1.2.39');
 });
 
 test('ticked rotation list keeps only valid deduped hostnames, capped at 4', () => {

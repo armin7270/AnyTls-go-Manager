@@ -10245,7 +10245,7 @@ async function startServer() {
               : null,
           }
         : null,
-      secretPathSet: Boolean(basePath()),
+      panelPathSet: Boolean(basePath()),
       secretPathMasked: maskSecretPath(basePath()),
       panelUrlMasked: maskPanelUrl(panelPublicUrl(), basePath()),
       subscriptionUrl: appData.ssl?.domain ? `https://${appData.ssl.domain}/sub/...` : undefined,
@@ -10338,6 +10338,74 @@ async function startServer() {
         error: redactLogText(processStatusFor(c) === 'running' ? '' : activeProcesses.get(c.id)?.error || c.processError || '', knownSecrets()),
       })),
       recentErrors,
+      ana: await (async () => {
+        // 1.2.39 «گزارش تشخیصی برای آنا»: real panel facts, secrets masked.
+        const pingTarget = '1.1.1.1:443';
+        const ping = await new Promise<{ ms: number | null; error: string | null }>((resolve) => {
+          const started = Date.now();
+          const socket = net.connect({ host: '1.1.1.1', port: 443 });
+          const done = (ms: number | null, error: string | null) => { socket.destroy(); resolve({ ms, error }); };
+          socket.setTimeout(4000);
+          socket.once('connect', () => done(Date.now() - started, null));
+          socket.once('timeout', () => done(null, 'timeout after 4000ms'));
+          socket.once('error', (err: any) => done(null, redactLogText(String(err?.message || err), knownSecrets())));
+        });
+        const byProtocol: Record<string, number> = {};
+        for (const c of appData.configs) {
+          const proto = normalizeProtocol(c.protocol);
+          byProtocol[proto] = (byProtocol[proto] || 0) + 1;
+        }
+        const profileKeys = new Set(appData.configs.map((c) => configGroupKey(c)));
+        const failed = appData.configs.filter((c) => processStatusFor(c) !== 'running' && c.status !== 'disabled');
+        const lastErrLog = [...liveLogs].reverse().find((e) => e.level === 'error' || e.level === 'warn');
+        const stuckPoint = failed.length
+          ? `${failed.length} config(s) not running: ${failed.slice(0, 5).map((c) => `${c.remark} [${normalizeProtocol(c.protocol)}] :${c.port} status=${processStatusFor(c)}`).join('; ')}`
+          : !panelCheck.isListening
+            ? 'panel port not listening'
+            : egress.error
+              ? `egress lookup failed: ${egress.error}`
+              : '';
+        return {
+          recentActions: (appData.auditLog || []).slice(-15).map((a: any) => ({
+            t: String(a.t || ''),
+            action: redactLogText(String(a.action || ''), knownSecrets()),
+            detail: redactLogText(String(a.detail || ''), knownSecrets()),
+          })),
+          stuckPoint: redactLogText(stuckPoint, knownSecrets()),
+          lastError: lastErrLog
+            ? { code: lastErrLog.level, text: lastErrLog.message, at: lastErrLog.t }
+            : null,
+          network: { pingMs: ping.ms, pingTarget, pingError: ping.error },
+          settingsMasked: {
+            firewallAuto: Boolean(appData.settings.firewallAuto),
+            trafficAccounting: Boolean(appData.settings.trafficAccounting),
+            panelPort: appData.panelPort,
+            publicHostSet: Boolean(appData.publicHost),
+            panelPathSet: Boolean(basePath()),
+            secretPath: '******',
+            sslDomainSet: Boolean(appData.ssl?.domain),
+            sslStatus: appData.ssl?.status || 'none',
+            totpEnabled: buildTotpView(normalizeAdminTotp(appData.admin.totp)).enabled,
+            apiTokenCount: (appData.apiTokens || []).length,
+            adminPassword: '******',
+          },
+          selfTest: [
+            { name: 'panel listening', ok: panelCheck.isListening, detail: `port ${appData.panelPort}` },
+            { name: 'egress / exit IP', ok: Boolean(egress.ipv4), detail: egress.ipv4 ? `${egress.ipv4} via ${egress.source}` : egress.error || 'unknown' },
+            { name: 'network ping', ok: ping.ms !== null, detail: ping.ms !== null ? `${pingTarget} ${ping.ms}ms` : ping.error || 'failed' },
+            { name: 'configs running', ok: failed.length === 0, detail: `${appData.configs.length - failed.length}/${appData.configs.length} running` },
+            { name: 'traffic accounting', ok: !trafficState.error, detail: trafficState.error || `method=${trafficState.method} lastSync=${trafficState.lastSyncAt || 'never'}` },
+            { name: 'dns resolvers', ok: dnsResolvers().length > 0, detail: dnsResolvers().join(', ') || 'none' },
+          ],
+          counts: {
+            inbounds: (appData.inbounds || []).length,
+            configs: appData.configs.length,
+            users: profileKeys.size,
+            enabledConfigs: appData.configs.filter((c) => c.status !== 'disabled').length,
+            byProtocol,
+          },
+        };
+      })(),
     };
     res.json({ report: buildDiagnosticReport(input, lang), data: input });
   });

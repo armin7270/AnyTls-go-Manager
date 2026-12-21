@@ -14,8 +14,8 @@ import {
   verifyApiToken,
 } from '../server/core';
 
-test('version is 1.2.38', () => {
-  assert.equal(PANEL_VERSION, '1.2.38');
+test('version is 1.2.39', () => {
+  assert.equal(PANEL_VERSION, '1.2.39');
 });
 
 test('sales scope is separate from read/write', () => {
