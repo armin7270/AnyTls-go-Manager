@@ -37,6 +37,7 @@ import type {
   SavedPlan,
   PlanApplyResponse,
   CsvImportResponse,
+  InboundView,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -185,6 +186,31 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+  },
+
+  async getInbounds(): Promise<{ inbounds: InboundView[] }> {
+    return apiRequest('/api/inbounds');
+  },
+  async createInbound(payload: Record<string, unknown>): Promise<{ inbound: InboundView }> {
+    return apiRequest('/api/inbounds', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async editInbound(id: string, payload: Record<string, unknown>): Promise<{ inbound: InboundView; notes?: string[] }> {
+    return apiRequest(`/api/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+  },
+  async toggleInbound(id: string): Promise<{ inbound: InboundView }> {
+    return apiRequest(`/api/inbounds/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({}) });
+  },
+  async cloneInbound(id: string): Promise<{ inbound: InboundView }> {
+    return apiRequest(`/api/inbounds/${encodeURIComponent(id)}/clone`, { method: 'POST', body: JSON.stringify({}) });
+  },
+  async deleteInbound(id: string, detach = false): Promise<{ detachedClients: number }> {
+    return apiRequest(`/api/inbounds/${encodeURIComponent(id)}${detach ? '?detach=1' : ''}`, { method: 'DELETE' });
+  },
+  async resetInboundTraffic(id: string): Promise<{ inbound: InboundView }> {
+    return apiRequest(`/api/inbounds/${encodeURIComponent(id)}/reset-traffic`, { method: 'POST', body: JSON.stringify({}) });
+  },
+  async resetConfigTraffic(id: string): Promise<{ config: AnyTlsConfig }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/reset-traffic`, { method: 'POST', body: JSON.stringify({}) });
   },
 
   async deleteConfig(id: string): Promise<void> {

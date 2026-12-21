@@ -242,6 +242,10 @@ export interface AnyTlsConfig {
   externalRef?: string;
   recentIpCount?: number;
   recentIpsMasked?: string[];
+  inboundTemplateId?: string;
+  ipLimit?: number;
+  trustedIps?: string[];
+  overIpLimit?: boolean;
   deviceWindowHours?: number;
   overDeviceLimit?: boolean;
 }
@@ -427,6 +431,59 @@ export interface SslStatusResponse {
   live: { reachable: boolean; expiresAt: string | null; error: string | null } | null;
 }
 
+export interface InboundClientView {
+  configId: string;
+  remark: string;
+  groupId: string;
+  port: number;
+  status: ConfigStatus;
+  online: boolean;
+  trafficUsedBytes: number;
+  trafficLimitGB: number;
+  expireAt: string | null;
+  expireDays: number;
+  deviceLimit: number;
+  ipLimit: number;
+  overIpLimit: boolean;
+  recentIpCount: number;
+  processStatus: ProcessStatus;
+  subUrlPath: string;
+}
+
+export interface InboundView {
+  id: string;
+  name: string;
+  protocol: ConfigProtocol;
+  protocolLabel: string;
+  transport: string;
+  port: number;
+  ports: number[];
+  enabled: boolean;
+  isDefault: boolean;
+  legacy?: boolean;
+  outboundId: string;
+  outboundName: string;
+  outboundType: string;
+  sni: string;
+  insecure: boolean;
+  tlsSource?: TlsSource;
+  wsPath?: string;
+  grpcServiceName?: string;
+  obfsEnabled?: boolean;
+  hasObfsPassword?: boolean;
+  portHopping?: boolean;
+  hopIntervalSec?: number;
+  tuicCongestion?: TuicCongestion;
+  userCount: number;
+  clientCount: number;
+  onlineCount: number;
+  trafficUsedBytes: number;
+  status: 'running' | 'stopped' | 'disabled' | 'no-users';
+  clients?: InboundClientView[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ConfigsResponse {
   configs: AnyTlsConfig[];
   serverIp: string;
@@ -442,6 +499,7 @@ export interface ConfigsResponse {
   amneziawg?: AmneziaWgView;
   onlineCount?: number;
   protocolStats?: Array<{protocol:string;configs:number;online:number;usedBytes:number}>;
+  inbounds?: InboundView[];
 }
 
 export interface ConfigPayload {
@@ -477,6 +535,8 @@ export interface ConfigPayload {
   locationRotationOutboundId?: string;
   locationRotationOutboundIds?: string[];
   deviceLimit?: number;
+  inboundIds?: string[];
+  ipLimit?: number;
 }
 
 export interface ToggleResponse {

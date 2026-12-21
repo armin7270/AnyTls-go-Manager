@@ -1,5 +1,33 @@
 # Changelog — تغییرات
 
+## 1.2.35 — 2026-12-21
+
+- **Inbounds section (Sanaei-style)**: all inbounds are now created
+  and edited in their own «اینباندها / Inbounds» section — list with
+  protocol, transport, port(s), egress location, status, user/online
+  counts and traffic; create (protocol, auto or fixed shared port,
+  Direct/Tor/Psiphon egress, SNI/host, WS path, gRPC service, obfs,
+  port hopping, TLS source), edit (fields propagate to every client,
+  credentials/tokens/counters preserved), enable/disable (stops the
+  cores and leaves subscriptions), clone, delete (blocked with the
+  client list until detach is confirmed), per-inbound client list
+  and traffic reset, per-client traffic reset and IP limit.
+- **Migration**: historical per-user twins are grouped into template
+  inbounds by protocol + egress location + SNI. Only a membership
+  stamp is added — ports, credentials, subscription tokens and
+  traffic counters are untouched, so live subscriptions keep working
+  without a refresh. A fixed port on an inbound makes future members
+  share one listening port with per-client credentials; existing
+  clients are never moved silently.
+- **User inbound dropdown**: creating a user (All) and editing a
+  user now carry a dropdown multi-select of all inbounds with
+  «انتخاب همه / لغو همه» (Select all / Deselect all), default all
+  enabled. The subscription contains exactly the selected inbounds;
+  adding/removing a selection creates/removes only that membership.
+  Sales users receive the enabled default inbound set (location
+  inbounds follow the sales-settings locations), falling back to
+  the historical All flow when no templates exist.
+
 ## 1.2.34 — 2026-12-21
 
 - **Edit users/profiles after creation**: until now only one member

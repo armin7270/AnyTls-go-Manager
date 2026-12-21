@@ -95,6 +95,7 @@ import type {
   SavedPlan,
   PlanApplyChange,
   CsvImportResponse,
+  InboundView,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -1526,6 +1527,8 @@ function ConfigFormModal({
   const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
   const [outboundDefaultId, setOutboundDefaultId] = useState('direct');
   const [locationRotationIds, setLocationRotationIds] = useState<string[]>([]);
+  const [inboundOptions, setInboundOptions] = useState<InboundView[]>([]);
+  const [inboundIds, setInboundIds] = useState<string[]>([]);
   useEffect(() => {
     let alive = true;
     void api.getOutbounds().then((view) => {
@@ -1539,6 +1542,13 @@ function ConfigFormModal({
         setLocationRotationIds(enabled.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => o.id));
       }
     }).catch(() => {});
+    if (!editing) {
+      void api.getInbounds().then((res) => {
+        if (!alive) return;
+        setInboundOptions(res.inbounds);
+        setInboundIds(res.inbounds.filter((i) => i.enabled).map((i) => i.id));
+      }).catch(() => {});
+    }
     return () => { alive = false; };
   }, []);
   const editingShared = Boolean(editing?.sharedInbound);
@@ -1630,6 +1640,7 @@ function ConfigFormModal({
       sharedInboundId: !editing && joinTarget ? joinTarget.id : undefined,
       outboundId: joinTarget ? joinTarget.outboundId || '' : outboundId,
       locationRotationOutboundIds: !editing && !joinTarget && locationRotationIds.length ? locationRotationIds : undefined,
+      inboundIds: !editing && protocol === 'all' && inboundOptions.length ? inboundIds : undefined,
     };
     setBusy(true);
     setServerError('');
@@ -1693,6 +1704,9 @@ function ConfigFormModal({
           <p className="text-sm leading-7 rounded-xl p-3" style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--text)' }}>
             {t('allProtocolsNote')}
           </p>
+        )}
+        {!editing && protocol === 'all' && inboundOptions.length > 0 && (
+          <InboundMultiSelect inbounds={inboundOptions} selected={inboundIds} onChange={setInboundIds} />
         )}
         {!editing && joinOptions.length > 0 && (
           <Field label={t('sharedJoin')}>
@@ -4690,6 +4704,358 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
 /** Edit a whole user/profile after creation (1.2.34): shared fields,
  * protocol set and location set in one place. Token/credentials/ports
  * of staying members are preserved server-side. */
+/** Dropdown multi-select of inbounds with select-all / deselect-all (1.2.35). */
+function InboundMultiSelect({
+  inbounds,
+  selected,
+  onChange,
+}: {
+  inbounds: InboundView[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const { t } = useUi();
+  const [open, setOpen] = useState(false);
+  const enabled = inbounds.filter((i) => i.enabled);
+  const checkStyle = { width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' } as const;
+  return (
+    <Field label={t('selectInbounds')}>
+      <div className="relative">
+        <button
+          type="button"
+          className="input flex items-center justify-between gap-2"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-haspopup="listbox"
+        >
+          <span>{t('inboundSelectedCount', { count: selected.length })}</span>
+          <span aria-hidden="true">▾</span>
+        </button>
+        {open && (
+          <div
+            className="rounded-xl p-2 mt-1 flex flex-col gap-1"
+            style={{ background: 'var(--surface2)', border: '1px solid var(--border)', maxHeight: '16rem', overflowY: 'auto' }}
+            role="listbox"
+            aria-multiselectable="true"
+          >
+            <div className="flex gap-2 pb-1">
+              <button type="button" className="btn btn-sm flex-1" onClick={() => onChange(enabled.map((i) => i.id))}>
+                {t('selectAll')}
+              </button>
+              <button type="button" className="btn btn-sm flex-1" onClick={() => onChange([])}>
+                {t('deselectAll')}
+              </button>
+            </div>
+            {inbounds.map((ib) => {
+              const checked = selected.includes(ib.id);
+              return (
+                <label
+                  key={ib.id}
+                  className="flex items-center gap-1 cursor-pointer text-sm rounded-lg px-2 py-1.5"
+                  style={{ opacity: ib.enabled ? 1 : 0.55 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!ib.enabled && !checked}
+                    onChange={(e) => onChange(e.target.checked ? [...selected, ib.id] : selected.filter((x) => x !== ib.id))}
+                    style={checkStyle}
+                  />
+                  <span className="font-semibold">{ib.name}</span>
+                  <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+                    {ib.protocolLabel} · {ib.transport} · {ib.port ? `:${ib.port}` : ib.ports.length ? ib.ports.map((p) => `:${p}`).join(' ') : 'auto'} · {ib.outboundName}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('selectInboundsHint')}</span>
+    </Field>
+  );
+}
+
+function InboundFormModal({
+  editing,
+  onClose,
+  onSaved,
+}: {
+  editing: InboundView | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t, lang } = useUi();
+  const [name, setName] = useState(editing?.name ?? '');
+  const [protocol, setProtocol] = useState<ConfigProtocol>(editing?.protocol ?? 'vless');
+  const [port, setPort] = useState(String(editing?.port ?? 0));
+  const [outboundId, setOutboundId] = useState(editing?.outboundId ?? 'direct');
+  const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
+  const [sni, setSni] = useState(editing?.sni ?? '');
+  const [wsPath, setWsPath] = useState(editing?.wsPath ?? '');
+  const [grpcServiceName, setGrpcServiceName] = useState(editing?.grpcServiceName ?? '');
+  const [insecure, setInsecure] = useState(editing?.insecure ?? true);
+  const [enabled, setEnabled] = useState(editing?.enabled ?? true);
+  const [isDefault, setIsDefault] = useState(editing?.isDefault ?? true);
+  const [obfsEnabled, setObfsEnabled] = useState(editing?.obfsEnabled ?? true);
+  const [portHopping, setPortHopping] = useState(Boolean(editing?.portHopping));
+  const [tlsSource, setTlsSource] = useState<TlsSource>(editing?.tlsSource ?? 'auto');
+  const [busy, setBusy] = useState(false);
+  const [serverError, setServerError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    void api.getOutbounds().then((view) => {
+      if (alive) setOutboundOptions(view.outbounds.filter((o) => o.enabled));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setServerError('');
+    try {
+      const payload: Record<string, unknown> = {
+        name: name.trim(), protocol, port: Number(port) || 0, outboundId,
+        sni: sni.trim(), insecure, enabled, isDefault,
+        wsPath: wsPath.trim() || undefined,
+        grpcServiceName: grpcServiceName.trim() || undefined,
+        obfsEnabled, portHopping, tlsSource,
+      };
+      if (editing) await api.editInbound(editing.id, payload);
+      else await api.createInbound(payload);
+      await onSaved();
+      onClose();
+    } catch (err) {
+      setServerError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const checkStyle = { width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' } as const;
+  return (
+    <Modal title={editing ? t('editInbound') : t('newInbound')} onClose={onClose} wide>
+      <form onSubmit={submit} className="flex flex-col gap-3">
+        <Field label={t('inboundName')}>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} required maxLength={64} />
+        </Field>
+        <div className="grid grid-cols-2 gap-2">
+          <Field label={t('fieldProtocol')}>
+            <select className="input" value={protocol} onChange={(e) => setProtocol(e.target.value as ConfigProtocol)}>
+              {ALL_PROTOCOLS.map((p) => <option key={p} value={p}>{p}</option>)}
+            </select>
+          </Field>
+          <Field label={t('inboundPortAuto')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
+          </Field>
+        </div>
+        <span className="block text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('inboundPortHint')}</span>
+        <Field label={t('inboundOutbound')}>
+          <select className="input" value={outboundId} onChange={(e) => setOutboundId(e.target.value)}>
+            <option value="direct">{t('inboundDirect')}</option>
+            {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.name}{o.country ? ` · ${countryLabel(o.country, lang)}` : ''} · {o.type === 'tor' ? 'Tor' : 'Psiphon'}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="SNI / Host">
+          <input className="input mono" dir="ltr" value={sni} onChange={(e) => setSni(e.target.value)} />
+        </Field>
+        {protocol === 'vless-ws' && (
+          <Field label={t('wsPath')}>
+            <input className="input mono" dir="ltr" value={wsPath} onChange={(e) => setWsPath(e.target.value)} placeholder="/tip-…" />
+          </Field>
+        )}
+        {protocol === 'vless-grpc' && (
+          <Field label={t('grpcService')}>
+            <input className="input mono" dir="ltr" value={grpcServiceName} onChange={(e) => setGrpcServiceName(e.target.value)} />
+          </Field>
+        )}
+        {(protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic') && (
+          <Field label={t('tlsSource')}>
+            <select className="input" value={tlsSource} onChange={(e) => setTlsSource(e.target.value as TlsSource)}>
+              <option value="auto">auto</option>
+              <option value="panel">panel</option>
+              <option value="self-signed">self-signed</option>
+            </select>
+          </Field>
+        )}
+        {protocol === 'hysteria2' && (
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center cursor-pointer text-sm font-semibold">
+              <input type="checkbox" checked={obfsEnabled} onChange={(e) => setObfsEnabled(e.target.checked)} style={checkStyle} />
+              Salamander obfs
+            </label>
+            <label className="flex items-center cursor-pointer text-sm font-semibold">
+              <input type="checkbox" checked={portHopping} onChange={(e) => setPortHopping(e.target.checked)} style={checkStyle} />
+              Port hopping
+            </label>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-4">
+          <label className="flex items-center cursor-pointer text-sm font-semibold">
+            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={checkStyle} />
+            {t('inboundEnabled')}
+          </label>
+          <label className="flex items-center cursor-pointer text-sm font-semibold">
+            <input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} style={checkStyle} />
+            {t('inboundDefault')}
+          </label>
+          <label className="flex items-center cursor-pointer text-sm font-semibold">
+            <input type="checkbox" checked={insecure} onChange={(e) => setInsecure(e.target.checked)} style={checkStyle} />
+            insecure
+          </label>
+        </div>
+        {serverError && <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">{serverError}</p>}
+        <div className="flex gap-2">
+          <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>{t('cancel')}</button>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {t('save')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Inbounds section (1.2.35): every inbound is created/edited here. */
+function InboundsSection({ onReload }: { onReload: () => Promise<void> }) {
+  const { t, toast } = useUi();
+  const [inbounds, setInbounds] = useState<InboundView[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editing, setEditing] = useState<InboundView | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [expanded, setExpanded] = useState<string>('');
+  const load = useCallback(async () => {
+    try {
+      const res = await api.getInbounds();
+      setInbounds(res.inbounds);
+    } catch {
+      /* keep last */
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  const refresh = async () => { await load(); await onReload(); };
+  const act = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await refresh();
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    }
+  };
+  const remove = async (ib: InboundView) => {
+    if (!window.confirm(t('inboundDeleteConfirm'))) return;
+    try {
+      await api.deleteInbound(ib.id, false);
+      await refresh();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        if (window.confirm(t('inboundDetachConfirm'))) {
+          await act(() => api.deleteInbound(ib.id, true));
+        }
+      } else {
+        toast(errorMessage(err, t), 'error');
+      }
+    }
+  };
+  return (
+    <section className="flex flex-col gap-3">
+      <div className="card page-head">
+        <div className="min-w-0 flex-1">
+          <h1>{t('inboundsTitle')}</h1>
+          <p className="subtitle">{t('inboundsSubtitle')}</p>
+        </div>
+        <button type="button" className="btn btn-primary" onClick={() => setCreating(true)}>
+          <Plus size={17} />
+          {t('newInbound')}
+        </button>
+      </div>
+      {loading && <p className="text-sm" style={{ color: 'var(--muted)' }}>…</p>}
+      {inbounds.map((ib) => (
+        <div key={ib.id} className="card p-4 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`dot ${ib.status === 'running' ? 'dot-green' : ''}`} aria-hidden="true" />
+            <strong className="text-base">{ib.name}</strong>
+            <span className="badge badge-blue mono" dir="ltr">{ib.protocolLabel}</span>
+            <span className="badge mono" dir="ltr">{ib.transport}</span>
+            <span className="badge mono" dir="ltr">
+              {ib.port ? `:${ib.port}` : ib.ports.length ? ib.ports.map((p) => `:${p}`).join(' ') : 'auto'}
+            </span>
+            <span className="badge">{ib.outboundName}</span>
+            {ib.legacy && <span className="badge">{t('inboundLegacy')}</span>}
+            {!ib.enabled && <span className="badge">{t('inboundEnabled')}: ✕</span>}
+            <span className="flex-1" />
+            <span className="text-xs mono" dir="ltr" style={{ color: 'var(--muted)' }}>
+              {ib.userCount} {t('inboundUsers')} · {ib.onlineCount} {t('inboundOnline')} · {formatBytes(ib.trafficUsedBytes)}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn btn-sm" onClick={() => setEditing(ib)}>
+              <Pencil size={14} /> {t('editInbound')}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void act(() => api.toggleInbound(ib.id))}>
+              <Power size={14} /> {ib.enabled ? '✕' : '✓'} {t('inboundEnabled')}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void act(() => api.cloneInbound(ib.id))}>
+              <Copy size={14} /> {t('inboundClone')}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void act(() => api.resetInboundTraffic(ib.id))}>
+              <RotateCcw size={14} /> {t('inboundResetTraffic')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setExpanded(expanded === ib.id ? '' : ib.id)}
+              aria-expanded={expanded === ib.id}
+            >
+              <Users size={14} /> {t('inboundClients')} ({ib.clientCount})
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void remove(ib)}>
+              <Trash2 size={14} /> {t('delete')}
+            </button>
+          </div>
+          {expanded === ib.id && (
+            <div className="flex flex-col gap-1">
+              {(ib.clients || []).length === 0 && (
+                <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('inboundNoUsers')}</p>
+              )}
+              {(ib.clients || []).map((c) => (
+                <div key={c.configId} className="flex flex-wrap items-center gap-2 text-sm rounded-lg px-2 py-1.5" style={{ background: 'var(--surface2)' }}>
+                  <span className={`dot ${c.online ? 'dot-green' : ''}`} aria-hidden="true" />
+                  <strong>{c.remark}</strong>
+                  <span className="mono text-xs" dir="ltr" style={{ color: 'var(--muted)' }}>
+                    :{c.port} · {formatBytes(c.trafficUsedBytes)}{c.trafficLimitGB ? ` / ${c.trafficLimitGB}GB` : ''} · {c.expireAt ? c.expireAt.slice(0, 10) : '∞'} · IP {c.recentIpCount}{c.ipLimit ? `/${c.ipLimit}` : ''}{c.overIpLimit ? ' ⚠' : ''}
+                  </span>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void act(() => api.resetConfigTraffic(c.configId))}
+                  >
+                    <RotateCcw size={13} /> {t('resetTraffic')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+      {(creating || editing) && (
+        <InboundFormModal
+          editing={editing}
+          onClose={() => { setCreating(false); setEditing(null); }}
+          onSaved={refresh}
+        />
+      )}
+    </section>
+  );
+}
+
 function ProfileEditModal({
   profile,
   onClose,
@@ -4718,6 +5084,11 @@ function ProfileEditModal({
     [...new Set(profile.members.filter((m) => m.locationTwin && m.outboundId).map((m) => m.outboundId as string))],
   );
   const [locationOptions, setLocationOptions] = useState<OutboundEntry[]>([]);
+  const [inboundOptions, setInboundOptions] = useState<InboundView[]>([]);
+  const [inboundIds, setInboundIds] = useState<string[]>(
+    [...new Set(profile.members.map((m) => m.inboundTemplateId).filter((x): x is string => Boolean(x)))],
+  );
+  const [ipLimit, setIpLimit] = useState(String(primary.ipLimit ?? 0));
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState('');
   useEffect(() => {
@@ -4725,11 +5096,15 @@ function ProfileEditModal({
     void api.getOutbounds().then((view) => {
       if (alive) setLocationOptions(view.outbounds.filter((o) => o.enabled && (o.type === 'tor' || o.type === 'psiphon')));
     }).catch(() => {});
+    void api.getInbounds().then((res) => {
+      if (alive) setInboundOptions(res.inbounds);
+    }).catch(() => {});
     return () => { alive = false; };
   }, []);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!protocols.length) { setServerError(t('editProfileProtocols')); return; }
+    if (inboundOptions.length && !inboundIds.length) { setServerError(t('selectInbounds')); return; }
+    if (!inboundOptions.length && !protocols.length) { setServerError(t('editProfileProtocols')); return; }
     setBusy(true);
     setServerError('');
     try {
@@ -4744,8 +5119,10 @@ function ProfileEditModal({
         tags: tags.split(',').map((x) => x.trim()).filter(Boolean),
         externalRef: externalRef.trim(),
         enabled,
-        protocols,
-        locationOutboundIds: locationIds,
+        ipLimit: Number(ipLimit) || 0,
+        ...(inboundOptions.length
+          ? { inboundIds }
+          : { protocols, locationOutboundIds: locationIds }),
       });
       await onSaved();
       onClose();
@@ -4795,6 +5172,13 @@ function ProfileEditModal({
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={checkStyle} />
           {t('editProfileEnabled')}
         </label>
+        <Field label={t('fieldIpLimit')}>
+          <input className="input mono" dir="ltr" inputMode="numeric" value={ipLimit} onChange={(e) => setIpLimit(e.target.value)} />
+        </Field>
+        {inboundOptions.length > 0 && (
+          <InboundMultiSelect inbounds={inboundOptions} selected={inboundIds} onChange={setInboundIds} />
+        )}
+        {inboundOptions.length === 0 && (
         <Field label={t('editProfileProtocols')}>
           <div className="flex flex-wrap gap-1.5">
             {ALL_PROTOCOLS.map((proto) => {
@@ -4813,7 +5197,8 @@ function ProfileEditModal({
             })}
           </div>
         </Field>
-        {locationOptions.length > 0 && (
+        )}
+        {inboundOptions.length === 0 && locationOptions.length > 0 && (
           <Field label={t('locationRotation')}>
             <div className="flex flex-wrap gap-1.5">
               {locationOptions.map((o) => {
@@ -7011,11 +7396,11 @@ function Dashboard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans') => {
     setDrawerOpen(false);
     setNavSection(id);
-    if (id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'amneziawg' || id === 'plans') {
+    if (id === 'inbounds' || id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'amneziawg' || id === 'plans') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -7267,6 +7652,10 @@ function Dashboard({
           <span className="nav-icon"><List size={18} /></span>
           {t('navConfigs')}
         </button>
+        <button type="button" className={`side-nav-item ${navSection === 'inbounds' ? 'active' : ''}`} onClick={() => goSection('inbounds')}>
+          <span className="nav-icon"><Route size={18} /></span>
+          {t('navInbounds')}
+        </button>
         <button type="button" className={`side-nav-item ${navSection === 'logs' ? 'active' : ''}`} onClick={() => goSection('logs')}>
           <span className="nav-icon"><ScrollText size={18} /></span>
           {t('navLogs')}
@@ -7389,7 +7778,9 @@ function Dashboard({
       </header>
 
       <main className="page-wrap" id="dashboard">
-        {navSection === 'logs' ? (
+        {navSection === 'inbounds' ? (
+          <InboundsSection onReload={onReload} />
+        ) : navSection === 'logs' ? (
           <LiveLogsSection />
         ) : navSection === 'tls' ? (
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />

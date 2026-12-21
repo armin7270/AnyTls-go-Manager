@@ -3,7 +3,7 @@
 
 import crypto from 'crypto';
 
-export const PANEL_VERSION = '1.2.34';
+export const PANEL_VERSION = '1.2.35';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -731,6 +731,189 @@ export function effectiveClientPassword(
   return cfg.password;
 }
 
+
+// ---------------------------------------------------------------------------
+// First-class inbounds (1.2.35, Sanaei-style section).
+// An inbound is a TEMPLATE: protocol + transport + egress location +
+// server fields (SNI/host/path/flow/obfs...). A user's membership of an
+// inbound is their existing StoredConfig (own credential, own port,
+// own counters, same subscription token) stamped with
+// inboundTemplateId. Migration groups the historical per-user twins by
+// protocol+egress+SNI into templates WITHOUT touching any port,
+// credential, token or counter, so live subscriptions keep working.
+// A template may carry a fixed port: new members then join ONE shared
+// listening port (shared-inbound mechanism, per-client credential).
+// port=0 means auto: each new member gets its own unique free port,
+// exactly the historical behaviour. Legacy migrated templates are
+// port=0; setting a port later applies to future members only and
+// never moves existing clients.
+// ---------------------------------------------------------------------------
+
+export interface StoredInbound {
+  id: string;
+  name: string;
+  protocol: ConfigProtocol;
+  /** 0 = auto per-member port; >0 = fixed shared listening port. */
+  port: number;
+  enabled: boolean;
+  /** Egress outbound id ('direct' or a Tor/Psiphon location id). */
+  outboundId: string;
+  sni: string;
+  sniList?: string[];
+  insecure: boolean;
+  tlsSource?: TlsSource;
+  wsPath?: string;
+  grpcServiceName?: string;
+  obfsEnabled?: boolean;
+  obfsPassword?: string;
+  portHopping?: boolean;
+  hopIntervalSec?: number;
+  tuicCongestion?: TuicCongestion;
+  /** Included in the default set for new/sales users. */
+  isDefault: boolean;
+  /** Created by the 1.2.35 migration from historical twins. */
+  legacy?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Transport label shown in the Inbounds section. */
+export function inboundTransportOf(protocol: unknown): string {
+  const p = normalizeProtocol(protocol);
+  return p === 'vless' ? 'TCP + REALITY'
+    : p === 'vless-ws' ? 'WebSocket'
+    : p === 'vless-grpc' ? 'gRPC'
+    : p === 'vmess' ? 'TCP'
+    : p === 'hysteria2' || p === 'tuic' ? 'QUIC / UDP'
+    : p === 'amneziawg' ? 'UDP (kernel)'
+    : p === 'ssh' ? 'TCP (SSH)'
+    : 'TCP + TLS';
+}
+
+/** Grouping key for migrating historical twins into one template. */
+export function inboundTemplateKey(
+  cfg: Pick<StoredConfig, 'protocol' | 'outboundId' | 'locationTwin' | 'sni' | 'tlsSource'>,
+): string {
+  const p = normalizeProtocol(cfg.protocol);
+  const egress = cfg.outboundId || DIRECT_OUTBOUND_ID;
+  // SNI only distinguishes templates where it is a real server field;
+  // per-user secret paths (ws/grpc) deliberately do not split groups.
+  const sni = ['anytls', 'vless', 'shadowtls'].includes(p) ? (cfg.sni || '') : '';
+  return [p, egress, sni, cfg.tlsSource || ''].join('|');
+}
+
+export function normalizeStoredInbound(raw: unknown): StoredInbound | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(r.id)) return null;
+  const name = typeof r.name === 'string' ? r.name.trim().slice(0, 64) : '';
+  if (!name) return null;
+  const port = typeof r.port === 'number' && Number.isInteger(r.port) && r.port >= 0 && r.port <= 65535 ? r.port : 0;
+  const now = new Date().toISOString();
+  return {
+    id: r.id,
+    name,
+    protocol: normalizeProtocol(r.protocol),
+    port,
+    enabled: r.enabled !== false,
+    outboundId: typeof r.outboundId === 'string' && r.outboundId ? r.outboundId : DIRECT_OUTBOUND_ID,
+    sni: typeof r.sni === 'string' ? r.sni.trim().slice(0, 253) : '',
+    sniList: Array.isArray(r.sniList) ? r.sniList.filter((x): x is string => typeof x === 'string').slice(0, 4) : undefined,
+    insecure: r.insecure !== false,
+    tlsSource: isTlsSourceProtocol(r.protocol) ? normalizeTlsSource(r.tlsSource as TlsSource) : undefined,
+    wsPath: typeof r.wsPath === 'string' && /^\/[A-Za-z0-9._~-]{1,64}$/.test(r.wsPath) ? r.wsPath : undefined,
+    grpcServiceName: typeof r.grpcServiceName === 'string' && /^[A-Za-z0-9._~-]{1,64}$/.test(r.grpcServiceName) ? r.grpcServiceName : undefined,
+    obfsEnabled: r.obfsEnabled === true ? true : undefined,
+    obfsPassword: typeof r.obfsPassword === 'string' && r.obfsPassword ? r.obfsPassword : undefined,
+    portHopping: r.portHopping === true ? true : undefined,
+    hopIntervalSec: typeof r.hopIntervalSec === 'number' && r.hopIntervalSec >= 5 && r.hopIntervalSec <= 120 ? r.hopIntervalSec : undefined,
+    tuicCongestion: normalizeProtocol(r.protocol) === 'tuic' ? normalizeTuicCongestion(r.tuicCongestion as TuicCongestion) : undefined,
+    isDefault: r.isDefault !== false,
+    legacy: r.legacy === true ? true : undefined,
+    createdAt: typeof r.createdAt === 'string' ? r.createdAt : now,
+    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : now,
+  };
+}
+
+export function normalizeStoredInbounds(raw: unknown): StoredInbound[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: StoredInbound[] = [];
+  for (const item of raw) {
+    const ib = normalizeStoredInbound(item);
+    if (!ib || seen.has(ib.id)) continue;
+    seen.add(ib.id);
+    out.push(ib);
+  }
+  return out;
+}
+
+/**
+ * Build template inbounds from historical per-user twins and stamp
+ * memberships. Pure: returns templates; mutates only
+ * cfg.inboundTemplateId. Ports/credentials/tokens/counters untouched.
+ * locationName resolves an egress id to a display label.
+ */
+export function buildInboundTemplatesFromConfigs(
+  configs: StoredConfig[],
+  locationName: (outboundId: string) => string,
+  makeId: () => string,
+  existing: StoredInbound[] = [],
+): StoredInbound[] {
+  const templates = [...existing];
+  const byKey = new Map<string, StoredInbound>();
+  for (const t of templates) {
+    byKey.set(inboundTemplateKey({
+      protocol: t.protocol, outboundId: t.outboundId, sni: t.sni, tlsSource: t.tlsSource,
+    }), t);
+  }
+  const now = new Date().toISOString();
+  for (const cfg of configs) {
+    if (cfg.inboundTemplateId && templates.some((t) => t.id === cfg.inboundTemplateId)) continue;
+    const key = inboundTemplateKey(cfg);
+    let tpl = byKey.get(key);
+    if (!tpl) {
+      const egress = cfg.outboundId || DIRECT_OUTBOUND_ID;
+      const isLocation = egress !== DIRECT_OUTBOUND_ID;
+      tpl = {
+        id: makeId(),
+        name: `${protocolLabel(cfg.protocol)} · ${isLocation ? locationName(egress) : 'Direct'}`,
+        protocol: normalizeProtocol(cfg.protocol),
+        port: 0,
+        enabled: true,
+        outboundId: egress,
+        sni: cfg.sni || '',
+        sniList: cfg.sniList,
+        insecure: cfg.insecure !== false,
+        tlsSource: cfg.tlsSource,
+        wsPath: cfg.wsPath,
+        grpcServiceName: cfg.grpcServiceName,
+        obfsEnabled: cfg.obfsPassword ? true : undefined,
+        obfsPassword: cfg.obfsPassword,
+        portHopping: cfg.portRangeEnd ? true : undefined,
+        hopIntervalSec: cfg.hopIntervalSec,
+        tuicCongestion: cfg.tuicCongestion,
+        isDefault: !isLocation,
+        legacy: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      templates.push(tpl);
+      byKey.set(key, tpl);
+    }
+    cfg.inboundTemplateId = tpl.id;
+  }
+  return templates;
+}
+
+/** Members (clients) of a template inbound. */
+export function inboundTemplateMembers<T extends Pick<StoredConfig, 'inboundTemplateId'>>(
+  configs: T[],
+  inboundId: string,
+): T[] {
+  return configs.filter((c) => c.inboundTemplateId === inboundId);
+}
+
 export interface TrafficHistoryPoint {
   t: string;
   usedBytes: number;
@@ -862,6 +1045,17 @@ export interface StoredConfig {
   /** Sales API (1.2.30): external reference from bot/site (order or
    *  telegram id). Same value on every config of the sold profile. */
   externalRef?: string;
+  /** Inbounds section (1.2.35): template inbound this config is a
+   *  client/membership of. The config keeps its own port, credential,
+   *  counters and subscription token exactly as before. */
+  inboundTemplateId?: string;
+  /** Per-client IP limit (1.2.35, Sanaei parity): 0/absent = unlimited.
+   *  Warning-only like deviceLimit: most engines give the panel no
+   *  reliable per-connection client IP, so seen IPs (subscription
+   *  fetches + AmneziaWG endpoints) drive an honest over-limit flag,
+   *  never a silent hard cut. */
+  ipLimit?: number;
+  trustedIps?: string[];
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -928,6 +1122,9 @@ export interface AppData {
   plans?: SavedPlan[];
   /** Sales API settings + idempotency ledger (1.2.30). */
   sales?: SalesSettings;
+  /** First-class inbounds (1.2.35): templates created/edited in the
+   *  Inbounds section; user configs are their clients/memberships. */
+  inbounds?: StoredInbound[];
   /** Login guard (1.2.14): per-IP failure/block records, persisted so
    *  a panel restart does not clear a block. */
   loginGuard?: LoginGuardRecord[];
@@ -8247,6 +8444,17 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
       outboundId: v.outboundId,
       locationTwin: raw.locationTwin === true ? true : undefined,
+      inboundTemplateId:
+        typeof raw.inboundTemplateId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.inboundTemplateId)
+          ? raw.inboundTemplateId
+          : undefined,
+      ipLimit:
+        typeof raw.ipLimit === 'number' && Number.isInteger(raw.ipLimit) && raw.ipLimit > 0 && raw.ipLimit <= 100
+          ? raw.ipLimit
+          : undefined,
+      trustedIps: Array.isArray(raw.trustedIps)
+        ? raw.trustedIps.filter((x: unknown) => typeof x === 'string' && x.length <= 45).slice(0, 32)
+        : undefined,
       deviceLimit: v.deviceLimit || undefined,
       seenIps: normalizeSeenIps(raw.seenIps).length ? normalizeSeenIps(raw.seenIps) : undefined,
       lastDeviceWarnAt: typeof raw.lastDeviceWarnAt === 'string' && Number.isFinite(new Date(raw.lastDeviceWarnAt).getTime()) ? raw.lastDeviceWarnAt : null,
@@ -8428,6 +8636,7 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       apiTokens: normalizeApiTokens((data as any).apiTokens),
       amneziawg: backupAmneziaWg,
       plans: normalizePlans((data as any).plans),
+      inbounds: normalizeStoredInbounds((data as any).inbounds),
       loginGuard: normalizeLoginGuard((data as any).loginGuard),
       settings,
       configs,

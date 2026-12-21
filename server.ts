@@ -245,6 +245,12 @@ import {
   validateSalesRenewInput,
   buildSalesUserView,
   stripBackupSecrets,
+  type StoredInbound,
+  normalizeStoredInbounds,
+  buildInboundTemplatesFromConfigs,
+  inboundTemplateMembers,
+  inboundTransportOf,
+  protocolLabel,
 } from './server/core';
 import { LocationSidecars } from './server/sidecars';
 
@@ -410,9 +416,10 @@ function freshData(): AppData {
     amneziawg: defaultAmneziaWgSettings(),
     plans: seedSalesPlans([]),
     sales: normalizeSalesSettings(undefined),
+    inbounds: [],
     loginGuard: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds'],
   };
 }
 
@@ -846,6 +853,34 @@ function normalizeData(data: AppData): boolean {
       d.migrations.push('1.2.30-sales-api');
       changed = true;
       addAudit(data, 'panel.sales-api-migrated', `Sales API ready (direct-only default${before === 0 ? ', ready 1/3/6/12-month plans seeded' : ''}; create a sales-scope token in Settings)`);
+    }
+  }
+  // 1.2.35 inbounds migration: historical per-user twins become
+  // visible template inbounds (protocol + egress location + SNI).
+  // Only inboundTemplateId stamps are added; ports, credentials,
+  // subscription tokens and traffic counters are untouched, so live
+  // subscriptions keep working without a refresh.
+  {
+    const existing = normalizeStoredInbounds(d.inbounds);
+    const outboundDefs = normalizeOutboundSettings(d.outboundSettings).outbounds;
+    const locationName = (id: string) => {
+      const def = outboundDefs.find((o) => o.id === id);
+      return def ? locationOutboundLabel(def) : id;
+    };
+    const beforeIds = (d.configs as StoredConfig[]).map((c) => c.inboundTemplateId || '').join(',');
+    const templates = buildInboundTemplatesFromConfigs(
+      d.configs as StoredConfig[], locationName,
+      () => 'inb-' + crypto.randomBytes(6).toString('hex'), existing,
+    );
+    if (JSON.stringify(d.inbounds || null) !== JSON.stringify(templates)) {
+      d.inbounds = templates; changed = true;
+    }
+    if ((d.configs as StoredConfig[]).map((c) => c.inboundTemplateId || '').join(',') !== beforeIds) changed = true;
+    if (!d.migrations.includes('1.2.35-inbounds')) {
+      d.migrations.push('1.2.35-inbounds');
+      changed = true;
+      console.warn(`[Panel] Migration 1.2.35: ${templates.length} inbound template(s) built from existing configs; ports/credentials/tokens unchanged.`);
+      addAudit(data, 'panel.inbounds-migrated', `${templates.length} inbound template(s) from existing configs (ports/credentials/tokens unchanged)`);
     }
   }
   return changed;
@@ -2116,8 +2151,18 @@ function inboundPrimary(cfg: StoredConfig): StoredConfig {
 function sharedInbound(cfg: StoredConfig): boolean {
   return isSharedInbound(appData.configs, cfg);
 }
+function inboundTemplateOf(cfg: StoredConfig): StoredInbound | null {
+  if (!cfg.inboundTemplateId) return null;
+  return (appData.inbounds || []).find((t) => t.id === cfg.inboundTemplateId) || null;
+}
+function inboundTemplateEnabled(cfg: StoredConfig): boolean {
+  const tpl = inboundTemplateOf(cfg);
+  return !tpl || tpl.enabled;
+}
 function activeInboundMembers(cfg: StoredConfig): StoredConfig[] {
-  return inboundMembers(cfg).filter((m) => m.status === 'active' && !isExpired(m));
+  return inboundMembers(cfg).filter(
+    (m) => m.status === 'active' && !isExpired(m) && inboundTemplateEnabled(m),
+  );
 }
 /** Copy shared server settings from old primary to a promoted member. */
 function copyInboundServerSettings(from: StoredConfig, to: StoredConfig): void {
@@ -3355,6 +3400,9 @@ function toAdminConfig(cfg: StoredConfig) {
     recentIpsMasked: deviceUsage.recentIpsMasked,
     deviceWindowHours: deviceUsage.windowHours,
     overDeviceLimit: deviceUsage.overLimit,
+    ipLimit: cfg.ipLimit || 0,
+    trustedIps: cfg.trustedIps || [],
+    overIpLimit: Boolean(cfg.ipLimit && deviceUsage.recentIpCount > cfg.ipLimit),
   };
 }
 
@@ -6175,6 +6223,7 @@ async function startServer() {
       amneziawg: buildAmneziaWgView(appData.amneziawg, appData.configs),
       onlineCount: appData.configs.filter((c) => isRecentlyOnline(c)).length,
       protocolStats: protocolTrafficStats(appData.configs),
+      inbounds: ensureInboundTemplates().map((t) => inboundView(t)),
     });
   });
 
@@ -6309,6 +6358,259 @@ async function startServer() {
     return twin;
   };
 
+  // --- Inbounds section (1.2.35) -------------------------------------
+  // Template inbounds created/edited in their own section; a user's
+  // membership is their StoredConfig stamped inboundTemplateId.
+  function ensureInboundTemplates(): StoredInbound[] {
+    const outboundDefs = normalizeOutboundSettings(appData.outboundSettings).outbounds;
+    const before = appData.configs.map((c) => c.inboundTemplateId || '').join(',');
+    const templates = buildInboundTemplatesFromConfigs(
+      appData.configs,
+      (id) => {
+        const def = outboundDefs.find((o) => o.id === id);
+        return def ? locationOutboundLabel(def) : id;
+      },
+      () => 'inb-' + crypto.randomBytes(6).toString('hex'),
+      normalizeStoredInbounds(appData.inbounds),
+    );
+    const changed =
+      JSON.stringify(appData.inbounds || null) !== JSON.stringify(templates) ||
+      appData.configs.map((c) => c.inboundTemplateId || '').join(',') !== before;
+    appData.inbounds = templates;
+    if (changed) saveData(appData);
+    return templates;
+  }
+  function inboundClientView(m: StoredConfig) {
+    const admin = toAdminConfig(m);
+    return {
+      configId: m.id,
+      remark: m.remark,
+      groupId: m.groupId || m.id,
+      port: m.port,
+      status: m.status,
+      online: admin.online,
+      trafficUsedBytes: m.trafficUsedBytes || 0,
+      trafficLimitGB: m.trafficLimitGB,
+      expireAt: m.expireAt,
+      expireDays: m.expireDays,
+      deviceLimit: m.deviceLimit || 0,
+      ipLimit: m.ipLimit || 0,
+      overIpLimit: admin.overIpLimit,
+      recentIpCount: admin.recentIpCount,
+      processStatus: admin.processStatus,
+      subUrlPath: admin.subUrlPath,
+    };
+  }
+  function inboundView(tpl: StoredInbound, withClients = false) {
+    const members = inboundTemplateMembers(appData.configs, tpl.id);
+    const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds
+      .find((o) => o.id === tpl.outboundId);
+    const ports = [...new Set(members.map((m) => m.port))].sort((a, b) => a - b);
+    return {
+      ...tpl,
+      obfsPassword: undefined,
+      hasObfsPassword: Boolean(tpl.obfsPassword),
+      transport: inboundTransportOf(tpl.protocol),
+      protocolLabel: protocolLabel(tpl.protocol),
+      outboundName: outboundDef ? outboundDef.name : tpl.outboundId,
+      outboundType: outboundDef ? outboundDef.type : 'direct',
+      userCount: new Set(members.map((m) => configGroupKey(m))).size,
+      clientCount: members.length,
+      onlineCount: members.filter((m) => inboundClientView(m).online).length,
+      trafficUsedBytes: members.reduce((a, m) => a + Math.max(0, m.trafficUsedBytes || 0), 0),
+      ports,
+      status: !tpl.enabled ? 'disabled' : members.length === 0 ? 'no-users'
+        : members.some((m) => processStatusFor(m) === 'running') ? 'running' : 'stopped',
+      ...(withClients ? { clients: members.map(inboundClientView) } : {}),
+    };
+  }
+  function validateInboundBody(
+    body: any,
+    existing?: StoredInbound,
+  ): { ok: true; value: StoredInbound } | { ok: false; status: number; error: string; field: string } {
+    const bad = (error: string, field: string, status = 400): { ok: false; status: number; error: string; field: string } => ({ ok: false, status, error, field });
+    const protocol = body.protocol !== undefined ? body.protocol : existing?.protocol;
+    if (!ALL_CONFIG_PROTOCOLS.includes(protocol)) return bad('protocol must be a known protocol', 'protocol');
+    const members = existing ? inboundTemplateMembers(appData.configs, existing.id) : [];
+    if (existing && protocol !== existing.protocol && members.length > 0) {
+      return bad('Protocol cannot change while users are attached to this inbound; detach them first', 'protocol', 409);
+    }
+    const name = body.name !== undefined ? String(body.name).trim() : existing?.name || '';
+    if (!name || name.length > 64 || /[\u0000-\u001f\u007f]/.test(name)) return bad('name must be 1-64 characters', 'name');
+    const port = body.port !== undefined ? body.port : existing?.port ?? 0;
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) {
+      return bad('port must be 0 (auto) or 1-65535', 'port');
+    }
+    const outboundId = body.outboundId !== undefined ? String(body.outboundId || DIRECT_OUTBOUND_ID) : existing?.outboundId || DIRECT_OUTBOUND_ID;
+    const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds.find((o) => o.id === outboundId);
+    if (!outboundDef || !outboundDef.enabled) return bad('Chosen outbound/location does not exist or is disabled', 'outboundId');
+    if (isLocationOutboundType(outboundDef.type) && !supportsLocationEgress(protocol)) {
+      return bad(`${protocolLabel(protocol)} cannot egress via a Tor/Psiphon location (TCP-only exit)`, 'outboundId');
+    }
+    const portHopping = protocol === 'hysteria2'
+      ? (body.portHopping !== undefined ? body.portHopping === true : Boolean(existing?.portHopping))
+      : undefined;
+    if (port > 0 && protocol !== 'amneziawg') {
+      const memberOnPort = members.some((m) => m.port === port);
+      if (!memberOnPort) {
+        const conflict = portConflict(port, undefined, protocol, portHopping ? port + 99 : undefined);
+        if (conflict) return bad(conflict, 'port', 409);
+      }
+      const tplClash = (appData.inbounds || []).find(
+        (t) => t.id !== existing?.id && t.port === port,
+      );
+      if (tplClash) return bad(`Port ${port} is already the fixed port of inbound "${tplClash.name}"`, 'port', 409);
+    }
+    const sni = body.sni !== undefined ? String(body.sni).trim() : existing?.sni ?? defaultSniFor(protocol);
+    if (sni.length > 253 || /[\s\u0000-\u001f]/.test(sni)) return bad('sni is invalid', 'sni');
+    const now = new Date().toISOString();
+    return {
+      ok: true,
+      value: {
+        id: existing?.id || 'inb-' + crypto.randomBytes(6).toString('hex'),
+        name,
+        protocol,
+        port: protocol === 'amneziawg' ? 0 : port,
+        enabled: body.enabled !== undefined ? body.enabled === true : existing?.enabled ?? true,
+        outboundId,
+        sni,
+        sniList: sni ? [sni] : [],
+        insecure: body.insecure !== undefined ? body.insecure === true : existing?.insecure ?? true,
+        tlsSource: isTlsSourceProtocol(protocol)
+          ? normalizeTlsSource(body.tlsSource !== undefined ? body.tlsSource : existing?.tlsSource)
+          : undefined,
+        wsPath: protocol === 'vless-ws'
+          ? (typeof body.wsPath === 'string' && /^\/[A-Za-z0-9._~-]{1,64}$/.test(body.wsPath) ? body.wsPath : existing?.wsPath)
+          : undefined,
+        grpcServiceName: protocol === 'vless-grpc'
+          ? (typeof body.grpcServiceName === 'string' && /^[A-Za-z0-9._~-]{1,64}$/.test(body.grpcServiceName) ? body.grpcServiceName : existing?.grpcServiceName)
+          : undefined,
+        obfsEnabled: protocol === 'hysteria2'
+          ? (body.obfsEnabled !== undefined ? body.obfsEnabled === true : existing?.obfsEnabled ?? true)
+          : undefined,
+        obfsPassword: protocol === 'hysteria2'
+          ? (typeof body.obfsPassword === 'string' && body.obfsPassword ? body.obfsPassword : existing?.obfsPassword)
+          : undefined,
+        portHopping,
+        hopIntervalSec: protocol === 'hysteria2'
+          ? (typeof body.hopIntervalSec === 'number' && body.hopIntervalSec >= 5 && body.hopIntervalSec <= 120 ? body.hopIntervalSec : existing?.hopIntervalSec)
+          : undefined,
+        tuicCongestion: protocol === 'tuic'
+          ? normalizeTuicCongestion(body.tuicCongestion !== undefined ? body.tuicCongestion : existing?.tuicCongestion)
+          : undefined,
+        isDefault: body.isDefault !== undefined ? body.isDefault === true : existing?.isDefault ?? outboundId === DIRECT_OUTBOUND_ID,
+        legacy: existing?.legacy,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      },
+    };
+  }
+  // Create one user's membership (client credential) on a template.
+  async function createMembershipForInbound(
+    tpl: StoredInbound,
+    userBody: any,
+    groupId: string | undefined,
+    actorLabel: string,
+  ): Promise<{ config?: StoredConfig; siblings?: StoredConfig[]; error?: string }> {
+    const members = inboundTemplateMembers(appData.configs, tpl.id);
+    const sharedTarget = tpl.port > 0
+      ? members.find((m) => m.port === tpl.port && normalizeProtocol(m.protocol) === tpl.protocol)
+      : undefined;
+    const result = await createConfigFromBody({
+      remark: userBody.remark,
+      protocol: tpl.protocol,
+      port: kernelKindOf(tpl.protocol) ? 0 : sharedTarget ? tpl.port : tpl.port > 0 ? tpl.port : freePortForProtocol(tpl.protocol),
+      password: undefined,
+      sni: tpl.sni || defaultSniFor(tpl.protocol),
+      sniList: tpl.sni ? [tpl.sni] : [],
+      tlsSource: tpl.tlsSource,
+      trafficLimitGB: userBody.trafficLimitGB ?? 0,
+      expireDays: userBody.expireDays ?? 0,
+      notes: userBody.notes || '',
+      tags: userBody.tags || [],
+      insecure: tpl.insecure,
+      userGroup: userBody.userGroup,
+      expireOnFirstUse: userBody.expireOnFirstUse,
+      trafficResetDays: userBody.trafficResetDays,
+      deviceLimit: userBody.deviceLimit,
+      groupId,
+      outboundId: tpl.outboundId,
+      sharedInboundId: sharedTarget?.id,
+      obfsEnabled: tpl.protocol === 'hysteria2' ? tpl.obfsEnabled !== false : undefined,
+      obfsPassword: tpl.protocol === 'hysteria2' ? tpl.obfsPassword : undefined,
+      portHopping: tpl.protocol === 'hysteria2' ? Boolean(tpl.portHopping) : undefined,
+      portRangeEnd: tpl.protocol === 'hysteria2' && tpl.portHopping
+        ? (sharedTarget ? sharedTarget.portRangeEnd : (tpl.port > 0 ? tpl.port : freePortForProtocol(tpl.protocol)) + 99)
+        : undefined,
+      hopIntervalSec: tpl.hopIntervalSec,
+      tuicCongestion: tpl.tuicCongestion,
+    }, actorLabel);
+    if (!result.config) return { error: String(result.payload?.error || 'create failed') };
+    const cfg = result.config;
+    cfg.inboundTemplateId = tpl.id;
+    const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds.find((o) => o.id === tpl.outboundId);
+    cfg.locationTwin = outboundDef && isLocationOutboundType(outboundDef.type) ? true : undefined;
+    if (userBody.ipLimit) cfg.ipLimit = userBody.ipLimit;
+    if (Array.isArray(userBody.trustedIps)) cfg.trustedIps = userBody.trustedIps;
+    let restart = false;
+    if (tpl.wsPath && cfg.wsPath !== tpl.wsPath && !sharedTarget) { cfg.wsPath = tpl.wsPath; restart = true; }
+    if (tpl.grpcServiceName && cfg.grpcServiceName !== tpl.grpcServiceName && !sharedTarget) { cfg.grpcServiceName = tpl.grpcServiceName; restart = true; }
+    saveData(appData);
+    if (restart) await startAnyTlsServer(cfg, 'inbound template fields applied');
+    return { config: cfg, siblings: result.siblings };
+  }
+  // Create a whole user from a selected inbound set (dropdown).
+  async function createUserFromInbounds(
+    body: any,
+    actorLabel: string,
+  ): Promise<{ status: number; payload: any; config?: StoredConfig; siblings?: StoredConfig[] }> {
+    ensureInboundTemplates();
+    const ids: string[] = [...new Set((body.inboundIds as unknown[]).filter((x): x is string => typeof x === 'string'))];
+    if (!ids.length) {
+      return { status: 400, payload: { error: 'inboundIds must select at least one inbound', field: 'inboundIds' } };
+    }
+    const templates: StoredInbound[] = [];
+    for (const id of ids) {
+      const tpl = (appData.inbounds || []).find((t) => t.id === id);
+      if (!tpl) return { status: 400, payload: { error: `Inbound not found: ${id}`, field: 'inboundIds' } };
+      if (!tpl.enabled) return { status: 400, payload: { error: `Inbound "${tpl.name}" is disabled`, field: 'inboundIds' } };
+      templates.push(tpl);
+    }
+    if (typeof body.remark !== 'string' || !body.remark.trim()) {
+      return { status: 400, payload: { error: 'remark is required', field: 'remark' } };
+    }
+    const groupId = body.groupId || 'grp-' + crypto.randomBytes(6).toString('hex');
+    const created: StoredConfig[] = [];
+    const skipped: Array<{ inbound: string; reason: string }> = [];
+    beginCoreBatch();
+    try {
+      for (const tpl of templates) {
+        const r = await createMembershipForInbound(tpl, body, groupId, actorLabel);
+        if (r.config) created.push(r.config, ...(r.siblings || []));
+        else skipped.push({ inbound: tpl.name, reason: r.error || 'create failed' });
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    if (!created.length) {
+      return { status: 400, payload: { error: 'No inbound membership could be created', skipped } };
+    }
+    // One subscription token + expiry for the whole user.
+    for (const m of created) {
+      m.groupId = groupId;
+      m.subToken = created[0].subToken;
+      m.expireAt = created[0].expireAt;
+    }
+    addAudit(appData, 'config.create-inbounds', `${created[0].remark} inbounds x${templates.length} configs x${created.length}${actorLabel}`);
+    saveData(appData);
+    return {
+      status: 201,
+      payload: { success: true, config: toAdminConfig(created[0]), created: created.map(toAdminConfig), skipped },
+      config: created[0],
+      siblings: created.slice(1),
+    };
+  }
+
   // Shared by the admin panel and the token API (1.2.6) so both paths
   // create users with identical validation, grouping and process start.
   // actorLabel is '' from the panel, ' via API token "name"' from the API.
@@ -6317,6 +6619,10 @@ async function startServer() {
     actorLabel: string,
   ): Promise<{ status: number; payload: any; config?: StoredConfig; siblings?: StoredConfig[] }> => {
     const body = rawBody || {};
+    // Inbounds dropdown (1.2.35): user = memberships of selected inbounds.
+    if (Array.isArray(body.inboundIds)) {
+      return createUserFromInbounds(body, actorLabel);
+    }
     // All protocols (1.2.22): build every protocol for one user in one
     // go, each on its own free port with generated credentials, all in
     // the same profile/subscription. With location rotation each
@@ -6508,6 +6814,213 @@ async function startServer() {
     const result = await createConfigFromBody(req.body || {}, '');
     res.status(result.status === 201 ? 200 : result.status).json(result.payload);
   });
+  // --- Inbounds section API (1.2.35) ---------------------------------
+  api.get('/inbounds', requireAuth, (_req: Request, res: Response) => {
+    const templates = ensureInboundTemplates();
+    res.json({ inbounds: templates.map((t) => inboundView(t, true)) });
+  });
+  api.post('/inbounds', requireAuth, (req: Request, res: Response) => {
+    ensureInboundTemplates();
+    const validated = validateInboundBody(req.body || {});
+    if (validated.ok === false) {
+      res.status(validated.status).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    appData.inbounds = [...(appData.inbounds || []), validated.value];
+    addAudit(appData, 'inbound.create', `${validated.value.name} ${validated.value.protocol} port ${validated.value.port || 'auto'} via ${validated.value.outboundId}`);
+    saveData(appData);
+    res.status(201).json({ success: true, inbound: inboundView(validated.value, true) });
+  });
+  const editInboundHandler = async (req: Request, res: Response) => {
+    ensureInboundTemplates();
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    const validated = validateInboundBody(req.body || {}, existing);
+    if (validated.ok === false) {
+      res.status(validated.status).json({ error: validated.error, field: validated.field });
+      return;
+    }
+    const next = validated.value;
+    const members = inboundTemplateMembers(appData.configs, existing.id);
+    const notes: string[] = [];
+    appData.inbounds = (appData.inbounds || []).map((t) => (t.id === existing.id ? next : t));
+    // Propagate server fields to every client membership. Credentials,
+    // subscription tokens and counters are deliberately untouched.
+    const memberPorts = [...new Set(members.map((m) => m.port))];
+    const moveSharedPort = next.port > 0 && memberPorts.length === 1 && memberPorts[0] !== next.port
+      && normalizeProtocol(next.protocol) !== 'amneziawg';
+    if (next.port > 0 && memberPorts.length > 1) {
+      notes.push('Existing clients keep their own ports; the fixed port applies to future members only.');
+    }
+    const cleanup: Array<() => Promise<void>> = [];
+    if (moveSharedPort) await syncTrafficCounters().catch(() => {});
+    beginCoreBatch();
+    try {
+      for (const m of members) {
+        m.sni = next.sni;
+        m.sniList = next.sniList;
+        m.insecure = next.insecure;
+        m.tlsSource = next.tlsSource;
+        m.outboundId = next.outboundId;
+        const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds.find((o) => o.id === next.outboundId);
+        m.locationTwin = outboundDef && isLocationOutboundType(outboundDef.type) ? true : undefined;
+        if (next.wsPath) m.wsPath = next.wsPath;
+        if (next.grpcServiceName) m.grpcServiceName = next.grpcServiceName;
+        if (normalizeProtocol(m.protocol) === 'hysteria2') {
+          m.obfsPassword = next.obfsEnabled
+            ? next.obfsPassword || m.obfsPassword || crypto.randomBytes(18).toString('base64url')
+            : undefined;
+          m.portRangeEnd = next.portHopping ? (moveSharedPort ? next.port : m.port) + 99 : undefined;
+          m.hopIntervalSec = next.hopIntervalSec;
+        }
+        if (normalizeProtocol(m.protocol) === 'tuic') m.tuicCongestion = next.tuicCongestion;
+        if (moveSharedPort) {
+          const oldPort = m.port;
+          m.port = next.port;
+          m.lastCounterBytes = null;
+          cleanup.push(async () => {
+            await nftRemoveConfigRules(oldPort, normalizeProtocol(m.protocol));
+            await ufwDelete(oldPort, normalizeProtocol(m.protocol));
+          });
+        }
+      }
+      saveData(appData);
+      // Restart each affected primary once (batch reconciles cores).
+      const primaries = new Map<string, StoredConfig>();
+      for (const m of members) primaries.set(inboundPrimary(m).id, inboundPrimary(m));
+      for (const primary of primaries.values()) {
+        if (next.enabled && activeInboundMembers(primary).length > 0) {
+          await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
+          await startAnyTlsServer(primary, 'inbound edited');
+        } else {
+          const proc = activeProcesses.get(primary.id);
+          if (proc) proc.keepAlive = false;
+          await stopAnyTlsServer(primary.id);
+          cleanup.push(() => nftRemoveConfigRules(primary.port, normalizeProtocol(primary.protocol)));
+        }
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    await runCleanupBatch(cleanup);
+    addAudit(appData, 'inbound.edit', `${next.name} ${next.protocol} port ${next.port || 'auto'} clients=${members.length} enabled=${next.enabled}`);
+    saveData(appData);
+    res.json({ success: true, inbound: inboundView(next, true), notes });
+  };
+  api.patch('/inbounds/:id', requireAuth, editInboundHandler);
+  api.put('/inbounds/:id', requireAuth, editInboundHandler);
+  api.post('/inbounds/:id/toggle', requireAuth, async (req: Request, res: Response) => {
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    req.body = { ...(req.body || {}), enabled: !existing.enabled };
+    await editInboundHandler(req, res);
+  });
+  api.post('/inbounds/:id/clone', requireAuth, (req: Request, res: Response) => {
+    ensureInboundTemplates();
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const clone: StoredInbound = {
+      ...existing,
+      id: 'inb-' + crypto.randomBytes(6).toString('hex'),
+      name: `${existing.name} (copy)`.slice(0, 64),
+      port: 0,
+      legacy: undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    appData.inbounds = [...(appData.inbounds || []), clone];
+    addAudit(appData, 'inbound.clone', `${existing.name} -> ${clone.name}`);
+    saveData(appData);
+    res.status(201).json({ success: true, inbound: inboundView(clone, true) });
+  });
+  api.delete('/inbounds/:id', requireAuth, async (req: Request, res: Response) => {
+    ensureInboundTemplates();
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    const members = inboundTemplateMembers(appData.configs, existing.id);
+    const detach = req.query.detach === '1' || (req.body && req.body.detach === true);
+    if (members.length > 0 && !detach) {
+      res.status(409).json({
+        error: `Inbound "${existing.name}" still has ${members.length} client(s). Confirm detach to remove those memberships.`,
+        code: 'inbound-has-clients',
+        clients: members.map(inboundClientView),
+      });
+      return;
+    }
+    const cleanup: Array<() => Promise<void>> = [];
+    if (members.length) await syncTrafficCounters().catch(() => {});
+    beginCoreBatch();
+    try {
+      for (const m of [...members]) {
+        await deleteConfig(m, { skipTrafficSync: true, cleanup });
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    await runCleanupBatch(cleanup);
+    appData.inbounds = (appData.inbounds || []).filter((t) => t.id !== existing.id);
+    addAudit(appData, 'inbound.delete', `${existing.name} detachedClients=${members.length}`);
+    saveData(appData);
+    res.json({ success: true, detachedClients: members.length });
+  });
+  api.post('/inbounds/:id/reset-traffic', requireAuth, async (req: Request, res: Response) => {
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    await syncTrafficCounters().catch(() => {});
+    const members = inboundTemplateMembers(appData.configs, existing.id);
+    for (const m of members) {
+      m.trafficUsedBytes = 0;
+      m.inboundTrafficUsedBytes = 0;
+      m.lastCounterBytes = null;
+      m.trafficHistory = [...(m.trafficHistory || []), { t: new Date().toISOString(), usedBytes: 0 }].slice(-72);
+      if (m.status === 'expired' && !isExpired(m)) m.status = 'active';
+    }
+    addAudit(appData, 'inbound.reset-traffic', `${existing.name} clients=${members.length}`);
+    saveData(appData);
+    beginCoreBatch();
+    try {
+      for (const m of members) {
+        if (m.status === 'active' && !isExpired(m)) await activateConfig(m);
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    res.json({ success: true, inbound: inboundView(existing, true) });
+  });
+  // Per-client traffic reset (Sanaei parity), beside renew.
+  api.post('/configs/:id/reset-traffic', requireAuth, async (req: Request, res: Response) => {
+    const cfg = appData.configs.find((c) => c.id === req.params.id);
+    if (!cfg) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    await syncTrafficCounters().catch(() => {});
+    cfg.trafficUsedBytes = 0;
+    cfg.lastCounterBytes = null;
+    cfg.trafficHistory = [...(cfg.trafficHistory || []), { t: new Date().toISOString(), usedBytes: 0 }].slice(-72);
+    if (cfg.status === 'expired' && !isExpired(cfg)) cfg.status = 'active';
+    addAudit(appData, 'config.reset-traffic', `${cfg.remark} ${normalizeProtocol(cfg.protocol)} port ${cfg.port}`);
+    saveData(appData);
+    if (cfg.status === 'active' && !isExpired(cfg)) await activateConfig(cfg);
+    res.json({ success: true, config: toAdminConfig(cfg) });
+  });
+
 
   // -------------------------------------------------- Plans + CSV (1.2.14)
   // Saved plans applied to a user profile or a whole user group with a
@@ -7189,8 +7702,29 @@ async function startServer() {
     const locationIds = salesSettings().locationOutboundIds.filter((id) =>
       locationOutbounds().some((o) => o.id === id),
     );
+    // Sales default inbound set (1.2.35): enabled default inbounds,
+    // with location inbounds only for the sales-settings locations.
+    // Falls back to the historical All flow when no templates exist.
+    ensureInboundTemplates();
+    const salesInboundIds = (appData.inbounds || [])
+      .filter((t) => t.enabled && (t.outboundId === DIRECT_OUTBOUND_ID
+        ? t.isDefault
+        : locationIds.includes(t.outboundId)))
+      .map((t) => t.id);
     const result = await createConfigFromBody(
-      {
+      salesInboundIds.length
+        ? {
+            inboundIds: salesInboundIds,
+            remark,
+            expireDays: input.expireDays ?? plan?.expireDays ?? 30,
+            trafficLimitGB: input.trafficLimitGB ?? plan?.trafficLimitGB ?? 0,
+            deviceLimit: input.deviceLimit ?? plan?.deviceLimit ?? 0,
+            userGroup: plan?.userGroup || 'sales',
+            notes: `sales externalRef=${input.externalRef}`,
+            tags: ['sales'],
+            insecure: true,
+          }
+        : {
         protocol: 'all',
         remark,
         expireDays: input.expireDays ?? plan?.expireDays ?? 30,
@@ -7201,7 +7735,7 @@ async function startServer() {
         tags: ['sales'],
         insecure: true,
         locationRotationOutboundIds: locationIds,
-      },
+          },
       apiActorLabel(req),
     );
     if (!result.config) {
@@ -7732,6 +8266,23 @@ async function startServer() {
     if (body.externalRef !== undefined && (typeof body.externalRef !== 'string' || body.externalRef.length > 128 || /[\u0000-\u001f\u007f]/.test(body.externalRef))) {
       bad('externalRef must be at most 128 characters', 'externalRef'); return;
     }
+    let wantedInbounds: StoredInbound[] | null = null;
+    if (body.inboundIds !== undefined) {
+      if (!Array.isArray(body.inboundIds) || body.inboundIds.length < 1 || body.inboundIds.some((x: unknown) => typeof x !== 'string')) {
+        bad('inboundIds must select at least one inbound', 'inboundIds'); return;
+      }
+      ensureInboundTemplates();
+      wantedInbounds = [];
+      for (const id of [...new Set(body.inboundIds as string[])]) {
+        const tpl = (appData.inbounds || []).find((t) => t.id === id);
+        if (!tpl) { bad(`Inbound not found: ${id}`, 'inboundIds'); return; }
+        if (!tpl.enabled) { bad(`Inbound "${tpl.name}" is disabled`, 'inboundIds'); return; }
+        wantedInbounds.push(tpl);
+      }
+    }
+    if (body.ipLimit !== undefined && (typeof body.ipLimit !== 'number' || !Number.isInteger(body.ipLimit) || body.ipLimit < 0 || body.ipLimit > 100)) {
+      bad('ipLimit must be an integer between 0 and 100', 'ipLimit'); return;
+    }
     let wantedProtocols: ConfigProtocol[] | null = null;
     if (body.protocols !== undefined) {
       if (!Array.isArray(body.protocols) || body.protocols.length < 1 || body.protocols.some((p: unknown) => !ALL_CONFIG_PROTOCOLS.includes(p as ConfigProtocol))) {
@@ -7766,9 +8317,46 @@ async function startServer() {
     const cleanup: Array<() => Promise<void>> = [];
     beginCoreBatch();
     try {
+      // Inbound set (1.2.35 dropdown): remove memberships of inbounds
+      // no longer selected, create memberships for newly selected
+      // ones. Token/credentials/ports of staying members untouched.
+      if (wantedInbounds) {
+        ensureInboundTemplates();
+        const wantedIds = new Set(wantedInbounds.map((t) => t.id));
+        const drop = groupMembers(appData.configs, base).filter(
+          (m) => !m.inboundTemplateId || !wantedIds.has(m.inboundTemplateId),
+        );
+        if (drop.length) await syncTrafficCounters().catch(() => {});
+        for (const m of drop) {
+          removed.push(m.id);
+          await deleteConfig(m, { skipTrafficSync: true, cleanup });
+        }
+        const haveIds = new Set(
+          groupMembers(appData.configs, base).map((m) => m.inboundTemplateId).filter(Boolean),
+        );
+        for (const tpl of wantedInbounds) {
+          if (haveIds.has(tpl.id)) continue;
+          const anchor = groupMembers(appData.configs, base)[0] || base;
+          const r = await createMembershipForInbound(tpl, {
+            remark: body.remark !== undefined ? body.remark.trim() : anchor.remark,
+            trafficLimitGB: body.trafficLimitGB !== undefined ? body.trafficLimitGB : anchor.trafficLimitGB,
+            expireDays: anchor.expireDays,
+            notes: anchor.notes, tags: anchor.tags,
+            userGroup: anchor.userGroup, expireOnFirstUse: anchor.expireOnFirstUse,
+            trafficResetDays: anchor.trafficResetDays, deviceLimit: anchor.deviceLimit,
+            ipLimit: anchor.ipLimit, trustedIps: anchor.trustedIps,
+          }, groupId, '');
+          if (r.config) {
+            r.config.subToken = anchor.subToken;
+            r.config.expireAt = anchor.expireAt;
+            r.config.externalRef = anchor.externalRef;
+            created.push(r.config, ...(r.siblings || []));
+          }
+        }
+      }
       // Protocol set: delete direct members (and their twins) whose
       // protocol is no longer wanted; create missing protocols.
-      if (wantedProtocols) {
+      if (wantedProtocols && !wantedInbounds) {
         const drop = groupMembers(appData.configs, base).filter(
           (m) => !wantedProtocols!.includes(normalizeProtocol(m.protocol)),
         );
@@ -7806,7 +8394,7 @@ async function startServer() {
       }
       // Location set: delete twins for locations no longer wanted,
       // create missing twins for every direct member that supports it.
-      if (wantedLocations) {
+      if (wantedLocations && !wantedInbounds) {
         const dropTwins = groupMembers(appData.configs, base).filter(
           (m) => m.locationTwin && !wantedLocations!.includes(m.outboundId || ''),
         );
@@ -7825,6 +8413,7 @@ async function startServer() {
         if (body.remark !== undefined) m.remark = body.remark.trim();
         if (body.trafficLimitGB !== undefined) m.trafficLimitGB = body.trafficLimitGB;
         if (body.deviceLimit !== undefined) m.deviceLimit = body.deviceLimit || undefined;
+        if (body.ipLimit !== undefined) m.ipLimit = body.ipLimit || undefined;
         if (body.userGroup !== undefined) m.userGroup = body.userGroup.trim() || undefined;
         if (body.notes !== undefined) m.notes = body.notes;
         if (body.tags !== undefined) m.tags = body.tags.map((x: string) => x.trim()).filter(Boolean);
@@ -8481,7 +9070,7 @@ async function startServer() {
     // Only active, unexpired members are emitted to clients; the summary
     // still shows the whole group transparently.
     const members = groupMembers(appData.configs, cfg);
-    const liveMembers = members.filter((m) => m.status === 'active' && !isExpired(m));
+    const liveMembers = members.filter((m) => m.status === 'active' && !isExpired(m) && inboundTemplateEnabled(m));
     const emitMembers = liveMembers.length ? liveMembers : members;
     // Self-heal (1.2.4): a ShadowTLS/TUIC config whose inner key /
     // UUID is missing would emit a subscription that can never

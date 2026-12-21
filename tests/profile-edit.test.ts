@@ -21,8 +21,8 @@ const handler = serverTs.slice(
   serverTs.indexOf("api.patch('/configs/:id/profile'"),
 );
 
-test('version is 1.2.34', () => {
-  assert.equal(PANEL_VERSION, '1.2.34');
+test('version is 1.2.35', () => {
+  assert.equal(PANEL_VERSION, '1.2.35');
 });
 
 test('profile edit endpoint registered for PATCH and PUT with auth', () => {
