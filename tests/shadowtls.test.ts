@@ -16,7 +16,7 @@ const params: LinkParams = {
 };
 
 test('1.2.2 shadowtls identity and input', () => {
-  assert.equal(PANEL_VERSION, '1.2.41');
+  assert.equal(PANEL_VERSION, '1.2.42');
   assert.equal(normalizeProtocol('shadowtls'), 'shadowtls');
   assert.equal(isSingBoxProtocol('shadowtls'), true);
   assert.equal(isUdpProtocol('shadowtls'), false);

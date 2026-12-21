@@ -1,3 +1,7 @@
+## 1.2.42 — 2026-12-21
+
+- Installer never runs npm/build on the server (OOM `Killed` on 956MB): panel ships prebuilt in `dist/` (server fully bundled, no node_modules needed), installer verifies `dist/SHA256SUMS` before stopping the panel and aborts untouched if missing/corrupt. Staging/rollback/trap kept.
+
 # Changelog — تغییرات
 
 ## 1.2.41 — 2026-12-21

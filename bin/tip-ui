@@ -313,7 +313,8 @@ rollback_panel() {
     chmod 700 "${PANEL_DIR}/data" 2>/dev/null || true
     [ -f "$CONFIG_FILE" ] && chmod 600 "$CONFIG_FILE" || true
   fi
-  (cd "$PANEL_DIR" && { [ -f package-lock.json ] && npm ci || npm install; } && npm run build)
+  # Prebuilt panel (1.2.42): no npm/build on server; dist ships in backup/repo.
+  if [ ! -f "$PANEL_DIR/dist/server.cjs" ]; then echo -e "${RED}dist/server.cjs missing in restored backup; run the update one-liner to reinstall prebuilt panel.${NC}"; fi
   install_cli_from_panel
   restart_service; pause
 }

@@ -40,12 +40,12 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 INSTALL_DIR="/opt/anytls-panel"
-# 1.2.41 recovery guard: the old installer stopped anytls-panel, then ran
-# npm ci + build under `set -e`. On a 1GB server any failure there (OOM,
-# network, closed terminal) exited the script with the panel left stopped
-# and Caddy answering 502. Now the build happens in staging BEFORE the
-# panel is stopped, and this trap restarts the old panel if anything
-# still fails after the stop.
+# 1.2.42: the panel ships PREBUILT in dist/ (server fully bundled, no
+# node_modules at runtime). The installer NEVER runs npm/build on the
+# server: on a 956MB box with tunnels running, `npm ci` was OOM-Killed
+# even in staging. dist/SHA256SUMS is verified before the panel is
+# stopped; missing/corrupt prebuilt aborts with the panel untouched.
+# This trap restarts the old panel if anything fails after the stop.
 PANEL_STOPPED_BY_INSTALLER=false
 PANEL_RESTARTED=false
 installer_recovery() {
@@ -331,7 +331,7 @@ if ! command -v node &> /dev/null || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" 
     curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
     apt-get install -y nodejs
 fi
-echo -e "${GREEN}Node.js version:${NC} $(node -v) / npm: $(npm -v)"
+echo -e "${GREEN}Node.js version:${NC} $(node -v) (prebuilt panel, npm not used)"
 
 echo -e "${CYAN}Step 3/5: Installing AnyTLS Server binary (anytls-go)...${NC}"
 mkdir -p /usr/local/bin
@@ -614,27 +614,22 @@ if [ "$PSIPHON_OK" != "true" ]; then
     echo -e "${RED}[Warning] Psiphon is NOT installed. The panel starts normally; Psiphon location outbounds report 'binary not installed' until the update succeeds.${NC}"
 fi
 
-# 1.2.41: build in the staging source FIRST, while the running panel is
-# still up. If npm/build fails here (OOM/network), the script exits and
-# the old panel keeps serving; nothing has been stopped or overwritten.
+# 1.2.42 prebuilt verification (no npm, no build on this server).
 STAGED_BUILD=false
-if [ "$SOURCE_DIR" != "$INSTALL_DIR" ] && [ -f "$SOURCE_DIR/package.json" ]; then
-    echo -e "${CYAN}Building panel in staging (running panel stays up until the build succeeds)...${NC}"
-    (
-        cd "$SOURCE_DIR"
-        if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-        else
-            npm install --no-audit --no-fund
-        fi
-        NODE_OPTIONS="--max-old-space-size=640" VITE_STANDALONE=true npm run build
-    )
-    if [ ! -f "$SOURCE_DIR/dist/server.cjs" ]; then
-        echo -e "${RED}[Error] Staging build produced no dist/server.cjs; aborting with the running panel untouched.${NC}"
+if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
+    echo -e "${CYAN}Verifying prebuilt panel in dist/ (no build on this server)...${NC}"
+    if [ ! -f "$SOURCE_DIR/dist/server.cjs" ] || [ ! -f "$SOURCE_DIR/dist/index.html" ] || [ ! -f "$SOURCE_DIR/dist/SHA256SUMS" ]; then
+        echo -e "${RED}[Error] Prebuilt dist/ is missing in the source; aborting with the running panel untouched.${NC}"
+        echo "  ${UPDATE_COMMAND}"
+        exit 1
+    fi
+    if ! (cd "$SOURCE_DIR/dist" && sha256sum -c SHA256SUMS >/dev/null); then
+        echo -e "${RED}[Error] Prebuilt dist/ checksum mismatch; aborting with the running panel untouched.${NC}"
+        echo "  ${UPDATE_COMMAND}"
         exit 1
     fi
     STAGED_BUILD=true
-    echo -e "${GREEN}Staging build OK.${NC}"
+    echo -e "${GREEN}Prebuilt panel verified (SHA256 OK).${NC}"
 fi
 
 # Setup Panel Directory. Existing data is always preserved: it is backed up
@@ -703,13 +698,8 @@ copy_panel_files() {
 }
 echo "Copying panel files from $SOURCE_DIR to $INSTALL_DIR..."
 copy_panel_files "$SOURCE_DIR"
-# Swap in the staged node_modules (local copy only, no network after stop).
-if [ "$STAGED_BUILD" = true ] && [ -d "$SOURCE_DIR/node_modules" ]; then
-    rm -rf "$INSTALL_DIR/node_modules.new"
-    cp -a "$SOURCE_DIR/node_modules" "$INSTALL_DIR/node_modules.new"
-    rm -rf "$INSTALL_DIR/node_modules"
-    mv "$INSTALL_DIR/node_modules.new" "$INSTALL_DIR/node_modules"
-fi
+# Bundled server needs no node_modules; drop the stale tree (frees RAM/disk).
+rm -rf "$INSTALL_DIR/node_modules" "$INSTALL_DIR/node_modules.new"
 [ -n "$FRESH_CLONE_DIR" ] && rm -rf "$FRESH_CLONE_DIR" || true
 
 if [ ! -f "$INSTALL_DIR/package.json" ]; then
@@ -727,16 +717,7 @@ mkdir -p "$INSTALL_DIR/data"
 chmod 700 "$INSTALL_DIR/data"
 
 cd "$INSTALL_DIR"
-if [ "$STAGED_BUILD" = true ]; then
-    echo "Dependencies already staged and swapped in; skipping npm in install dir."
-else
-    echo "Installing panel dependencies..."
-    if [ -f package-lock.json ]; then
-        npm ci --no-audit --no-fund
-    else
-        npm install --no-audit --no-fund
-    fi
-fi
+echo "Prebuilt bundled panel; no npm dependencies to install."
 
 # Write initial credentials and config if it does not already exist.
 # The admin password is hashed with scrypt (same parameters as server/core.ts)
@@ -854,11 +835,10 @@ VITE_STANDALONE=true
 EOF
 chmod 600 "$INSTALL_DIR/.env"
 
-if [ "$STAGED_BUILD" = true ]; then
-    echo "Panel assets already built in staging and copied; skipping rebuild."
-else
-    echo "Building panel assets and production server..."
-    NODE_OPTIONS="--max-old-space-size=640" VITE_STANDALONE=true npm run build
+echo "Panel assets are prebuilt in dist/; skipping build."
+if [ ! -f "$INSTALL_DIR/dist/server.cjs" ]; then
+    echo -e "${RED}[Error] dist/server.cjs missing after copy; aborting.${NC}"
+    exit 1
 fi
 
 # Install the tip-ui management menu into PATH (anytls stays as an alias)

@@ -15,7 +15,7 @@ import {
 } from '../server/core';
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.41');
+  assert.equal(PANEL_VERSION, '1.2.42');
 });
 
 test('sales scope is separate from read/write', () => {

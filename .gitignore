@@ -1,5 +1,5 @@
 node_modules
-dist
+# dist/ is committed prebuilt (1.2.42: installer never builds on server)
 data
 .env
 *.log

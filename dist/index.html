@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TipsTopNetwork TipUI</title>
+    <meta name="description" content="TipsTopNetwork TipUI: multi-protocol users, traffic and expiry limits, QR and subscription sharing." />
+    <meta name="theme-color" content="#0A1F44" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="TipUI" />
+    <script>
+      // PWA (1.2.36): register the app-shell service worker. Relative
+      // path keeps it working under a secret panel path too. The
+      // worker never caches /api or /sub (see public/sw.js).
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('sw.js').catch(function () {});
+        });
+      }
+    </script>
+    <script>
+      // Apply saved language/theme before first paint to avoid flashing.
+      (function () {
+        try {
+          var lang = localStorage.getItem('anytls_lang') || 'fa';
+          var theme = localStorage.getItem('anytls_theme') || 'dark';
+          var el = document.documentElement;
+          el.lang = lang === 'en' ? 'en' : 'fa';
+          el.dir = lang === 'en' ? 'ltr' : 'rtl';
+          el.dataset.theme = theme === 'light' ? 'light' : 'dark';
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-7gTUda6U.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BAZXh-lo.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
