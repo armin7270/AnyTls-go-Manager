@@ -305,18 +305,9 @@ function BrandLockup({ version }: { version?: string }) {
       </span>
       <span className="min-w-0">
         <span className="wordmark block" dir="ltr" style={{ textAlign: 'start' }} aria-label="TipsTopNetwork">
-          T<span className="wm-i">ı</span>psTop<span className="wm-network">Network</span>
+          TipsTopNetwork
         </span>
-        <span className="brand-sub block mt-0.5">
-          TIPUI PANEL
-          {version ? (
-            <>
-              {' · '}
-              <span className="mono">{version}</span>
-            </>
-          ) : null}
-        </span>
-        <span className="brand-underline block mt-1.5" style={{ width: 132 }} aria-hidden="true" />
+        <span className="brand-sub block mt-0.5">TipUI Panel</span>
       </span>
     </div>
   );
@@ -324,58 +315,13 @@ function BrandLockup({ version }: { version?: string }) {
 
 function LangThemeButtons() {
   const { lang, setLang, theme, toggleTheme, t } = useUi();
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [open]);
-  const current = LANGS.find((l) => l.code === lang) ?? LANGS[0];
   return (
     <div className="rounds">
-      <div className="relative" ref={ref}>
-        <button
-          type="button"
-          className="orb"
-          onClick={() => setOpen((v) => !v)}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          aria-label={t('language')}
-        >
-          {current.short}
-          <small>{current.label}</small>
-        </button>
-        {open && (
-          <div className="menu-panel lang-menu" role="menu">
-            {LANGS.map((l) => (
-              <button
-                key={l.code}
-                type="button"
-                role="menuitemradio"
-                aria-checked={l.code === lang}
-                className="menu-item"
-                onClick={() => { setLang(l.code); setOpen(false); }}
-              >
-                <span className="lang-short">{l.short}</span>
-                {l.label}
-                {l.code === lang && <Check size={15} style={{ marginInlineStart: 'auto', color: 'var(--connected)' }} />}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-      <button
-        type="button"
-        className="orb"
-        onClick={toggleTheme}
-        aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}
-      >
+      <button type="button" className="orb" onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')} aria-label={t('language')}>
+        {lang === 'fa' ? 'FA' : 'EN'}
+      </button>
+      <button type="button" className="orb" onClick={toggleTheme} aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}>
         {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
-        <small>{theme === 'dark' ? t('themeLight') : t('themeDark')}</small>
       </button>
     </div>
   );
@@ -8342,7 +8288,7 @@ function StitchDashboard({ configs, status, onGo }: {
           <button type="button" key={c.label} className="card stitch-stat" onClick={() => onGo(c.go)}>
             <span className={`stitch-chip ${c.cls}`}>{c.icon}</span>
             <span className="stitch-stat-label">{c.label}</span>
-            <b className="stitch-stat-value">{typeof c.value === 'number' ? formatNumber(c.value, lang) : c.value}</b>
+            <b className="stitch-stat-value">{c.value}</b>
             <span className="stitch-stat-sub">{c.sub}</span>
           </button>
         ))}
@@ -8361,7 +8307,7 @@ function StitchDashboard({ configs, status, onGo }: {
         <div className="card stitch-panel">
           <div className="stitch-panel-head">
             <h3>{t('traffic24Title')}</h3>
-            <span className="stitch-legend"><span className="dot" style={{ background: '#0057c0' }} /> {t('totalLabel')}: <b className="mono" dir="ltr">{formatBytes(totalTraffic)}</b></span>
+            <span className="stitch-legend"><span className="dot" style={{ background: '#0057c0' }} /> {t('downloadLabel')}: <b className="mono" dir="ltr">{formatBytes(totalTraffic)}</b></span>
           </div>
           {maxBucket > 0 ? (
             <div className="traffic-bars" role="img" aria-label={t('traffic24Title')}>
@@ -8396,7 +8342,6 @@ function StitchDashboard({ configs, status, onGo }: {
               ))}
             </ul>
           ) : <p className="stitch-empty">{t('noActivity')}</p>}
-          <button type="button" className="btn btn-sm" onClick={() => onGo('logs')}>{t('navLogs')}</button>
         </div>
       </section>
     </div>
@@ -8702,25 +8647,6 @@ function Dashboard({
           ))}
         </nav>
         <div className="flex-1" />
-        {(serverIp || status?.serverIp) && (
-          <button type="button" className="btn btn-sm w-full" onClick={() => copyText(serverIp || status?.serverIp || '')} title={t('serverIp')}>
-            <Server size={15} />
-            <span className="mono" dir="ltr">{serverIp || status?.serverIp}</span>
-            <Copy size={13} />
-          </button>
-        )}
-        <div className="serverchip">
-          <b><span className="dot dot-green" aria-hidden="true" /> {host || t('serverIp')}</b>
-          <p>
-            <span className="mono" dir="ltr">{serverIp || status?.serverIp || host}</span>
-            {status ? <> · {t('uptime')} <span className="mono" dir="ltr">{formatUptime(status.uptimeSeconds)}</span></> : null}
-          </p>
-        </div>
-        <p className="text-xs text-center mt-2 side-version" style={{ color: 'var(--muted)' }}>
-          {t('versionLabel')} <span className="mono" dir="ltr">{panelVersion}</span>
-          {' · '}
-          <span className="mono" dir="ltr">{username}</span>
-        </p>
       </aside>
 
       <div className="min-w-0">
@@ -8745,43 +8671,6 @@ function Dashboard({
           </div>
           <div className="flex-1" />
           <LangThemeButtons />
-          <div className="relative" ref={menuRef}>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setMenuOpen((v) => !v)}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              aria-label={t('menu')}
-            >
-              <User size={18} />
-            </button>
-            {menuOpen && (
-              <div className="menu-panel" role="menu">
-                <p className="px-3 py-2 text-xs font-bold mono" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
-                  {username}
-                </p>
-                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); setModal({ kind: 'settings' }); }}>
-                  <Settings size={16} />
-                  {t('settings')}
-                </button>
-                {!isStandalone && (
-                  <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); setModal({ kind: 'install' }); }}>
-                    <Download size={16} />
-                    {t('installGuide')}
-                  </button>
-                )}
-                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); void downloadZip(); }}>
-                  <FileDown size={16} />
-                  {t('downloadZip')}
-                </button>
-                <button type="button" className="menu-item" onClick={() => { setMenuOpen(false); onLogout(); }}>
-                  <LogOut size={16} />
-                  {t('logout')}
-                </button>
-              </div>
-            )}
-          </div>
         </div>
       </header>
 
@@ -8820,6 +8709,7 @@ function Dashboard({
               <button type="button" className="card hub-item" onClick={() => goSection('plans')}><ClipboardList size={20} /><span>{t('navPlans')}</span></button>
               <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'create' })}><Plus size={20} /><span>{t('newConfig')}</span></button>
               {!isStandalone && <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'install' })}><Download size={20} /><span>{t('installGuide')}</span></button>}
+              <button type="button" className="card hub-item" onClick={onLogout}><LogOut size={20} /><span>{t('logout')}</span></button>
             </div>
           </section>
         ) : navSection === 'dashboard' ? (
@@ -9164,7 +9054,6 @@ function Dashboard({
           ['inbounds', t('navInbounds'), <Download key="i" size={19} />],
           ['configs', t('navUsers'), <Users key="i" size={19} />],
           ['outbounds', t('navLocations'), <Globe key="i" size={19} />],
-          ['logs', t('navLogs'), <ScrollText key="i" size={19} />],
           ['settings', t('settings'), <Settings key="i" size={19} />],
         ] as const).map(([id, label, icon]) => (
           <button

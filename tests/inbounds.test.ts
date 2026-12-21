@@ -35,7 +35,7 @@ function cfg(partial: Partial<StoredConfig>): StoredConfig {
 }
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.45');
+  assert.equal(PANEL_VERSION, '1.2.46');
 });
 
 test('migration groups twins into templates, preserving port/cred/token/counters', () => {
@@ -117,7 +117,7 @@ test('UI: inbounds section, dropdown multi-select, select all/deselect all, fa/e
   assert.match(appTsx, /t\('deselectAll'\)/);
   assert.match(apiTs, /getInbounds\(\)/);
   assert.match(apiTs, /deleteInbound\(id: string, detach/);
-  assert.match(i18nTs, /navInbounds: 'اینباندها'/);
+  assert.match(i18nTs, /navInbounds: 'ورودی‌ها'/);
   assert.match(i18nTs, /navInbounds: 'Inbounds'/);
   assert.match(i18nTs, /deselectAll: 'لغو همه'/);
 });
