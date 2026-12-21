@@ -170,7 +170,7 @@ function initialLang(): Lang {
   return LANGS.some((l) => l.code === stored) ? (stored as Lang) : 'fa';
 }
 function initialTheme(): Theme {
-  return localStorage.getItem('anytls_theme') === 'light' ? 'light' : 'dark';
+  return localStorage.getItem('anytls_theme') === 'dark' ? 'dark' : 'light'; // 1.2.44 Stitch: light default
 }
 
 function UiProvider({ children }: { children: ReactNode }) {
@@ -304,7 +304,7 @@ function BrandLockup({ version }: { version?: string }) {
         <Logo size={34} />
       </span>
       <span className="min-w-0">
-        <span className="wordmark block truncate" dir="ltr" style={{ textAlign: 'start' }} aria-label="TipsTopNetwork">
+        <span className="wordmark block" dir="ltr" style={{ textAlign: 'start' }} aria-label="TipsTopNetwork">
           T<span className="wm-i">ı</span>psTop<span className="wm-network">Network</span>
         </span>
         <span className="brand-sub block mt-0.5">
@@ -4475,8 +4475,8 @@ function StatCard({
   children: ReactNode;
 }) {
   return (
-    <div className="card card-hover p-5 min-w-0">
-      <div className="flex items-center gap-2 text-xs font-bold mb-2" style={{ color: 'var(--muted)' }}>
+    <div className="card card-hover stat-card p-5 min-w-0">
+      <div className="stat-head flex items-center gap-2 text-xs font-bold mb-2" style={{ color: 'var(--muted)' }}>
         <span className="icon-well stat-ic">{icon}</span>
         {label}
       </div>
