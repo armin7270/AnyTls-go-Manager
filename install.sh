@@ -40,6 +40,23 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 INSTALL_DIR="/opt/anytls-panel"
+# 1.2.41 recovery guard: the old installer stopped anytls-panel, then ran
+# npm ci + build under `set -e`. On a 1GB server any failure there (OOM,
+# network, closed terminal) exited the script with the panel left stopped
+# and Caddy answering 502. Now the build happens in staging BEFORE the
+# panel is stopped, and this trap restarts the old panel if anything
+# still fails after the stop.
+PANEL_STOPPED_BY_INSTALLER=false
+PANEL_RESTARTED=false
+installer_recovery() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$PANEL_STOPPED_BY_INSTALLER" = true ] && [ "$PANEL_RESTARTED" != true ]; then
+        echo -e "${RED}[Recovery] Installer failed (exit $status) after stopping the panel; restarting anytls-panel...${NC}" >&2
+        systemctl restart anytls-panel 2>/dev/null || systemctl start anytls-panel 2>/dev/null || true
+        echo -e "${YELLOW}[Recovery] Check: systemctl status anytls-panel && journalctl -u anytls-panel -n 50 --no-pager${NC}" >&2
+    fi
+}
+trap installer_recovery EXIT
 UPDATE_COMMAND="rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/${CLEAN_REPO}.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh"
 
 pkg_version() {
@@ -597,6 +614,29 @@ if [ "$PSIPHON_OK" != "true" ]; then
     echo -e "${RED}[Warning] Psiphon is NOT installed. The panel starts normally; Psiphon location outbounds report 'binary not installed' until the update succeeds.${NC}"
 fi
 
+# 1.2.41: build in the staging source FIRST, while the running panel is
+# still up. If npm/build fails here (OOM/network), the script exits and
+# the old panel keeps serving; nothing has been stopped or overwritten.
+STAGED_BUILD=false
+if [ "$SOURCE_DIR" != "$INSTALL_DIR" ] && [ -f "$SOURCE_DIR/package.json" ]; then
+    echo -e "${CYAN}Building panel in staging (running panel stays up until the build succeeds)...${NC}"
+    (
+        cd "$SOURCE_DIR"
+        if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+        else
+            npm install --no-audit --no-fund
+        fi
+        NODE_OPTIONS="--max-old-space-size=640" VITE_STANDALONE=true npm run build
+    )
+    if [ ! -f "$SOURCE_DIR/dist/server.cjs" ]; then
+        echo -e "${RED}[Error] Staging build produced no dist/server.cjs; aborting with the running panel untouched.${NC}"
+        exit 1
+    fi
+    STAGED_BUILD=true
+    echo -e "${GREEN}Staging build OK.${NC}"
+fi
+
 # Setup Panel Directory. Existing data is always preserved: it is backed up
 # before copying new code over the install directory and restored after.
 echo -e "${CYAN}Step 4/5: Setting up TipUI in ${INSTALL_DIR}...${NC}"
@@ -650,6 +690,7 @@ console.log(`Existing data validated: ${data.configs.length} config(s), panelPor
     if command -v systemctl &> /dev/null && systemctl is-active --quiet anytls-panel 2>/dev/null; then
         echo "Stopping running anytls-panel service for the update (it will be restarted)..."
         systemctl stop anytls-panel || true
+        PANEL_STOPPED_BY_INSTALLER=true
     fi
 fi
 
@@ -657,11 +698,18 @@ fi
 # install directory itself) over the install dir, preserving data/.
 copy_panel_files() {
     local src="$1"
-    (cd "$src" && tar --exclude=./data --exclude=./node_modules --exclude=./dist --exclude=./.git -cf - .) \
+    (cd "$src" && tar --exclude=./data --exclude=./node_modules --exclude=./.git -cf - .) \
         | (cd "$INSTALL_DIR" && tar -xf -)
 }
 echo "Copying panel files from $SOURCE_DIR to $INSTALL_DIR..."
 copy_panel_files "$SOURCE_DIR"
+# Swap in the staged node_modules (local copy only, no network after stop).
+if [ "$STAGED_BUILD" = true ] && [ -d "$SOURCE_DIR/node_modules" ]; then
+    rm -rf "$INSTALL_DIR/node_modules.new"
+    cp -a "$SOURCE_DIR/node_modules" "$INSTALL_DIR/node_modules.new"
+    rm -rf "$INSTALL_DIR/node_modules"
+    mv "$INSTALL_DIR/node_modules.new" "$INSTALL_DIR/node_modules"
+fi
 [ -n "$FRESH_CLONE_DIR" ] && rm -rf "$FRESH_CLONE_DIR" || true
 
 if [ ! -f "$INSTALL_DIR/package.json" ]; then
@@ -679,11 +727,15 @@ mkdir -p "$INSTALL_DIR/data"
 chmod 700 "$INSTALL_DIR/data"
 
 cd "$INSTALL_DIR"
-echo "Installing panel dependencies..."
-if [ -f package-lock.json ]; then
-    npm ci
+if [ "$STAGED_BUILD" = true ]; then
+    echo "Dependencies already staged and swapped in; skipping npm in install dir."
 else
-    npm install
+    echo "Installing panel dependencies..."
+    if [ -f package-lock.json ]; then
+        npm ci --no-audit --no-fund
+    else
+        npm install --no-audit --no-fund
+    fi
 fi
 
 # Write initial credentials and config if it does not already exist.
@@ -802,8 +854,12 @@ VITE_STANDALONE=true
 EOF
 chmod 600 "$INSTALL_DIR/.env"
 
-echo "Building panel assets and production server..."
-VITE_STANDALONE=true npm run build
+if [ "$STAGED_BUILD" = true ]; then
+    echo "Panel assets already built in staging and copied; skipping rebuild."
+else
+    echo "Building panel assets and production server..."
+    NODE_OPTIONS="--max-old-space-size=640" VITE_STANDALONE=true npm run build
+fi
 
 # Install the tip-ui management menu into PATH (anytls stays as an alias)
 if [ -f "$INSTALL_DIR/bin/tip-ui" ]; then
@@ -861,6 +917,7 @@ EOF
 systemctl daemon-reload
 systemctl enable anytls-panel
 systemctl restart anytls-panel
+PANEL_RESTARTED=true
 
 # Refresh the managed Caddy site to the x-ui layout (443 = subscription
 # only, httpsPort = full panel via internal backend) and reload it.
@@ -924,8 +981,15 @@ done
 if [ "$PANEL_OK" = true ]; then
     echo -e "${GREEN}Panel health check passed on port ${LISTEN_PORT}.${NC}"
 else
-    echo -e "${RED}[Warning] Panel did not answer on port ${LISTEN_PORT} yet.${NC}"
-    echo -e "${YELLOW}Check: systemctl status anytls-panel && journalctl -u anytls-panel -n 30 --no-pager${NC}"
+    echo -e "${RED}[Warning] Panel did not answer on port ${LISTEN_PORT} yet; restarting once and showing recent logs...${NC}"
+    systemctl restart anytls-panel 2>/dev/null || true
+    sleep 3
+    if curl -fsS -m 2 "http://127.0.0.1:${LISTEN_PORT}/api/system-info" > /dev/null 2>&1; then
+        echo -e "${GREEN}Panel health check passed after restart on port ${LISTEN_PORT}.${NC}"
+    else
+        journalctl -u anytls-panel -n 50 --no-pager 2>/dev/null || true
+    fi
+    echo -e "${YELLOW}Check: systemctl status anytls-panel && journalctl -u anytls-panel -n 50 --no-pager${NC}"
     if [ -n "$DATA_BACKUP_DIR" ]; then
         echo -e "${YELLOW}Your pre-update backup is safe at ${DATA_BACKUP_DIR}${NC}"
     fi
