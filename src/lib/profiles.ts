@@ -10,7 +10,7 @@ export const ALL_PROTOCOLS: ConfigProtocol[] = ['anytls', 'vless', 'vless-ws', '
 
 /** Display order inside a profile: TCP first (AnyTLS default), then UDP. */
 export function protocolRank(p: ConfigProtocol | undefined): number {
-  return p === 'vless' ? 1 : p === 'vless-ws' ? 2 : p === 'vless-grpc' ? 3 : p === 'vmess' ? 4 : p === 'trojan' ? 5 : p === 'ss2022' ? 6 : p === 'ssh' ? 7 : p === 'hysteria2' ? 8 : p === 'tuic' ? 9 : p === 'shadowtls' ? 10 : p === 'amneziawg' ? 11 : 0;
+  return p === 'vless' ? 1 : p === 'vless-ws' ? 2 : p === 'vless-grpc' ? 3 : p === 'vmess' ? 4 : p === 'trojan' ? 5 : p === 'ss2022' ? 6 : p === 'ssh' ? 7 : p === 'hysteria2' ? 8 : p === 'tuic' ? 9 : p === 'shadowtls' ? 10 : p === 'amneziawg' ? 11 : p === 'mtproto' ? 12 : p === 'http' ? 13 : p === 'socks' ? 14 : p === 'dokodemo' ? 15 : p === 'tun' ? 16 : 0;
 }
 
 export function protocolOf(c: Pick<AnyTlsConfig, 'protocol'>): ConfigProtocol {

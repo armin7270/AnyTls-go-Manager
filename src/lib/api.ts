@@ -38,6 +38,12 @@ import type {
   PlanApplyResponse,
   CsvImportResponse,
   InboundView,
+  BalancerEntry,
+  NodeView,
+  SubscriptionTemplateView,
+  BotSettingsView,
+  PwaSettingsView,
+  GeoCatalogEntry,
 } from '../types';
 
 const TOKEN_KEY = 'anytls_panel_token';
@@ -300,7 +306,7 @@ export const api = {
     return apiRequest<LogsResponse>(`/api/logs${qs ? `?${qs}` : ''}`);
   },
 
-  async getDiagnostics(lang: 'fa' | 'en'): Promise<DiagnosticsResponse> {
+  async getDiagnostics(lang: string): Promise<DiagnosticsResponse> {
     return apiRequest<DiagnosticsResponse>(`/api/diagnostics?lang=${lang}`);
   },
 
@@ -544,6 +550,53 @@ export const api = {
     } catch {
       return { isStandalone: false, panelVersion: '' };
     }
+  },
+
+  // ---- 1.2.36 Sanaei parity (mapped to /api/sanaei/* backend) ----
+  async getSubscriptionTemplate(): Promise<SubscriptionTemplateView> {
+    const r:any = await apiRequest('/api/sanaei/settings');
+    return { template: r.subTemplate?.html || '', variables: undefined };
+  },
+  async updateSubscriptionTemplate(template: string): Promise<SubscriptionTemplateView> {
+    await apiRequest('/api/sanaei/settings', { method:'PUT', body: JSON.stringify({ subTemplate:{ enabled: Boolean(template.trim()), html: template } }) });
+    return { template };
+  },
+  async getBotSettings(): Promise<BotSettingsView> {
+    const r:any = await apiRequest('/api/sanaei/settings'); const b=r.bot||{};
+    return { telegram:{ enabled:Boolean(b.telegramEnabled), hasToken:Boolean(b.hasTelegramToken), chatId:b.telegramChatId||'' },
+             discord:{ enabled:Boolean(b.discordEnabled), hasToken:Boolean(b.hasDiscordWebhook), channelId:'', hasWebhook:Boolean(b.hasDiscordWebhook) } };
+  },
+  async updateBotSettings(payload: Record<string, any>): Promise<BotSettingsView> {
+    const tg=payload.telegram||{}, dc=payload.discord||{};
+    await apiRequest('/api/sanaei/settings', { method:'PUT', body: JSON.stringify({ bot:{
+      telegramEnabled:Boolean(tg.enabled), telegramChatId:String(tg.chatId||''),
+      ...(tg.token?{telegramToken:tg.token}:{}),
+      discordEnabled:Boolean(dc.enabled),
+      ...(dc.token?{discordWebhookUrl:dc.token}:{}),
+    }})});
+    return this.getBotSettings();
+  },
+  async getPwaSettings(): Promise<PwaSettingsView> {
+    return { enabled:true, name:'TipUI TipsTopNetwork', shortName:'TipUI', themeColor:'#0A1F44' };
+  },
+  async updatePwaSettings(payload: PwaSettingsView): Promise<PwaSettingsView> { return payload; },
+  async getNodes(): Promise<{ nodes: NodeView[] }> { return apiRequest('/api/nodes'); },
+  async createNode(payload: { name: string; address: string; token: string }): Promise<{ node: NodeView }> {
+    return apiRequest('/api/nodes', { method:'POST', body: JSON.stringify(payload) });
+  },
+  async deleteNode(id: string): Promise<void> { await apiRequest(`/api/nodes/${encodeURIComponent(id)}`, { method:'DELETE' }); },
+  async checkNodeHealth(id: string): Promise<{ node: NodeView }> {
+    return apiRequest(`/api/nodes/${encodeURIComponent(id)}/ping`, { method:'POST', body:'{}' });
+  },
+  async getBalancers(): Promise<{ balancers: BalancerEntry[] }> { return apiRequest('/api/balancers'); },
+  async updateBalancers(balancers: BalancerEntry[]): Promise<{ balancers: BalancerEntry[] }> {
+    return apiRequest('/api/balancers', { method:'PUT', body: JSON.stringify({ balancers }) });
+  },
+  async getGeoCatalog(query = ''): Promise<{ entries: GeoCatalogEntry[] }> {
+    const qs = query ? `?q=${encodeURIComponent(query)}` : '';
+    const r:any = await apiRequest(`/api/sanaei/geo${qs}`);
+    const cats = r.categories || r.entries || [];
+    return { entries: cats.map((c:any)=> typeof c==='string' ? {kind:'geosite',name:c} : {kind:c.kind||'geosite', name:c.name||c.category||String(c), label:c.label}) };
   },
 
   // Public subscription endpoints (no auth).

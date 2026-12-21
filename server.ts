@@ -251,6 +251,25 @@ import {
   inboundTemplateMembers,
   inboundTransportOf,
   protocolLabel,
+  // 1.2.36 Sanaei superset
+  normalizeSanaeiSettings,
+  sanaeiSettingsView,
+  normalizeTransport,
+  isXrayConfig,
+  generateMtprotoSecret,
+  isValidMtprotoSecret,
+  NEW_PROTOCOL_CAPABILITIES,
+  OUTBOUND_PRESETS,
+  searchGeoCategories,
+  renderSubTemplate,
+  matchesSearch,
+  applyAutoRenewIfDue,
+  ipEnforcementDecision,
+  nodeView,
+  normalizeNodeAddress,
+  normalizeFallbacks,
+  normalizeTransportSettings,
+  transportAppliesTo,
 } from './server/core';
 import { LocationSidecars } from './server/sidecars';
 
@@ -883,6 +902,20 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.inbounds-migrated', `${templates.length} inbound template(s) from existing configs (ports/credentials/tokens unchanged)`);
     }
   }
+  // 1.2.36 Sanaei superset: settings default off/empty; existing
+  // users, subscriptions, credentials, ports and counters untouched.
+  {
+    const sanaei = normalizeSanaeiSettings(d.sanaei);
+    if (JSON.stringify(d.sanaei || null) !== JSON.stringify(sanaei)) {
+      d.sanaei = sanaei; changed = true;
+    }
+    if (!d.migrations.includes('1.2.36-sanaei')) {
+      d.migrations.push('1.2.36-sanaei');
+      changed = true;
+      console.warn('[Panel] Migration 1.2.36: MTProto/HTTP/SOCKS/Dokodemo/TUN, transports, fallback, balancers, sub template, panel bot and nodes ready (all opt-in).');
+      addAudit(data, 'panel.sanaei-migrated', 'Sanaei superset ready; nothing enabled automatically, existing configs untouched');
+    }
+  }
   return changed;
 }
 
@@ -975,6 +1008,9 @@ function knownSecrets(): string[] {
   if (appData.amneziawg?.serverPrivateKey) secrets.push(appData.amneziawg.serverPrivateKey);
   if (appData.panelBasePath) secrets.push(appData.panelBasePath);
   if (appData.admin.totp?.secret) secrets.push(appData.admin.totp.secret);
+  if (appData.sanaei?.bot?.telegramToken) secrets.push(appData.sanaei.bot.telegramToken);
+  if (appData.sanaei?.bot?.discordWebhookUrl) secrets.push(appData.sanaei.bot.discordWebhookUrl);
+  for (const node of appData.sanaei?.nodes || []) if (node.token) secrets.push(node.token);
   try {
     for (const pending of pendingTotp.values()) secrets.push(pending.secret);
   } catch {
@@ -2183,6 +2219,12 @@ function copyInboundServerSettings(from: StoredConfig, to: StoredConfig): void {
   to.shadowtlsInnerPort = from.shadowtlsInnerPort;
   to.sharedServerKey = from.sharedServerKey;
   to.outboundId = from.outboundId;
+  to.transport = from.transport; to.transportPath = from.transportPath;
+  to.transportHost = from.transportHost; to.mkcpHeaderType = from.mkcpHeaderType;
+  to.mkcpSeed = from.mkcpSeed; to.xhttpMode = from.xhttpMode;
+  to.fallbacks = from.fallbacks;
+  to.dokodemoAddress = from.dokodemoAddress; to.dokodemoPort = from.dokodemoPort;
+  to.dokodemoNetwork = from.dokodemoNetwork;
   to.inboundTrafficUsedBytes = from.inboundTrafficUsedBytes;
   to.lastCounterBytes = from.lastCounterBytes;
   if (from.sshHostKey && !to.sshHostKey) to.sshHostKey = from.sshHostKey;
@@ -2335,7 +2377,11 @@ let panelShuttingDown = false;
 const CORE_SHARD_SIZE = 48;
 
 function coreFamilyOf(protocol: unknown): CoreFamily | null {
-  const p = normalizeProtocol(protocol);
+  // Accepts a protocol string or a config (transport decides Trojan's core).
+  const cfg = protocol && typeof protocol === 'object'
+    ? (protocol as { protocol?: unknown; transport?: unknown }) : null;
+  const p = normalizeProtocol(cfg ? cfg.protocol : protocol);
+  if (cfg && isXrayConfig(cfg)) return 'xray';
   if (isXrayProtocol(p)) return 'xray';
   if (isSingBoxProtocol(p) || p === 'anytls') return 'sing-box';
   return null;
@@ -2366,7 +2412,7 @@ function tunnelResourceStats(): {
     handled.add(primary.id);
     const info = activeProcesses.get(primary.id);
     if (!info) continue;
-    const family = coreFamilyOf(primary.protocol)
+    const family = coreFamilyOf(primary)
       || (normalizeProtocol(primary.protocol) === 'hysteria2' ? 'hysteria2'
         : normalizeProtocol(primary.protocol) === 'ssh' ? 'sshd' : 'kernel');
     if (info.pid && info.status === 'running') {
@@ -2473,16 +2519,31 @@ async function prepareConsolidatedEntry(
   const outboundSettings = outboundSettingsForConfig(appData.outboundSettings, config.outboundId);
   const key = `in-${config.id}`;
   if (family === 'xray') {
-    if (protocol === 'vless') ensureRealityKeys(config);
+    if (protocol === 'vless' && normalizeTransport(config.transport) === 'tcp') ensureRealityKeys(config);
     if (protocol === 'vless-ws' && !config.wsPath) { config.wsPath = '/tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
     if (protocol === 'vless-grpc' && !config.grpcServiceName) { config.grpcServiceName = 'tip-' + crypto.randomBytes(6).toString('hex'); saveData(appData); }
+    if (protocol === 'mtproto') {
+      for (const m of liveMembers) if (!isValidMtprotoSecret(m.password)) m.password = generateMtprotoSecret();
+      saveData(appData);
+    }
     return {
       key, protocol, port: config.port, uuid: config.password,
       uuids: liveMembers.map((m) => m.password), sni: config.sni,
       privateKey: config.realityPrivateKey, shortId: config.realityShortId,
       wsPath: config.wsPath, grpcServiceName: config.grpcServiceName,
       outboundSettings,
+      transport: config.transport, transportPath: config.transportPath,
+      transportHost: config.transportHost, mkcpHeaderType: config.mkcpHeaderType,
+      mkcpSeed: config.mkcpSeed, xhttpMode: config.xhttpMode,
+      fallbacks: config.fallbacks,
+      users: liveMembers.map((m) => ({ name: inboundUsernameOf(m), password: m.password })),
+      dokodemoAddress: config.dokodemoAddress, dokodemoPort: config.dokodemoPort,
+      dokodemoNetwork: config.dokodemoNetwork,
     };
+  }
+  if (protocol === 'tun') {
+    // Honest capability: never start a host-routing TUN inbound.
+    throw new Error(NEW_PROTOCOL_CAPABILITIES.tun.note);
   }
   let certFile = ''; let keyFile = ''; let serverName = '';
   if (protocol === 'anytls' || protocol === 'trojan' || protocol === 'tuic') {
@@ -2533,7 +2594,10 @@ async function prepareConsolidatedEntry(
   }
   return {
     key, protocol, port: config.port, password: config.password, certFile, keyFile, serverName,
-    users: liveMembers.map((m) => ({ name: m.id, password: m.password, uuid: m.tuicUuid })),
+    users: liveMembers.map((m) => ({
+      name: protocol === 'http' || protocol === 'socks' ? inboundUsernameOf(m) : m.id,
+      password: m.password, uuid: m.tuicUuid,
+    })),
     serverKey: shared && protocol === 'ss2022' ? config.sharedServerKey : undefined,
     uuid: config.tuicUuid, congestionControl: normalizeTuicCongestion(config.tuicCongestion),
     shadowtlsInnerKey: config.shadowtlsInnerKey, shadowtlsInnerPort: config.shadowtlsInnerPort,
@@ -2700,7 +2764,7 @@ async function reconcileCoreProfile(family: CoreFamily, profileKey: string): Pro
     const primary = inboundPrimary(cfg);
     if (handled.has(primary.id)) continue;
     handled.add(primary.id);
-    if (coreFamilyOf(primary.protocol) !== family) continue;
+    if (coreFamilyOf(primary) !== family) continue;
     if (configGroupKey(primary) !== profileKey) continue;
     if (coreExcluded.has(primary.id)) continue;
     if (activeInboundMembers(primary).length === 0) continue;
@@ -2882,7 +2946,7 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
   const shared = members.length > 1;
   const liveMembers = shared ? activeInboundMembers(config) : [config];
   // Consolidated families (1.2.27): one core process per profile.
-  const family = coreFamilyOf(config.protocol);
+  const family = coreFamilyOf(config);
   if (family) {
     const info = ensureProcessInfo(config);
     info.keepAlive = true;
@@ -3441,6 +3505,33 @@ function noteSeenIp(
       );
     }
   }
+  // 1.2.36 hard enforcement (opt-in only): block the whole profile when
+  // seen IPs/HWIDs exceed the limit. Honest scope: based on seen IPs
+  // (subscription + AmneziaWG), not per-connection core IPs.
+  const sanaei = normalizeSanaeiSettings(appData.sanaei);
+  const decision = ipEnforcementDecision({
+    enforcementOn: sanaei.ipEnforcement,
+    recentIpCount: after.recentIpCount,
+    ipLimit: Math.max(...members.map((m) => m.ipLimit || 0)),
+    deviceLimit: after.deviceLimit,
+    hwidCount: new Set(members.flatMap((m) => m.seenHwids || [])).size,
+    hwidLimit: Math.max(...members.map((m) => m.hwidLimit || 0)),
+    trustedIpCount: new Set(members.flatMap((m) => m.trustedIps || [])).size,
+  });
+  if (decision.shouldBlock && members.some((m) => m.status === 'active')) {
+    for (const member of members) {
+      member.ipBlocked = true;
+      member.ipBlockedReason = decision.reason;
+      if (member.status === 'active') member.status = 'disabled';
+    }
+    addAudit(appData, 'device.ip-enforcement-block',
+      `${cfg.remark}: profile blocked (${decision.reason}); admin can re-enable after raising the limit`);
+    console.warn(`[Panel] IP enforcement blocked "${cfg.remark}": ${decision.reason}`);
+    const primaries = [...new Map(members.map((m) => [inboundPrimary(m).id, inboundPrimary(m)])).values()];
+    void (async () => {
+      for (const primary of primaries) await stopAnyTlsServer(primary.id).catch(() => {});
+    })();
+  }
   try {
     saveData(appData);
   } catch {}
@@ -3794,6 +3885,11 @@ async function expireOverdueConfigs(): Promise<void> {
   let changed = false;
   const rebuildInbounds = new Set<string>();
   for (const cfg of appData.configs) {
+    if (applyAutoRenewIfDue(cfg)) {
+      changed = true;
+      addAudit(appData, 'config.auto-renew', `${cfg.remark} port ${cfg.port} +${cfg.autoRenewDays}d until ${cfg.expireAt}`);
+      rebuildInbounds.add(inboundPrimary(cfg).id);
+    }
     if (applyTrafficResetIfDue(cfg)) {
       changed = true;
       addAudit(appData, 'config.traffic-auto-reset', `${cfg.remark} port ${cfg.port} period=${cfg.trafficResetDays}d`);
@@ -4039,7 +4135,7 @@ function createStoredConfig(
     remark: v.remark,
     protocol: v.protocol,
     port: v.port,
-    password: v.password || (isUuidProtocol(v.protocol) ? crypto.randomUUID() : v.protocol === 'ss2022' ? generateSs2022Key() : crypto.randomBytes(16).toString('base64url')),
+    password: v.password || (isUuidProtocol(v.protocol) ? crypto.randomUUID() : v.protocol === 'ss2022' ? generateSs2022Key() : v.protocol === 'mtproto' ? generateMtprotoSecret() : crypto.randomBytes(16).toString('base64url')),
     sni: v.sni,
     sniList: v.sniList,
     trafficLimitGB: v.trafficLimitGB,
@@ -4067,7 +4163,7 @@ function createStoredConfig(
     portRangeEnd: v.protocol === 'hysteria2' && v.portHopping ? v.portRangeEnd : undefined,
     hopIntervalSec: v.protocol === 'hysteria2' ? v.hopIntervalSec : undefined,
     tlsSource: isTlsSourceProtocol(v.protocol) ? v.tlsSource : undefined,
-    ...(v.protocol === 'vless' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
+    ...(v.protocol === 'vless' && v.transport === 'tcp' ? (() => { const kp = generateRealityKeyPair(); return { realityPrivateKey: kp.privateKey, realityPublicKey: kp.publicKey, realityShortId: generateRealityShortId() }; })() : {}),
     tuicUuid: v.protocol === 'tuic' ? v.tuicUuid || crypto.randomUUID() : undefined,
     tuicCongestion: v.protocol === 'tuic' ? v.tuicCongestion : undefined,
     shadowtlsInnerKey: v.protocol === 'shadowtls' ? generateSs2022Key() : undefined,
@@ -4085,6 +4181,22 @@ function createStoredConfig(
       : {}),
     wsPath: v.protocol === 'vless-ws' ? '/tip-' + crypto.randomBytes(6).toString('hex') : undefined,
     grpcServiceName: v.protocol === 'vless-grpc' ? 'tip-' + crypto.randomBytes(6).toString('hex') : undefined,
+    transport: v.transport !== 'tcp' ? v.transport : undefined,
+    transportPath: v.transport === 'httpupgrade' || v.transport === 'xhttp'
+      ? v.transportPath || '/tip-' + crypto.randomBytes(6).toString('hex') : v.transportPath,
+    transportHost: v.transportHost,
+    mkcpHeaderType: v.mkcpHeaderType,
+    mkcpSeed: v.transport === 'mkcp' ? v.mkcpSeed || crypto.randomBytes(12).toString('base64url') : v.mkcpSeed,
+    xhttpMode: v.xhttpMode,
+    fallbacks: v.fallbacks.length ? v.fallbacks : undefined,
+    dokodemoAddress: v.dokodemoAddress,
+    dokodemoPort: v.dokodemoPort,
+    dokodemoNetwork: v.dokodemoNetwork,
+    autoRenewDays: v.autoRenewDays || undefined,
+    autoRenewResetTraffic: v.autoRenewDays ? v.autoRenewResetTraffic : undefined,
+    hwidLimit: v.hwidLimit || undefined,
+    inboundUsername: v.protocol === 'http' || v.protocol === 'socks' || v.protocol === 'mtproto'
+      ? 'u-' + newId.replace(/^cfg-/, '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12) : undefined,
     extraHosts: v.extraHosts.length ? v.extraHosts : undefined,
     outboundId: v.outboundId,
     externalSubs: v.externalSubs.length
@@ -6202,10 +6314,13 @@ async function startServer() {
   };
   registerKernelSettingsRoutes('amneziawg');
 
-  api.get('/configs', requireAuth, async (_req: Request, res: Response) => {
+  api.get('/configs', requireAuth, async (req: Request, res: Response) => {
     await expireOverdueConfigs();
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
     res.json({
-      configs: appData.configs.map(toAdminConfig),
+      configs: appData.configs
+        .filter((c) => matchesSearch(q, [c.remark, c.protocol, c.port, c.userGroup, c.externalRef, ...(c.tags || [])]))
+        .map(toAdminConfig),
       serverIp: cachedServerIp,
       publicHost: appData.publicHost,
       panelPort: appData.panelPort,
@@ -6410,7 +6525,9 @@ async function startServer() {
       ...tpl,
       obfsPassword: undefined,
       hasObfsPassword: Boolean(tpl.obfsPassword),
-      transport: inboundTransportOf(tpl.protocol),
+      transport: tpl.transport && tpl.transport !== 'tcp'
+        ? tpl.transport : inboundTransportOf(tpl.protocol),
+      capability: NEW_PROTOCOL_CAPABILITIES[tpl.protocol] || null,
       protocolLabel: protocolLabel(tpl.protocol),
       outboundName: outboundDef ? outboundDef.name : tpl.outboundId,
       outboundType: outboundDef ? outboundDef.type : 'direct',
@@ -6430,7 +6547,10 @@ async function startServer() {
   ): { ok: true; value: StoredInbound } | { ok: false; status: number; error: string; field: string } {
     const bad = (error: string, field: string, status = 400): { ok: false; status: number; error: string; field: string } => ({ ok: false, status, error, field });
     const protocol = body.protocol !== undefined ? body.protocol : existing?.protocol;
-    if (!ALL_CONFIG_PROTOCOLS.includes(protocol)) return bad('protocol must be a known protocol', 'protocol');
+    if (![...ALL_CONFIG_PROTOCOLS, 'mtproto', 'http', 'socks', 'dokodemo', 'tun'].includes(protocol)) return bad('protocol must be a known protocol', 'protocol');
+    if (body.transport !== undefined && body.transport !== 'tcp' && !transportAppliesTo(protocol)) {
+      return bad('mKCP/HTTPUpgrade/XHTTP transports apply to VLESS, VMess and Trojan only', 'transport');
+    }
     const members = existing ? inboundTemplateMembers(appData.configs, existing.id) : [];
     if (existing && protocol !== existing.protocol && members.length > 0) {
       return bad('Protocol cannot change while users are attached to this inbound; detach them first', 'protocol', 409);
@@ -6498,6 +6618,21 @@ async function startServer() {
         tuicCongestion: protocol === 'tuic'
           ? normalizeTuicCongestion(body.tuicCongestion !== undefined ? body.tuicCongestion : existing?.tuicCongestion)
           : undefined,
+        ...(transportAppliesTo(protocol)
+          ? normalizeTransportSettings({ ...existing, ...body })
+          : {}),
+        fallbacks: body.fallbacks !== undefined
+          ? (normalizeFallbacks(body.fallbacks).length ? normalizeFallbacks(body.fallbacks) : undefined)
+          : existing?.fallbacks,
+        dokodemoAddress: protocol === 'dokodemo'
+          ? (typeof body.dokodemoAddress === 'string' && body.dokodemoAddress.trim() ? body.dokodemoAddress.trim() : existing?.dokodemoAddress || '127.0.0.1')
+          : undefined,
+        dokodemoPort: protocol === 'dokodemo'
+          ? (typeof body.dokodemoPort === 'number' && body.dokodemoPort >= 1 && body.dokodemoPort <= 65535 ? body.dokodemoPort : existing?.dokodemoPort || 443)
+          : undefined,
+        dokodemoNetwork: protocol === 'dokodemo'
+          ? (['tcp', 'udp', 'tcp,udp'].includes(String(body.dokodemoNetwork)) ? String(body.dokodemoNetwork) : existing?.dokodemoNetwork || 'tcp,udp')
+          : undefined,
         isDefault: body.isDefault !== undefined ? body.isDefault === true : existing?.isDefault ?? outboundId === DIRECT_OUTBOUND_ID,
         legacy: existing?.legacy,
         createdAt: existing?.createdAt || now,
@@ -6544,6 +6679,15 @@ async function startServer() {
         : undefined,
       hopIntervalSec: tpl.hopIntervalSec,
       tuicCongestion: tpl.tuicCongestion,
+      transport: tpl.transport, transportPath: tpl.transportPath,
+      transportHost: tpl.transportHost, mkcpHeaderType: tpl.mkcpHeaderType,
+      mkcpSeed: tpl.mkcpSeed, xhttpMode: tpl.xhttpMode,
+      fallbacks: tpl.fallbacks,
+      dokodemoAddress: tpl.dokodemoAddress, dokodemoPort: tpl.dokodemoPort,
+      dokodemoNetwork: tpl.dokodemoNetwork,
+      autoRenewDays: userBody.autoRenewDays,
+      autoRenewResetTraffic: userBody.autoRenewResetTraffic,
+      hwidLimit: userBody.hwidLimit,
     }, actorLabel);
     if (!result.config) return { error: String(result.payload?.error || 'create failed') };
     const cfg = result.config;
@@ -6815,9 +6959,15 @@ async function startServer() {
     res.status(result.status === 201 ? 200 : result.status).json(result.payload);
   });
   // --- Inbounds section API (1.2.35) ---------------------------------
-  api.get('/inbounds', requireAuth, (_req: Request, res: Response) => {
+  api.get('/inbounds', requireAuth, (req: Request, res: Response) => {
     const templates = ensureInboundTemplates();
-    res.json({ inbounds: templates.map((t) => inboundView(t, true)) });
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    res.json({
+      inbounds: templates
+        .filter((t) => matchesSearch(q, [t.name, t.protocol, t.port, t.sni,
+          ...inboundTemplateMembers(appData.configs, t.id).map((m) => m.remark)]))
+        .map((t) => inboundView(t, true)),
+    });
   });
   api.post('/inbounds', requireAuth, (req: Request, res: Response) => {
     ensureInboundTemplates();
@@ -6877,6 +7027,12 @@ async function startServer() {
           m.hopIntervalSec = next.hopIntervalSec;
         }
         if (normalizeProtocol(m.protocol) === 'tuic') m.tuicCongestion = next.tuicCongestion;
+        m.transport = next.transport; m.transportPath = next.transportPath;
+        m.transportHost = next.transportHost; m.mkcpHeaderType = next.mkcpHeaderType;
+        m.mkcpSeed = next.mkcpSeed; m.xhttpMode = next.xhttpMode;
+        m.fallbacks = next.fallbacks;
+        m.dokodemoAddress = next.dokodemoAddress; m.dokodemoPort = next.dokodemoPort;
+        m.dokodemoNetwork = next.dokodemoNetwork;
         if (moveSharedPort) {
           const oldPort = m.port;
           m.port = next.port;
@@ -7021,6 +7177,239 @@ async function startServer() {
     res.json({ success: true, config: toAdminConfig(cfg) });
   });
 
+
+  // --- Sanaei superset API (1.2.36) ----------------------------------
+  const sanaeiSettings = () => normalizeSanaeiSettings(appData.sanaei);
+  api.get('/sanaei/settings', requireAuth, (_req: Request, res: Response) => {
+    res.json(sanaeiSettingsView(appData.sanaei));
+  });
+  api.put('/sanaei/settings', requireAuth, (req: Request, res: Response) => {
+    appData.sanaei = normalizeSanaeiSettings(req.body || {}, sanaeiSettings());
+    addAudit(appData, 'sanaei.settings', `ipEnforcement=${appData.sanaei.ipEnforcement} nodes=${appData.sanaei.nodes.length} subTemplate=${appData.sanaei.subTemplate.enabled} bot=${appData.sanaei.bot.telegramEnabled || appData.sanaei.bot.discordEnabled}`);
+    saveData(appData);
+    res.json({ success: true, ...sanaeiSettingsView(appData.sanaei) });
+  });
+  api.get('/sanaei/capabilities', requireAuth, (_req: Request, res: Response) => {
+    res.json({ capabilities: NEW_PROTOCOL_CAPABILITIES, postgresImplemented: false });
+  });
+  api.get('/sanaei/geo', requireAuth, (req: Request, res: Response) => {
+    res.json({
+      source: 'Curated category names from the public v2fly domain-list-community / geoip lists (geosite.dat/geoip.dat shipped with Xray). The panel does not download or parse the .dat files.',
+      categories: searchGeoCategories(req.query.q, req.query.kind),
+    });
+  });
+  api.get('/outbounds/presets', requireAuth, (_req: Request, res: Response) => {
+    res.json({ presets: OUTBOUND_PRESETS });
+  });
+  api.post('/outbounds/presets/:id', requireAuth, async (req: Request, res: Response) => {
+    const preset = OUTBOUND_PRESETS.find((p) => p.id === req.params.id);
+    if (!preset) { res.status(404).json({ error: 'Preset not found' }); return; }
+    const current = normalizeOutboundSettings(appData.outboundSettings);
+    if (current.outbounds.some((o) => o.id === preset.id)) {
+      res.status(409).json({ error: 'Preset outbound already exists; edit its credentials in Outbounds' });
+      return;
+    }
+    const body = req.body || {};
+    const next = {
+      ...current,
+      outbounds: [...current.outbounds, {
+        id: preset.id, name: preset.name, type: preset.type, enabled: true,
+        host: typeof body.host === 'string' && body.host.trim() ? body.host.trim() : preset.host,
+        port: typeof body.port === 'number' ? body.port : preset.port,
+        username: typeof body.username === 'string' ? body.username : '',
+        password: typeof body.password === 'string' ? body.password : '',
+      }],
+    };
+    const validated = validateOutboundSettingsInput(next, current);
+    if (!validated.ok) { res.status(400).json({ error: validated.error, field: validated.field }); return; }
+    appData.outboundSettings = validated.value;
+    addAudit(appData, 'outbound.preset-create', `${preset.name} (${preset.provider}) placeholder created; credentials are write-only`);
+    saveData(appData);
+    await syncAllAnyTlsProcesses().catch(() => {});
+    res.status(201).json({ success: true, preset: preset.id, note: preset.note });
+  });
+  // Balancers live inside outboundSettings (routing rules target them
+  // via balancerId); this is a focused CRUD over that list.
+  api.get('/balancers', requireAuth, (_req: Request, res: Response) => {
+    res.json({ balancers: normalizeOutboundSettings(appData.outboundSettings).balancers || [] });
+  });
+  api.put('/balancers', requireAuth, async (req: Request, res: Response) => {
+    const current = normalizeOutboundSettings(appData.outboundSettings);
+    const validated = validateOutboundSettingsInput(
+      { ...current, balancers: Array.isArray(req.body?.balancers) ? req.body.balancers : [] }, current);
+    if (!validated.ok) { res.status(400).json({ error: validated.error, field: validated.field }); return; }
+    appData.outboundSettings = validated.value;
+    addAudit(appData, 'balancer.update', `${validated.value.balancers?.length || 0} balancer(s)`);
+    saveData(appData);
+    await syncAllAnyTlsProcesses().catch(() => {});
+    res.json({ success: true, balancers: validated.value.balancers || [] });
+  });
+  api.post('/sanaei/sub-template/preview', requireAuth, (req: Request, res: Response) => {
+    const html = typeof req.body?.html === 'string' ? req.body.html : sanaeiSettings().subTemplate.html;
+    res.json({
+      html: renderSubTemplate(html, {
+        remark: 'Sample user', status: 'active', usedGB: '12.50', limitGB: '100.00',
+        remainingGB: '87.50', percent: '12.5', daysRemaining: '24',
+        expireAt: new Date(Date.now() + 24 * 86400000).toISOString(),
+        host: effectiveHost(), protocols: 'anytls, vless', links: 'anytls://…', subUrl: '/sub/…',
+      }),
+    });
+  });
+  api.post('/sanaei/bot/test', requireAuth, async (req: Request, res: Response) => {
+    const bot = sanaeiSettings().bot;
+    const channel = req.body?.channel === 'discord' ? 'discord' : 'telegram';
+    const scrub = (msg: string) => [bot.telegramToken, bot.discordWebhookUrl]
+      .filter(Boolean).reduce((acc, secret) => acc.split(secret as string).join('******'), msg).slice(0, 300);
+    try {
+      if (channel === 'telegram') {
+        if (!bot.telegramToken) { res.status(400).json({ error: 'Telegram bot token is not set' }); return; }
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const r = await fetch(`https://api.telegram.org/bot${bot.telegramToken}/getMe`, { signal: ctrl.signal });
+          const data: any = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) throw new Error(`Telegram getMe failed (HTTP ${r.status})`);
+          let sent = false;
+          if (bot.telegramChatId) {
+            const r2 = await fetch(`https://api.telegram.org/bot${bot.telegramToken}/sendMessage`, {
+              method: 'POST', signal: ctrl.signal,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: bot.telegramChatId, text: 'TipUI panel bot test ✓' }),
+            });
+            sent = r2.ok;
+            if (!r2.ok) throw new Error(`Telegram sendMessage failed (HTTP ${r2.status}); check the chat id`);
+          }
+          addAudit(appData, 'sanaei.bot-test', `telegram ok sent=${sent}`);
+          res.json({ success: true, channel, botUsername: data.result?.username || null, sent });
+        } finally { clearTimeout(timer); }
+        return;
+      }
+      if (!bot.discordWebhookUrl) { res.status(400).json({ error: 'Discord webhook URL is not set' }); return; }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const r = await fetch(bot.discordWebhookUrl, {
+          method: 'POST', signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: 'TipUI panel bot test ✓' }),
+        });
+        if (!r.ok) throw new Error(`Discord webhook failed (HTTP ${r.status})`);
+        addAudit(appData, 'sanaei.bot-test', 'discord ok');
+        res.json({ success: true, channel, sent: true });
+      } finally { clearTimeout(timer); }
+    } catch (err: any) {
+      res.status(502).json({ error: scrub(String(err?.message || 'bot test failed')) });
+    }
+  });
+  // Nodes: address + write-only token; health/remote inbounds via the
+  // remote panel's token API (/api/v1/*). Copy creates a local template
+  // stub only — credentials/counters never move between panels.
+  const nodeFetch = async (node: { address: string; token?: string }, pathSuffix: string) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const r = await fetch(`${node.address.replace(/\/$/, '')}${pathSuffix}`, {
+        signal: ctrl.signal,
+        headers: node.token ? { Authorization: `Bearer ${node.token}` } : {},
+      });
+      const data: any = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    } finally { clearTimeout(timer); }
+  };
+  api.get('/nodes', requireAuth, (_req: Request, res: Response) => {
+    res.json({ nodes: sanaeiSettings().nodes.map(nodeView) });
+  });
+  api.post('/nodes', requireAuth, (req: Request, res: Response) => {
+    const body = req.body || {};
+    const address = normalizeNodeAddress(body.address);
+    if (!address) { res.status(400).json({ error: 'address must be an http(s) panel URL', field: 'address' }); return; }
+    const settings = sanaeiSettings();
+    const node = {
+      id: 'node-' + crypto.randomBytes(6).toString('hex'),
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : address,
+      address,
+      token: typeof body.token === 'string' && body.token.trim() ? body.token.trim() : undefined,
+      enabled: true, createdAt: new Date().toISOString(),
+      lastCheckAt: null, lastStatus: 'unknown' as const, lastError: null,
+      remoteVersion: null, remoteConfigCount: null,
+    };
+    settings.nodes = [...settings.nodes, node];
+    appData.sanaei = settings;
+    addAudit(appData, 'node.create', `${node.name} ${address} (token write-only)`);
+    saveData(appData);
+    res.status(201).json({ success: true, node: nodeView(node) });
+  });
+  api.delete('/nodes/:id', requireAuth, (req: Request, res: Response) => {
+    const settings = sanaeiSettings();
+    const before = settings.nodes.length;
+    settings.nodes = settings.nodes.filter((n) => n.id !== req.params.id);
+    if (settings.nodes.length === before) { res.status(404).json({ error: 'Node not found' }); return; }
+    appData.sanaei = settings;
+    addAudit(appData, 'node.delete', req.params.id);
+    saveData(appData);
+    res.json({ success: true });
+  });
+  api.post('/nodes/:id/ping', requireAuth, async (req: Request, res: Response) => {
+    const settings = sanaeiSettings();
+    const node = settings.nodes.find((n) => n.id === req.params.id);
+    if (!node) { res.status(404).json({ error: 'Node not found' }); return; }
+    const started = Date.now();
+    try {
+      const r = await nodeFetch(node, '/api/v1/status');
+      node.lastCheckAt = new Date().toISOString();
+      node.lastStatus = r.ok ? 'online' : 'offline';
+      node.lastError = r.ok ? null : `HTTP ${r.status}${node.token ? '' : ' (no token set)'}`;
+      node.remoteVersion = typeof r.data?.version === 'string' ? r.data.version : null;
+      node.remoteConfigCount = typeof r.data?.configs === 'number' ? r.data.configs
+        : typeof r.data?.stats?.configs === 'number' ? r.data.stats.configs : null;
+    } catch (err: any) {
+      node.lastCheckAt = new Date().toISOString();
+      node.lastStatus = 'offline';
+      node.lastError = String(err?.name === 'AbortError' ? 'timeout after 8s' : err?.message || 'unreachable').slice(0, 200);
+    }
+    appData.sanaei = settings;
+    saveData(appData);
+    res.json({ success: node.lastStatus === 'online', latencyMs: Date.now() - started, node: nodeView(node) });
+  });
+  api.get('/nodes/:id/inbounds', requireAuth, async (req: Request, res: Response) => {
+    const node = sanaeiSettings().nodes.find((n) => n.id === req.params.id);
+    if (!node) { res.status(404).json({ error: 'Node not found' }); return; }
+    if (!node.token) { res.status(400).json({ error: 'Node has no API token; add one to list remote inbounds' }); return; }
+    try {
+      const r = await nodeFetch(node, '/api/v1/configs');
+      if (!r.ok) { res.status(502).json({ error: `Remote panel returned HTTP ${r.status}` }); return; }
+      const configs = Array.isArray(r.data?.configs) ? r.data.configs : [];
+      res.json({
+        node: nodeView(node),
+        inbounds: configs.map((c: any) => ({
+          id: c.id, remark: c.remark, protocol: c.protocol, port: c.port, status: c.status,
+        })),
+        note: 'Remote configs via the node token API; copy creates a local template stub only.',
+      });
+    } catch (err: any) {
+      res.status(502).json({ error: String(err?.message || 'node unreachable').slice(0, 200) });
+    }
+  });
+  api.post('/nodes/:id/copy-inbound', requireAuth, async (req: Request, res: Response) => {
+    const node = sanaeiSettings().nodes.find((n) => n.id === req.params.id);
+    if (!node) { res.status(404).json({ error: 'Node not found' }); return; }
+    const protocol = normalizeProtocol(req.body?.protocol);
+    ensureInboundTemplates();
+    const tpl: StoredInbound = {
+      id: 'inb-' + crypto.randomBytes(6).toString('hex'),
+      name: `${String(req.body?.name || req.body?.remark || 'Node inbound').slice(0, 48)} (from ${node.name})`.slice(0, 64),
+      protocol, port: 0, enabled: true, outboundId: DIRECT_OUTBOUND_ID,
+      sni: defaultSniFor(protocol), sniList: [], insecure: true,
+      isDefault: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    appData.inbounds = [...(appData.inbounds || []), tpl];
+    addAudit(appData, 'node.copy-inbound', `${tpl.name} ${protocol} stub from ${node.name} (no credentials copied)`);
+    saveData(appData);
+    res.status(201).json({
+      success: true, inbound: inboundView(tpl, true),
+      note: 'Local template stub only: port auto, fresh credentials for new members; nothing was copied from the node.',
+    });
+  });
 
   // -------------------------------------------------- Plans + CSV (1.2.14)
   // Saved plans applied to a user profile or a whole user group with a
@@ -7925,7 +8314,7 @@ async function startServer() {
     const existingProtocols = new Set(groupMembers(appData.configs, base).filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)));
     const other: ConfigProtocol = (['anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'amneziawg'] as ConfigProtocol[]).find((x) => !existingProtocols.has(x)) || 'vless';
     const protocol: ConfigProtocol =
-      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg'].includes(body.protocol) ? body.protocol : other;
+      ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg', 'mtproto', 'http', 'socks', 'dokodemo', 'tun'].includes(body.protocol) ? body.protocol : other;
     if (existingProtocols.has(protocol)) {
       res.status(409).json({ error: `This user already has ${protocol} in the profile`, field: 'protocol' });
       return;
@@ -8285,7 +8674,7 @@ async function startServer() {
     }
     let wantedProtocols: ConfigProtocol[] | null = null;
     if (body.protocols !== undefined) {
-      if (!Array.isArray(body.protocols) || body.protocols.length < 1 || body.protocols.some((p: unknown) => !ALL_CONFIG_PROTOCOLS.includes(p as ConfigProtocol))) {
+      if (!Array.isArray(body.protocols) || body.protocols.length < 1 || body.protocols.some((p: unknown) => ![...ALL_CONFIG_PROTOCOLS, 'mtproto', 'http', 'socks', 'dokodemo', 'tun'].includes(p as ConfigProtocol))) {
         bad('protocols must be a non-empty array of known protocols', 'protocols'); return;
       }
       wantedProtocols = [...new Set(body.protocols)] as ConfigProtocol[];
@@ -8414,6 +8803,14 @@ async function startServer() {
         if (body.trafficLimitGB !== undefined) m.trafficLimitGB = body.trafficLimitGB;
         if (body.deviceLimit !== undefined) m.deviceLimit = body.deviceLimit || undefined;
         if (body.ipLimit !== undefined) m.ipLimit = body.ipLimit || undefined;
+        if (body.autoRenewDays !== undefined && Number.isInteger(body.autoRenewDays) && body.autoRenewDays >= 0 && body.autoRenewDays <= 3650) {
+          m.autoRenewDays = body.autoRenewDays || undefined;
+          m.autoRenewResetTraffic = body.autoRenewDays ? body.autoRenewResetTraffic !== false : undefined;
+        }
+        if (body.hwidLimit !== undefined && Number.isInteger(body.hwidLimit) && body.hwidLimit >= 0 && body.hwidLimit <= 100) {
+          m.hwidLimit = body.hwidLimit || undefined;
+        }
+        if (body.enabled === true) { m.ipBlocked = undefined; m.ipBlockedReason = undefined; }
         if (body.userGroup !== undefined) m.userGroup = body.userGroup.trim() || undefined;
         if (body.notes !== undefined) m.notes = body.notes;
         if (body.tags !== undefined) m.tags = body.tags.map((x: string) => x.trim()).filter(Boolean);
@@ -8651,6 +9048,24 @@ async function startServer() {
     cfg.extraHosts = v.extraHosts.length ? v.extraHosts : undefined;
     cfg.outboundId = v.outboundId;
     cfg.deviceLimit = v.deviceLimit || undefined;
+    cfg.transport = v.transport !== 'tcp' ? v.transport : undefined;
+    cfg.transportPath = v.transport === 'httpupgrade' || v.transport === 'xhttp'
+      ? v.transportPath || cfg.transportPath || '/tip-' + crypto.randomBytes(6).toString('hex') : v.transportPath;
+    cfg.transportHost = v.transportHost;
+    cfg.mkcpHeaderType = v.mkcpHeaderType;
+    cfg.mkcpSeed = v.transport === 'mkcp' ? v.mkcpSeed || cfg.mkcpSeed || crypto.randomBytes(12).toString('base64url') : v.mkcpSeed;
+    cfg.xhttpMode = v.xhttpMode;
+    cfg.fallbacks = v.fallbacks.length ? v.fallbacks : undefined;
+    cfg.dokodemoAddress = v.dokodemoAddress;
+    cfg.dokodemoPort = v.dokodemoPort;
+    cfg.dokodemoNetwork = v.dokodemoNetwork;
+    cfg.autoRenewDays = v.autoRenewDays || undefined;
+    cfg.autoRenewResetTraffic = v.autoRenewDays ? v.autoRenewResetTraffic : undefined;
+    cfg.hwidLimit = v.hwidLimit || undefined;
+    if ((v.protocol === 'http' || v.protocol === 'socks' || v.protocol === 'mtproto') && !cfg.inboundUsername) {
+      cfg.inboundUsername = inboundUsernameOf(cfg);
+    }
+    if (v.protocol === 'mtproto' && !isValidMtprotoSecret(cfg.password)) cfg.password = generateMtprotoSecret();
     cfg.externalSubs = v.externalSubs.length
       ? v.externalSubs.map((s) => {
           const existing = (cfg.externalSubs || []).find((x) => x.url === s.url);
@@ -9063,8 +9478,19 @@ async function startServer() {
     }
 
     // Device-limit signal (1.2.14): the IP fetching this user's
-    // subscription. Warning-only; never blocks the fetch.
+    // subscription. Warning-only unless hard enforcement is on (1.2.36).
     noteSeenIp(cfg, ip, 'subscription');
+    // 1.2.36 device HWID (clients that send x-hwid): recorded capped,
+    // used only by the opt-in enforcement decision above.
+    const hwid = String(req.headers['x-hwid'] || '').trim().slice(0, 128);
+    if (hwid && /^[A-Za-z0-9._-]+$/.test(hwid)) {
+      let hwidChanged = false;
+      for (const m of groupMembers(appData.configs, cfg)) {
+        const list = m.seenHwids || [];
+        if (!list.includes(hwid)) { m.seenHwids = [...list, hwid].slice(-50); hwidChanged = true; }
+      }
+      if (hwidChanged) { try { saveData(appData); } catch {} noteSeenIp(cfg, ip, 'subscription'); }
+    }
     const host = effectiveHost();
     // 1.1.1 group subscription: every protocol of this user side by side.
     // Only active, unexpired members are emitted to clients; the summary
@@ -9159,6 +9585,12 @@ async function startServer() {
       kernelEndpointHost:
         cachedServerIp && cachedServerIp !== '127.0.0.1' ? cachedServerIp : undefined,
       certDomain: tls ? tls.certDomain : undefined,
+      transport: primary.transport, transportPath: primary.transportPath,
+      transportHost: primary.transportHost, mkcpHeaderType: primary.mkcpHeaderType,
+      mkcpSeed: primary.mkcpSeed, xhttpMode: primary.xhttpMode,
+      proxyUsername: inboundUsernameOf(m),
+      dokodemoAddress: primary.dokodemoAddress, dokodemoPort: primary.dokodemoPort,
+      dokodemoNetwork: primary.dokodemoNetwork,
       };
     };
     // External subscriptions of the whole profile, refreshed when
@@ -9212,7 +9644,7 @@ async function startServer() {
       res.send(generateAmneziaWgClientConfig(kernelParams));
       return;
     }
-    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'direct'].includes(format)) {
+    if (['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'mtproto', 'http', 'socks', 'dokodemo', 'tun', 'direct'].includes(format)) {
       setSubHeaders();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       const wanted =
@@ -9242,9 +9674,37 @@ async function startServer() {
       res.send(generateClashMulti(paramsList, { extraOutbounds: externalOutbounds }));
       return;
     }
+    if (format === 'html' || format === 'page') {
+      const sanaei = normalizeSanaeiSettings(appData.sanaei);
+      if (!sanaei.subTemplate.enabled || !sanaei.subTemplate.html.trim()) {
+        res.status(404).json({ error: 'Custom subscription template is not enabled' });
+        return;
+      }
+      const summary2 = groupSummary;
+      const gb = (bytes: number | null) => bytes === null ? '∞' : (bytes / 1024 ** 3).toFixed(2);
+      const html = renderSubTemplate(sanaei.subTemplate.html, {
+        remark: cfg.remark,
+        status: summary2.status,
+        usedGB: gb(summary2.trafficUsedBytes),
+        limitGB: gb(summary2.trafficLimitBytes),
+        remainingGB: gb(summary2.trafficRemainingBytes),
+        percent: summary2.trafficPercent === null ? '' : summary2.trafficPercent.toFixed(1),
+        daysRemaining: summary2.daysRemaining === null ? '∞' : String(summary2.daysRemaining),
+        expireAt: (members.map((m) => m.expireAt).filter(Boolean) as string[]).sort()[0] || '',
+        host,
+        protocols: [...new Set(members.map((m) => normalizeProtocol(m.protocol)))].join(', '),
+        links: paramsList.flatMap((x) => directLinksFor(x)).join('\n'),
+        subUrl: `${req.protocol}://${req.get('host')}/sub/${cfg.subToken}`,
+      });
+      setSubHeaders();
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:");
+      res.send(html);
+      return;
+    }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'anytls', 'hysteria2', 'tuic', 'ssh', 'vless', 'amneziawg', 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'html', 'direct', a protocol name, 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }

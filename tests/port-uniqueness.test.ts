@@ -12,8 +12,8 @@ import { PANEL_VERSION, allocateShadowTlsInnerPort, planPortCollisionRepair } fr
 
 const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 
-test('version is 1.2.35', () => {
-  assert.equal(PANEL_VERSION, '1.2.35');
+test('version is 1.2.36', () => {
+  assert.equal(PANEL_VERSION, '1.2.36');
 });
 
 test('repair moves TCP colliders out of UDP hop range, keeps hy2/tuic', () => {

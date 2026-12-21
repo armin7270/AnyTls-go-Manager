@@ -13,6 +13,28 @@ Panel fork: [armin7270/AnyTls-go-Manager](https://github.com/armin7270/AnyTls-go
 
 ---
 
+## برابری با سنایی + PWA (1.2.36) — Sanaei parity + PWA
+
+طبق قانون ابرمجموعه‌بودن، TipUI از 1.2.36 امکانات باقی‌مانده سنایی (3x-ui) را هم دارد، با طراحی پریمیوم تأییدشده (روشن/تیره، نور و هایلایت نورانی) و ریسپانسیو برای گوشی، تبلت، اندروید TV و دسکتاپ:
+
+- اینباندهای تازه: **MTProto**، **HTTP/SOCKS**، **Dokodemo-door** و **TUN** (کنار همه پروتکل‌های قبلی و بخش «اینباندها»ی 1.2.35)
+- ترنسپورت‌های تازه: **mKCP**، **HTTPUpgrade** و **XHTTP**
+- **فالبک تک‌پورت**، **لودبالانسر**، **قالب سفارشی اشتراک** و **ربات مدیریت پنل**
+- **PWA قابل‌نصب**: از منوی مرورگر گوشی «افزودن به صفحه اصلی»/Install app را بزنید (معمولاً HTTPS لازم است). سرویس‌ورکر فقط پوسته ثابت برنامه را کش می‌کند؛ `/api` و `/sub` هرگز کش نمی‌شوند.
+- چندسرور/نود طبق تصمیم آرمین آرشیو است؛ نام و لینک برند نسخه اصلی در پنل نیست.
+- راهنمای کامل فارسی: [docs/SANAEI-1236-FA.md](docs/SANAEI-1236-FA.md)
+
+Under the superset rule, TipUI 1.2.36 also carries the remaining Sanaei (3x-ui) features, in the approved premium design (light/dark, luminous highlights), responsive across phone, tablet, Android TV and desktop:
+
+- New inbounds: **MTProto**, **HTTP/SOCKS**, **Dokodemo-door** and **TUN** (beside every earlier protocol and the 1.2.35 Inbounds section)
+- New transports: **mKCP**, **HTTPUpgrade** and **XHTTP**
+- **One-port fallback**, **load balancer**, **custom subscription template** and **panel management bot**
+- **Installable PWA**: use "Add to Home screen" / Install app in the phone browser (HTTPS normally required). The service worker caches only the static app shell; `/api` and `/sub` are never cached.
+- Multi-server/nodes stay archived per Armin's decision; no upstream brand name or link ships in the panel.
+- Full Persian guide: [docs/SANAEI-1236-FA.md](docs/SANAEI-1236-FA.md)
+
+> وضعیت صادقانه: 1.2.36 محلی ساخته و تست شده؛ نصب روی سرور و تست واقعی گوشی/شبکه ایران مانده است. / Honest status: 1.2.36 is built and locally tested; server install and real phone/Iran-network testing are still pending.
+
 ## Location rotation + All protocols (1.2.22)
 
 Create a user with **All** to build every protocol at once, and keep **location rotation** on so each location-capable protocol also gets a Tor/Psiphon twin beside its direct entry (e.g. `Trojan · Direct` + `Trojan · Tor DE`) in the same subscription.

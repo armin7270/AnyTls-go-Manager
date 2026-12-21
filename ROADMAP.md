@@ -15,6 +15,31 @@ server/phone test) · 🌱 آینده (future)
 
 ---
 
+## 🌿 شاخه سنایی 1.2.36 — Sanaei parity branch (1.2.36)
+
+برابری کامل با سنایی (3x-ui) طبق قانون ابرمجموعه‌بودن + طراحی پریمیوم
+ریسپانسیو تأییدشده (گوشی/تبلت/اندروید TV/دسکتاپ، روشن/تیره) + PWA
+قابل‌نصب. اینباندهای MTProto و HTTP/SOCKS و Dokodemo-door و TUN،
+ترنسپورت‌های mKCP و HTTPUpgrade و XHTTP، فالبک تک‌پورت، لودبالانسر،
+قالب سفارشی اشتراک و ربات مدیریت پنل. چندسرور/نود طبق تصمیم آرمین
+آرشیو می‌ماند و نام/لینک برند نسخه اصلی برنمی‌گردد. راهنما:
+[docs/SANAEI-1236-FA.md](docs/SANAEI-1236-FA.md).
+
+Full Sanaei (3x-ui) parity under the superset rule + the approved
+premium responsive design (phone/tablet/Android TV/desktop,
+light/dark) + installable PWA: MTProto, HTTP/SOCKS, Dokodemo-door
+and TUN inbounds, mKCP/HTTPUpgrade/XHTTP transports, one-port
+fallback, load balancer, custom subscription template and panel
+management bot. Multi-server/nodes stay archived per Armin's
+decision; no upstream brand name/link returns.
+
+- وضعیت: 🔄 ساخته و محلی تست‌شده؛ ⏳ نصب روی سرور و تست واقعی
+  گوشی/شبکه ایران آرمین مانده است.
+- دروازه عبور: روی سرور واقعی نصب شود، ظاهر هر چهار صفحه با
+  پیش‌نمایش تأییدشده یکی باشد، PWA روی گوشی نصب شود و هر
+  پروتکل/ترنسپورت تازه با ترافیک واقعی (تلگرام/مرورگر) ثابت شود؛
+  تا آن موقع حل‌شده قطعی نیست.
+
 ## 🌳 تنه — هسته پایدار / Trunk — stable core
 
 نصب/آپدیت امن روی همان سرور، مدیریت پروسس anytls، داده اتمیک و بکاپ،

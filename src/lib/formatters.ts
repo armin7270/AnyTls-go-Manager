@@ -226,6 +226,15 @@ export function generateAnyTlsLink(config: AnyTlsConfig, host: string): string {
     const authorityPort = hopping ? `${config.port}-${config.portRangeEnd}` : String(config.port);
     return `hysteria2://${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${authorityPort}/${qs ? `?${qs}` : ''}#${encodeURIComponent(config.remark)}`;
   }
+  if (config.protocol === 'mtproto') {
+    const secret = config.mtprotoSecret || (config.clientPassword || config.password);
+    return `https://t.me/proxy?server=${encodeURIComponent(cleanHost)}&port=${config.port}&secret=${encodeURIComponent(secret)}`;
+  }
+  if (config.protocol === 'http' || config.protocol === 'socks') {
+    const scheme = config.protocol === 'http' ? 'http' : 'socks5';
+    return `${scheme}://${encodeURIComponent(config.remark)}:${encodeURIComponent((config.clientPassword || config.password))}@${cleanHost}:${config.port}#${encodeURIComponent(config.remark)}`;
+  }
+  if (config.protocol === 'dokodemo' || config.protocol === 'tun') return '';
   if (config.protocol === 'shadowtls') {
     const q = new URLSearchParams({ version: '3', sni: effectiveSni(config.sni), inner_method: 'chacha20-ietf-poly1305' });
     if (config.shadowtlsInnerKey) q.set('inner_key', config.shadowtlsInnerKey);
@@ -678,7 +687,7 @@ export function formatDate(isoDate: string | null, lang: Lang): string {
   if (!isoDate) return '—';
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) return isoDate;
-  return new Intl.DateTimeFormat(lang === 'fa' ? 'fa-IR' : 'en-US', {
+  return new Intl.DateTimeFormat(lang === 'fa' ? 'fa-IR' : lang === 'ar' ? 'ar-EG' : lang, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -688,7 +697,7 @@ export function formatDate(isoDate: string | null, lang: Lang): string {
 }
 
 export function formatNumber(value: number, lang: Lang): string {
-  return new Intl.NumberFormat(lang === 'fa' ? 'fa-IR' : 'en-US').format(value);
+  return new Intl.NumberFormat(lang === 'fa' ? 'fa-IR' : lang === 'ar' ? 'ar-EG' : lang).format(value);
 }
 
 export function formatUptime(totalSeconds: number): string {

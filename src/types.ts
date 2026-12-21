@@ -2,7 +2,52 @@
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 export type ProcessStatus = 'running' | 'stopped' | 'failed' | 'disabled';
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg' | 'mtproto' | 'http' | 'socks' | 'dokodemo' | 'tun';
+/** Xray stream transports (1.2.36, Sanaei parity). */
+export type TransportType = 'tcp' | 'ws' | 'grpc' | 'mkcp' | 'httpupgrade' | 'xhttp' | 'quic' | 'h2';
+export type BalancerStrategy = 'load' | 'fallback' | 'leastPing' | 'leastLoad' | 'random' | 'roundRobin';
+export interface BalancerEntry {
+  id: string;
+  name: string;
+  strategy: BalancerStrategy;
+  /** Outbound ids, in priority order for fallback. */
+  outboundIds: string[];
+  enabled?: boolean;
+  probeUrl?: string;
+  probeIntervalSec?: number;
+}
+export interface NodeView {
+  id: string;
+  name: string;
+  address: string;
+  enabled?: boolean;
+  status?: 'online' | 'offline' | 'unknown' | string;
+  healthy?: boolean;
+  latencyMs?: number | null;
+  version?: string;
+  userCount?: number;
+  inboundCount?: number;
+  lastCheckAt?: string | null;
+  error?: string | null;
+  createdAt?: string;
+}
+export interface SubscriptionTemplateView {
+  template: string;
+  variables?: string[];
+  updatedAt?: string | null;
+}
+export interface BotSettingsView {
+  telegram: { enabled: boolean; hasToken: boolean; chatId?: string; adminIds?: string };
+  discord: { enabled: boolean; hasToken: boolean; channelId?: string; hasWebhook?: boolean };
+}
+export interface PwaSettingsView {
+  enabled: boolean;
+  name?: string;
+  shortName?: string;
+  themeColor?: string;
+  language?: string;
+}
+export interface GeoCatalogEntry { kind: 'geosite' | 'geoip'; name: string; label?: string }
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 /** TLS center (1.2.0) certificate source for Hysteria2/Trojan. */
 export type TlsSource = 'auto' | 'panel' | 'self-signed';
@@ -105,6 +150,8 @@ export interface RoutingRule {
   ips: string[];
   protocols: RoutingProtocol[];
   network: 'any' | 'tcp' | 'udp';
+  /** 1.2.36: route via a balancer instead of a single outbound. */
+  balancerId?: string;
 }
 
 export interface OutboundEngineSupport {
@@ -132,6 +179,7 @@ export interface OutboundView {
   hasPsiphonBaseConfig: boolean;
   binaries: { tor: boolean; psiphon: boolean };
   runtime: Record<string, OutboundRuntimeStatus>;
+  balancers?: BalancerEntry[];
   warnings: string[];
   restarted?: number;
   tested?: string;
@@ -144,6 +192,7 @@ export interface OutboundSettingsPayload {
   rules: RoutingRule[];
   /** Write-only Psiphon base config; empty keeps, null clears. */
   psiphonBaseConfig?: string | null;
+  balancers?: BalancerEntry[];
 }
 
 // Token API (1.2.6). The raw token is returned once at creation; list
@@ -248,6 +297,25 @@ export interface AnyTlsConfig {
   overIpLimit?: boolean;
   deviceWindowHours?: number;
   overDeviceLimit?: boolean;
+  /** 1.2.36 Sanaei parity (all optional/tolerant). */
+  transport?: TransportType | string;
+  transportPath?: string;
+  transportHost?: string;
+  autoRenew?: boolean;
+  autoRenewDays?: number;
+  autoRenewTrafficGB?: number;
+  hardIpLimit?: boolean;
+  hardDeviceLimit?: boolean;
+  mtprotoSecret?: string;
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: 'tcp' | 'udp' | 'tcp,udp';
+  tunAddress?: string;
+  tunMtu?: number;
+  fallbackDest?: string;
+  fallbackPort?: number;
+  fallbackAlpn?: string;
+  fallbackPath?: string;
 }
 
 // Security (1.2.14): TOTP secret never appears in these views.
@@ -480,6 +548,19 @@ export interface InboundView {
   trafficUsedBytes: number;
   status: 'running' | 'stopped' | 'disabled' | 'no-users';
   clients?: InboundClientView[];
+  transportType?: TransportType | string;
+  transportPath?: string;
+  transportHost?: string;
+  fallbackDest?: string;
+  fallbackPort?: number;
+  fallbackAlpn?: string;
+  fallbackPath?: string;
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
+  tunAddress?: string;
+  tunMtu?: number;
+  hasMtprotoSecret?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -537,6 +618,23 @@ export interface ConfigPayload {
   deviceLimit?: number;
   inboundIds?: string[];
   ipLimit?: number;
+  transport?: TransportType | string;
+  transportPath?: string;
+  transportHost?: string;
+  autoRenew?: boolean;
+  autoRenewDays?: number;
+  autoRenewTrafficGB?: number;
+  hardIpLimit?: boolean;
+  hardDeviceLimit?: boolean;
+  fallbackDest?: string;
+  fallbackPort?: number;
+  fallbackAlpn?: string;
+  fallbackPath?: string;
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
+  tunAddress?: string;
+  tunMtu?: number;
 }
 
 export interface ToggleResponse {

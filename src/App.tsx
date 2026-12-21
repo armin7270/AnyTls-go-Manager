@@ -28,9 +28,11 @@ import {
   EyeOff,
   FileDown,
   Gauge,
+  Globe,
   History,
   Infinity as InfinityIcon,
   KeyRound,
+  Languages,
   LayoutGrid,
   Link2,
   List,
@@ -48,7 +50,9 @@ import {
   RefreshCw,
   RotateCcw,
   Route,
+  Scale,
   ScrollText,
+  Send,
   Search,
   Server,
   Settings,
@@ -96,6 +100,10 @@ import type {
   PlanApplyChange,
   CsvImportResponse,
   InboundView,
+  BalancerEntry,
+  BalancerStrategy,
+  NodeView,
+  TransportType,
 } from './types';
 import { api, ApiError, getStoredToken, getStoredUsername } from './lib/api';
 import {
@@ -124,7 +132,7 @@ import {
   DEFAULT_REALITY_SNI,
   effectiveSni,
 } from './lib/formatters';
-import { makeT, type Lang, type TFunction } from './lib/i18n';
+import { LANGS, langDir, makeT, type Lang, type TFunction } from './lib/i18n';
 import { ALL_PROTOCOLS, filterProfiles, groupProfiles, protocolOf, sortProfiles, type Profile } from './lib/profiles';
 
 /* ------------------------------------------------------------------ */
@@ -158,7 +166,8 @@ function useUi(): UiContextValue {
 }
 
 function initialLang(): Lang {
-  return localStorage.getItem('anytls_lang') === 'en' ? 'en' : 'fa';
+  const stored = localStorage.getItem('anytls_lang');
+  return LANGS.some((l) => l.code === stored) ? (stored as Lang) : 'fa';
 }
 function initialTheme(): Theme {
   return localStorage.getItem('anytls_theme') === 'light' ? 'light' : 'dark';
@@ -173,7 +182,7 @@ function UiProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const el = document.documentElement;
     el.lang = lang;
-    el.dir = lang === 'fa' ? 'rtl' : 'ltr';
+    el.dir = langDir(lang);
     el.dataset.theme = theme;
     localStorage.setItem('anytls_lang', lang);
     localStorage.setItem('anytls_theme', theme);
@@ -298,8 +307,8 @@ function BrandLockup({ version }: { version?: string }) {
         <span className="wordmark block truncate" dir="ltr" style={{ textAlign: 'start' }} aria-label="TipsTopNetwork">
           T<span className="wm-i">ı</span>psTop<span className="wm-network">Network</span>
         </span>
-        <span className="block text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-          {t('appTitle')}
+        <span className="brand-sub block mt-0.5">
+          TIPUI PANEL
           {version ? (
             <>
               {' · '}
@@ -314,24 +323,59 @@ function BrandLockup({ version }: { version?: string }) {
 }
 
 function LangThemeButtons() {
-  const { lang, setLang, theme, toggleTheme } = useUi();
+  const { lang, setLang, theme, toggleTheme, t } = useUi();
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [open]);
+  const current = LANGS.find((l) => l.code === lang) ?? LANGS[0];
   return (
-    <div className="flex items-center gap-2">
+    <div className="rounds">
+      <div className="relative" ref={ref}>
+        <button
+          type="button"
+          className="orb"
+          onClick={() => setOpen((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label={t('language')}
+        >
+          {current.short}
+          <small>{current.label}</small>
+        </button>
+        {open && (
+          <div className="menu-panel lang-menu" role="menu">
+            {LANGS.map((l) => (
+              <button
+                key={l.code}
+                type="button"
+                role="menuitemradio"
+                aria-checked={l.code === lang}
+                className="menu-item"
+                onClick={() => { setLang(l.code); setOpen(false); }}
+              >
+                <span className="lang-short">{l.short}</span>
+                {l.label}
+                {l.code === lang && <Check size={15} style={{ marginInlineStart: 'auto', color: 'var(--connected)' }} />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       <button
         type="button"
-        className="icon-btn round-toggle"
-        onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}
-        aria-label={lang === 'fa' ? 'Switch to English' : 'تغییر به فارسی'}
-      >
-        {lang === 'fa' ? 'EN' : 'فا'}
-      </button>
-      <button
-        type="button"
-        className="icon-btn round-toggle"
+        className="orb"
         onClick={toggleTheme}
-        aria-label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+        aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}
       >
-        {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+        {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
+        <small>{theme === 'dark' ? t('themeLight') : t('themeDark')}</small>
       </button>
     </div>
   );
@@ -1497,6 +1541,12 @@ function ConfigFormModal({
   const [expireFirstUse, setExpireFirstUse] = useState(Boolean(editing?.expireOnFirstUse));
   const [trafficResetDays, setTrafficResetDays] = useState(String(editing?.trafficResetDays ?? 0));
   const [deviceLimit, setDeviceLimit] = useState(String(editing?.deviceLimit ?? 0));
+  const [ipLimit, setIpLimit] = useState(String(editing?.ipLimit ?? 0));
+  const [autoRenew, setAutoRenew] = useState(Boolean(editing?.autoRenew));
+  const [autoRenewDays, setAutoRenewDays] = useState(String(editing?.autoRenewDays ?? 30));
+  const [autoRenewTraffic, setAutoRenewTraffic] = useState(String(editing?.autoRenewTrafficGB ?? 0));
+  const [hardIpLimit, setHardIpLimit] = useState(Boolean(editing?.hardIpLimit));
+  const [hardDeviceLimit, setHardDeviceLimit] = useState(Boolean(editing?.hardDeviceLimit));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1617,6 +1667,12 @@ function ConfigFormModal({
       expireOnFirstUse: expireFirstUse,
       trafficResetDays: Math.max(0, Math.floor(Number(trafficResetDays) || 0)),
       deviceLimit: Math.max(0, Math.min(100, Math.floor(Number(deviceLimit) || 0))),
+      ipLimit: Math.max(0, Math.floor(Number(ipLimit) || 0)),
+      autoRenew,
+      autoRenewDays: Math.max(0, Math.floor(Number(autoRenewDays) || 0)),
+      autoRenewTrafficGB: Math.max(0, Number(autoRenewTraffic) || 0),
+      hardIpLimit,
+      hardDeviceLimit,
       confirmProtocolChange: converting ? confirmConvert : undefined,
       obfsEnabled: protocol === 'hysteria2' ? obfsEnabled : undefined,
       obfsPassword: protocol === 'hysteria2' && obfsEnabled ? obfsPassword : undefined,
@@ -1879,6 +1935,24 @@ function ConfigFormModal({
             <input type="checkbox" checked={expireFirstUse} onChange={(e) => setExpireFirstUse(e.target.checked)} style={{ width: '1.05rem', height: '1.05rem', accentColor: 'var(--accent)' }} />
             <span className="text-sm font-semibold">{t('fieldExpireFirstUse')}</span>
           </label>
+          <Field label={t('fieldIpLimit')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={ipLimit} onChange={(e) => setIpLimit(e.target.value)} />
+          </Field>
+        </div>
+        <div className="inner-card flex flex-col gap-2">
+          <Switch checked={autoRenew} onChange={setAutoRenew} label={t('autoRenew')} />
+          {autoRenew && (
+            <div className="form-grid">
+              <Field label={t('autoRenewDays')}>
+                <input className="input mono" dir="ltr" inputMode="numeric" value={autoRenewDays} onChange={(e) => setAutoRenewDays(e.target.value)} />
+              </Field>
+              <Field label={t('autoRenewTraffic')}>
+                <input className="input mono" dir="ltr" inputMode="decimal" value={autoRenewTraffic} onChange={(e) => setAutoRenewTraffic(e.target.value)} />
+              </Field>
+            </div>
+          )}
+          <Switch checked={hardIpLimit} onChange={setHardIpLimit} label={t('hardIpLimit')} />
+          <Switch checked={hardDeviceLimit} onChange={setHardDeviceLimit} label={t('hardDeviceLimit')} />
         </div>
 
         {protocol === 'hysteria2' && (
@@ -4280,7 +4354,7 @@ function StatCard({
   return (
     <div className="card card-hover p-5 min-w-0">
       <div className="flex items-center gap-2 text-xs font-bold mb-2" style={{ color: 'var(--muted)' }}>
-        <span style={{ color: 'var(--accent)' }}>{icon}</span>
+        <span className="icon-well stat-ic">{icon}</span>
         {label}
       </div>
       {children}
@@ -4581,6 +4655,11 @@ const PROTOCOL_LABEL: Record<ConfigProtocol, string> = {
   ssh: 'SSH',
   hysteria2: 'Hysteria2',
   amneziawg: 'AmneziaWG',
+  mtproto: 'MTProto',
+  http: 'HTTP Proxy',
+  socks: 'SOCKS-Mixed',
+  dokodemo: 'Dokodemo-Door',
+  tun: 'TUN',
 };
 
 function protocolDetail(config: AnyTlsConfig): string {
@@ -4596,6 +4675,12 @@ function protocolDetail(config: AnyTlsConfig): string {
   if (config.protocol === 'tuic') return `UDP/QUIC · h3 · ${config.tuicCongestion || 'bbr'}${config.sni ? ` · ${config.sni}` : ''}`;
   if (config.protocol === 'shadowtls') return `TCP · v3 · ${config.sni || 'www.microsoft.com'}`;
   if (config.protocol === 'amneziawg') return `UDP · tipawg0${config.awgAddress ? ` · ${config.awgAddress}` : ''}`;
+  if (config.protocol === 'mtproto') return 'TCP · Telegram MTProxy';
+  if (config.protocol === 'http') return 'TCP · HTTP proxy';
+  if (config.protocol === 'socks') return 'TCP+UDP · SOCKS5 mixed';
+  if (config.protocol === 'dokodemo') return `Dokodemo · ${config.dokodemoAddress || ''}${config.dokodemoPort ? `:${config.dokodemoPort}` : ''}`;
+  if (config.protocol === 'tun') return `TUN · ${config.tunAddress || ''}`;
+  if (config.transport && config.transport !== 'tcp') return `TCP · ${config.transport}`;
   return `TCP · SNI ${effectiveSni(config.sni)}`;
 }
 
@@ -4716,7 +4801,12 @@ function InboundMultiSelect({
 }) {
   const { t } = useUi();
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const enabled = inbounds.filter((i) => i.enabled);
+  const visible = inbounds.filter((i) => {
+    const q = query.trim().toLowerCase();
+    return !q || i.name.toLowerCase().includes(q) || i.protocol.includes(q) || String(i.port).includes(q) || i.outboundName.toLowerCase().includes(q);
+  });
   const checkStyle = { width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' } as const;
   return (
     <Field label={t('selectInbounds')}>
@@ -4738,15 +4828,16 @@ function InboundMultiSelect({
             role="listbox"
             aria-multiselectable="true"
           >
+            <input className="input" placeholder={t('searchInbounds')} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t('searchInbounds')} />
             <div className="flex gap-2 pb-1">
-              <button type="button" className="btn btn-sm flex-1" onClick={() => onChange(enabled.map((i) => i.id))}>
+              <button type="button" className="btn btn-sm flex-1" onClick={() => onChange([...new Set([...selected, ...visible.filter((i) => i.enabled).map((i) => i.id)])])}>
                 {t('selectAll')}
               </button>
               <button type="button" className="btn btn-sm flex-1" onClick={() => onChange([])}>
                 {t('deselectAll')}
               </button>
             </div>
-            {inbounds.map((ib) => {
+            {visible.map((ib) => {
               const checked = selected.includes(ib.id);
               return (
                 <label
@@ -4800,6 +4891,18 @@ function InboundFormModal({
   const [obfsEnabled, setObfsEnabled] = useState(editing?.obfsEnabled ?? true);
   const [portHopping, setPortHopping] = useState(Boolean(editing?.portHopping));
   const [tlsSource, setTlsSource] = useState<TlsSource>(editing?.tlsSource ?? 'auto');
+  const [transport, setTransport] = useState<string>(editing?.transportType || editing?.transport || 'tcp');
+  const [transportPath, setTransportPath] = useState(editing?.transportPath ?? '');
+  const [transportHost, setTransportHost] = useState(editing?.transportHost ?? '');
+  const [fallbackDest, setFallbackDest] = useState(editing?.fallbackDest ?? '');
+  const [fallbackPort, setFallbackPort] = useState(String(editing?.fallbackPort ?? ''));
+  const [fallbackAlpn, setFallbackAlpn] = useState(editing?.fallbackAlpn ?? '');
+  const [fallbackPath, setFallbackPath] = useState(editing?.fallbackPath ?? '');
+  const [dokodemoAddress, setDokodemoAddress] = useState(editing?.dokodemoAddress ?? '');
+  const [dokodemoPort, setDokodemoPort] = useState(String(editing?.dokodemoPort ?? ''));
+  const [dokodemoNetwork, setDokodemoNetwork] = useState(editing?.dokodemoNetwork ?? 'tcp,udp');
+  const [tunAddress, setTunAddress] = useState(editing?.tunAddress ?? '172.19.0.1/30');
+  const [tunMtu, setTunMtu] = useState(String(editing?.tunMtu ?? 9000));
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState('');
   useEffect(() => {
@@ -4820,6 +4923,18 @@ function InboundFormModal({
         wsPath: wsPath.trim() || undefined,
         grpcServiceName: grpcServiceName.trim() || undefined,
         obfsEnabled, portHopping, tlsSource,
+        transport, transportType: transport,
+        transportPath: transportPath.trim() || undefined,
+        transportHost: transportHost.trim() || undefined,
+        fallbackDest: fallbackDest.trim() || undefined,
+        fallbackPort: Number(fallbackPort) || undefined,
+        fallbackAlpn: fallbackAlpn.trim() || undefined,
+        fallbackPath: fallbackPath.trim() || undefined,
+        dokodemoAddress: dokodemoAddress.trim() || undefined,
+        dokodemoPort: Number(dokodemoPort) || undefined,
+        dokodemoNetwork,
+        tunAddress: tunAddress.trim() || undefined,
+        tunMtu: Number(tunMtu) || undefined,
       };
       if (editing) await api.editInbound(editing.id, payload);
       else await api.createInbound(payload);
@@ -4841,7 +4956,7 @@ function InboundFormModal({
         <div className="grid grid-cols-2 gap-2">
           <Field label={t('fieldProtocol')}>
             <select className="input" value={protocol} onChange={(e) => setProtocol(e.target.value as ConfigProtocol)}>
-              {ALL_PROTOCOLS.map((p) => <option key={p} value={p}>{p}</option>)}
+              {ALL_PROTOCOLS.map((p) => <option key={p} value={p}>{PROTOCOL_LABEL[p]}</option>)}
             </select>
           </Field>
           <Field label={t('inboundPortAuto')}>
@@ -4893,6 +5008,73 @@ function InboundFormModal({
             </label>
           </div>
         )}
+        {['vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(protocol) && (
+          <div className="form-grid">
+            <Field label={t('transport')}>
+              <select className="input" value={transport} onChange={(e) => setTransport(e.target.value)}>
+                {(['tcp', 'ws', 'grpc', 'mkcp', 'httpupgrade', 'xhttp'] as TransportType[]).map((tr) => (
+                  <option key={tr} value={tr}>{tr === 'mkcp' ? 'mKCP' : tr === 'httpupgrade' ? 'HTTPUpgrade' : tr === 'xhttp' ? 'XHTTP' : tr.toUpperCase()}</option>
+                ))}
+              </select>
+            </Field>
+            {transport !== 'tcp' && (
+              <>
+                <Field label={t('transportPath')}>
+                  <input className="input mono" dir="ltr" value={transportPath} onChange={(e) => setTransportPath(e.target.value)} placeholder="/tip-…" />
+                </Field>
+                <Field label={t('transportHost')}>
+                  <input className="input mono" dir="ltr" value={transportHost} onChange={(e) => setTransportHost(e.target.value)} />
+                </Field>
+              </>
+            )}
+          </div>
+        )}
+        {['vless', 'trojan'].includes(protocol) && (
+          <fieldset className="inner-card flex flex-col gap-3">
+            <legend className="field-label px-1">{t('fallbackTitle')}</legend>
+            <div className="form-grid">
+              <Field label={t('fallbackDest')}>
+                <input className="input mono" dir="ltr" value={fallbackDest} onChange={(e) => setFallbackDest(e.target.value)} placeholder="127.0.0.1" />
+              </Field>
+              <Field label={t('fallbackPort')}>
+                <input className="input mono" dir="ltr" inputMode="numeric" value={fallbackPort} onChange={(e) => setFallbackPort(e.target.value)} placeholder="8080" />
+              </Field>
+              <Field label={t('fallbackAlpn')}>
+                <input className="input mono" dir="ltr" value={fallbackAlpn} onChange={(e) => setFallbackAlpn(e.target.value)} placeholder="h2,http/1.1" />
+              </Field>
+              <Field label={t('fallbackPath')}>
+                <input className="input mono" dir="ltr" value={fallbackPath} onChange={(e) => setFallbackPath(e.target.value)} placeholder="/fallback" />
+              </Field>
+            </div>
+          </fieldset>
+        )}
+        {protocol === 'dokodemo' && (
+          <div className="form-grid">
+            <Field label={t('dokodemoAddress')}>
+              <input className="input mono" dir="ltr" value={dokodemoAddress} onChange={(e) => setDokodemoAddress(e.target.value)} placeholder="1.1.1.1" />
+            </Field>
+            <Field label={t('dokodemoPort')}>
+              <input className="input mono" dir="ltr" inputMode="numeric" value={dokodemoPort} onChange={(e) => setDokodemoPort(e.target.value)} placeholder="53" />
+            </Field>
+            <Field label={t('dokodemoNetwork')}>
+              <select className="input" value={dokodemoNetwork} onChange={(e) => setDokodemoNetwork(e.target.value)}>
+                <option value="tcp,udp">TCP+UDP</option>
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+            </Field>
+          </div>
+        )}
+        {protocol === 'tun' && (
+          <div className="form-grid">
+            <Field label={t('tunAddress')}>
+              <input className="input mono" dir="ltr" value={tunAddress} onChange={(e) => setTunAddress(e.target.value)} />
+            </Field>
+            <Field label={t('tunMtu')}>
+              <input className="input mono" dir="ltr" inputMode="numeric" value={tunMtu} onChange={(e) => setTunMtu(e.target.value)} />
+            </Field>
+          </div>
+        )}
         <div className="flex flex-wrap gap-4">
           <label className="flex items-center cursor-pointer text-sm font-semibold">
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={checkStyle} />
@@ -4928,6 +5110,12 @@ function InboundsSection({ onReload }: { onReload: () => Promise<void> }) {
   const [editing, setEditing] = useState<InboundView | null>(null);
   const [creating, setCreating] = useState(false);
   const [expanded, setExpanded] = useState<string>('');
+  const [query, setQuery] = useState('');
+  const [clientQuery, setClientQuery] = useState('');
+  const visibleInbounds = inbounds.filter((ib) => {
+    const q = query.trim().toLowerCase();
+    return !q || ib.name.toLowerCase().includes(q) || ib.protocol.includes(q) || ib.protocolLabel.toLowerCase().includes(q) || String(ib.port).includes(q) || ib.outboundName.toLowerCase().includes(q);
+  });
   const load = useCallback(async () => {
     try {
       const res = await api.getInbounds();
@@ -4975,8 +5163,9 @@ function InboundsSection({ onReload }: { onReload: () => Promise<void> }) {
           {t('newInbound')}
         </button>
       </div>
+      <input className="input" placeholder={t('searchInbounds')} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t('searchInbounds')} />
       {loading && <p className="text-sm" style={{ color: 'var(--muted)' }}>…</p>}
-      {inbounds.map((ib) => (
+      {visibleInbounds.map((ib) => (
         <div key={ib.id} className="card p-4 flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className={`dot ${ib.status === 'running' ? 'dot-green' : ''}`} aria-hidden="true" />
@@ -5021,10 +5210,11 @@ function InboundsSection({ onReload }: { onReload: () => Promise<void> }) {
           </div>
           {expanded === ib.id && (
             <div className="flex flex-col gap-1">
+              <input className="input" placeholder={t('searchClients')} value={clientQuery} onChange={(e) => setClientQuery(e.target.value)} aria-label={t('searchClients')} />
               {(ib.clients || []).length === 0 && (
                 <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('inboundNoUsers')}</p>
               )}
-              {(ib.clients || []).map((c) => (
+              {(ib.clients || []).filter((c) => !clientQuery.trim() || c.remark.toLowerCase().includes(clientQuery.trim().toLowerCase()) || String(c.port).includes(clientQuery.trim())).map((c) => (
                 <div key={c.configId} className="flex flex-wrap items-center gap-2 text-sm rounded-lg px-2 py-1.5" style={{ background: 'var(--surface2)' }}>
                   <span className={`dot ${c.online ? 'dot-green' : ''}`} aria-hidden="true" />
                   <strong>{c.remark}</strong>
@@ -5089,6 +5279,11 @@ function ProfileEditModal({
     [...new Set(profile.members.map((m) => m.inboundTemplateId).filter((x): x is string => Boolean(x)))],
   );
   const [ipLimit, setIpLimit] = useState(String(primary.ipLimit ?? 0));
+  const [autoRenew, setAutoRenew] = useState(Boolean(primary.autoRenew));
+  const [autoRenewDays, setAutoRenewDays] = useState(String(primary.autoRenewDays ?? 30));
+  const [autoRenewTraffic, setAutoRenewTraffic] = useState(String(primary.autoRenewTrafficGB ?? 0));
+  const [hardIpLimit, setHardIpLimit] = useState(Boolean(primary.hardIpLimit));
+  const [hardDeviceLimit, setHardDeviceLimit] = useState(Boolean(primary.hardDeviceLimit));
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState('');
   useEffect(() => {
@@ -5120,6 +5315,11 @@ function ProfileEditModal({
         externalRef: externalRef.trim(),
         enabled,
         ipLimit: Number(ipLimit) || 0,
+        autoRenew,
+        autoRenewDays: Number(autoRenewDays) || 0,
+        autoRenewTrafficGB: Number(autoRenewTraffic) || 0,
+        hardIpLimit,
+        hardDeviceLimit,
         ...(inboundOptions.length
           ? { inboundIds }
           : { protocols, locationOutboundIds: locationIds }),
@@ -5175,6 +5375,21 @@ function ProfileEditModal({
         <Field label={t('fieldIpLimit')}>
           <input className="input mono" dir="ltr" inputMode="numeric" value={ipLimit} onChange={(e) => setIpLimit(e.target.value)} />
         </Field>
+        <div className="inner-card flex flex-col gap-2">
+          <Switch checked={autoRenew} onChange={setAutoRenew} label={t('autoRenew')} />
+          {autoRenew && (
+            <div className="form-grid">
+              <Field label={t('autoRenewDays')}>
+                <input className="input mono" dir="ltr" inputMode="numeric" value={autoRenewDays} onChange={(e) => setAutoRenewDays(e.target.value)} />
+              </Field>
+              <Field label={t('autoRenewTraffic')}>
+                <input className="input mono" dir="ltr" inputMode="decimal" value={autoRenewTraffic} onChange={(e) => setAutoRenewTraffic(e.target.value)} />
+              </Field>
+            </div>
+          )}
+          <Switch checked={hardIpLimit} onChange={setHardIpLimit} label={t('hardIpLimit')} />
+          <Switch checked={hardDeviceLimit} onChange={setHardDeviceLimit} label={t('hardDeviceLimit')} />
+        </div>
         {inboundOptions.length > 0 && (
           <InboundMultiSelect inbounds={inboundOptions} selected={inboundIds} onChange={setInboundIds} />
         )}
@@ -5191,7 +5406,7 @@ function ProfileEditModal({
                     onChange={(e) => setProtocols((prev) => e.target.checked ? [...prev, proto] : prev.filter((x) => x !== proto))}
                     style={checkStyle}
                   />
-                  {proto}
+                  {PROTOCOL_LABEL[proto]}
                 </label>
               );
             })}
@@ -5367,7 +5582,7 @@ function ProfileCard({
                 onClick={() => actions.onAddProtocol(primary, proto)}
               >
                 <Plus size={15} />
-                {t(addProtocolLabelKey(proto))}
+                {['mtproto', 'http', 'socks', 'dokodemo', 'tun'].includes(proto) ? PROTOCOL_LABEL[proto] : t(addProtocolLabelKey(proto))}
               </button>
             ))}
           </div>
@@ -7360,6 +7575,553 @@ function PlansSection({
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* 1.2.36 Sanaei-parity sections (tolerant of a still-landing backend) */
+/* ------------------------------------------------------------------ */
+
+function ExtraBadge() {
+  const { t } = useUi();
+  return <span className="extra-badge">{t('extrasLabel')}</span>;
+}
+
+function SectionHead({ title, sub, extra }: { title: string; sub: string; extra?: boolean }) {
+  return (
+    <div className="card page-head">
+      <div className="min-w-0 flex-1">
+        <h1>
+          {title} {extra && <ExtraBadge />}
+        </h1>
+        <p className="subtitle">{sub}</p>
+      </div>
+    </div>
+  );
+}
+
+const GEO_CATALOG: Array<{ kind: 'geosite' | 'geoip'; name: string }> = [
+  ...['iran', 'google', 'youtube', 'telegram', 'instagram', 'whatsapp', 'twitter', 'facebook', 'netflix', 'spotify', 'github', 'microsoft', 'apple', 'amazon', 'cloudflare', 'openai', 'category-ads-all', 'category-ir', 'private', 'cn', 'ru', 'geolocation-!cn', 'tld-ir', 'aparat', 'digikala', 'snapp', 'bank-ir', 'gov-ir'].map((name) => ({ kind: 'geosite' as const, name })),
+  ...['ir', 'private', 'cn', 'ru', 'us', 'de', 'nl', 'gb', 'fr', 'jp', 'tr', 'ae', 'cloudflare', 'google', 'telegram', 'facebook', 'netflix'].map((name) => ({ kind: 'geoip' as const, name })),
+];
+
+function outboundPayloadOf(view: { outbounds: OutboundEntry[]; defaultOutboundId: string; rules: RoutingRule[] }) {
+  return {
+    outbounds: view.outbounds.map((o) => ({
+      id: o.id, name: o.type === 'direct' ? 'Direct' : o.name, type: o.type,
+      enabled: o.type === 'direct' ? true : o.enabled,
+      host: o.host || '', port: o.port || '', username: o.username || '',
+      password: '', privateKey: '', peerPublicKey: o.peerPublicKey || '',
+      endpointHost: o.endpointHost || '', endpointPort: o.endpointPort || '',
+      localAddress: o.localAddress || '', localAddress6: o.localAddress6 || '',
+      reserved: o.reserved ? o.reserved.join(',') : '', mtu: o.mtu || '',
+      authKey: '', hostname: o.hostname || '', controlUrl: o.controlUrl || '',
+      exitNode: o.exitNode || '', acceptRoutes: Boolean(o.acceptRoutes),
+      advertiseExitNode: Boolean(o.advertiseExitNode),
+      advertiseRoutes: o.advertiseRoutes || [], country: o.country || '',
+    })),
+    defaultOutboundId: view.defaultOutboundId,
+    rules: view.rules,
+  };
+}
+
+function RoutingExtrasSection() {
+  const { t, toast, copyText } = useUi();
+  const [outbounds, setOutbounds] = useState<OutboundEntry[]>([]);
+  const [balancers, setBalancers] = useState<BalancerEntry[]>([]);
+  const [pending, setPending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [geoQuery, setGeoQuery] = useState('');
+  const [geoRemote, setGeoRemote] = useState<Array<{ kind: 'geosite' | 'geoip'; name: string }>>([]);
+  const [preset, setPreset] = useState<'nordvpn' | 'pia'>('nordvpn');
+  const [presetHost, setPresetHost] = useState('amsterdam.nl.socks.nordhold.net');
+  const [presetUser, setPresetUser] = useState('');
+  const [presetPass, setPresetPass] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const view = await api.getOutbounds();
+        if (!alive) return;
+        setOutbounds(view.outbounds.filter((o) => o.type !== 'direct'));
+        if (view.balancers?.length) setBalancers(view.balancers);
+      } catch { /* keep empty */ }
+      try {
+        const res = await api.getBalancers();
+        if (alive && res.balancers?.length) setBalancers(res.balancers);
+      } catch { if (alive) setPending(true); }
+      try {
+        const geo = await api.getGeoCatalog();
+        if (alive && geo.entries?.length) setGeoRemote(geo.entries);
+      } catch { /* local catalog below */ }
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  const saveBalancers = async (next: BalancerEntry[]) => {
+    setBalancers(next);
+    setBusy(true);
+    try {
+      await api.updateBalancers(next);
+      setPending(false);
+      toast(t('savedOk'));
+    } catch {
+      try {
+        const view = await api.getOutbounds();
+        await api.updateOutbounds({ ...outboundPayloadOf(view), balancers: next });
+        setPending(false);
+        toast(t('savedOk'));
+      } catch {
+        setPending(true);
+        toast(t('backendPending'), 'info');
+      }
+    } finally { setBusy(false); }
+  };
+
+  const addBalancer = () => {
+    const entry: BalancerEntry = {
+      id: `bal-${Date.now().toString(36)}`,
+      name: `${t('balancerTitle')} ${balancers.length + 1}`,
+      strategy: 'load',
+      outboundIds: outbounds.slice(0, 2).map((o) => o.id),
+      enabled: true,
+    };
+    void saveBalancers([...balancers, entry]);
+  };
+
+  const patchBalancer = (id: string, patch: Partial<BalancerEntry>) =>
+    setBalancers((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+
+  const addPreset = async () => {
+    setBusy(true);
+    try {
+      const view = await api.getOutbounds();
+      const payload = outboundPayloadOf(view);
+      const id = `${preset}-${Date.now().toString(36)}`;
+      payload.outbounds.push({
+        id, name: preset === 'nordvpn' ? 'NordVPN SOCKS' : 'PIA SOCKS', type: 'socks',
+        enabled: true, host: presetHost.trim(), port: 1080, username: presetUser.trim(),
+        password: presetPass, privateKey: '', peerPublicKey: '', endpointHost: '',
+        endpointPort: '', localAddress: '', localAddress6: '', reserved: '', mtu: '',
+        authKey: '', hostname: '', controlUrl: '', exitNode: '', acceptRoutes: false,
+        advertiseExitNode: false, advertiseRoutes: [], country: '',
+      } as (typeof payload.outbounds)[number]);
+      const next = await api.updateOutbounds(payload);
+      setOutbounds(next.outbounds.filter((o) => o.type !== 'direct'));
+      setPresetPass('');
+      toast(t('savedOk'));
+    } catch (err) {
+      toast(errorMessage(err, t), 'error');
+    } finally { setBusy(false); }
+  };
+
+  const geoAll = [...geoRemote, ...GEO_CATALOG.filter((g) => !geoRemote.some((r) => r.kind === g.kind && r.name === g.name))];
+  const geoVisible = geoAll.filter((g) => !geoQuery.trim() || g.name.toLowerCase().includes(geoQuery.trim().toLowerCase())).slice(0, 60);
+
+  return (
+    <section className="flex flex-col gap-4">
+      <SectionHead title={t('navRouting')} sub={t('balancerSub')} />
+      {pending && <p className="card p-4 text-sm font-semibold" role="status">{t('backendPending')}</p>}
+
+      <div className="card p-5 flex flex-col gap-4">
+        <h2 className="section-title"><Scale size={19} /> {t('balancerTitle')}</h2>
+        {balancers.length === 0 && <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('balancerEmpty')}</p>}
+        {balancers.map((b) => (
+          <div key={b.id} className="inner-card flex flex-col gap-3">
+            <div className="form-grid">
+              <Field label={t('balancerName')}>
+                <input className="input" value={b.name} onChange={(e) => patchBalancer(b.id, { name: e.target.value })} />
+              </Field>
+              <Field label={t('balancerStrategy')}>
+                <select className="input" value={b.strategy} onChange={(e) => patchBalancer(b.id, { strategy: e.target.value as BalancerStrategy })}>
+                  <option value="load">{t('strategyLoad')}</option>
+                  <option value="fallback">{t('strategyFallback')}</option>
+                  <option value="leastPing">leastPing</option>
+                  <option value="leastLoad">leastLoad</option>
+                  <option value="random">random</option>
+                  <option value="roundRobin">roundRobin</option>
+                </select>
+              </Field>
+            </div>
+            <span className="field-label">{t('balancerOutbounds')}</span>
+            <div className="flex flex-wrap gap-1.5">
+              {outbounds.map((o) => {
+                const checked = b.outboundIds.includes(o.id);
+                return (
+                  <label key={o.id} className={`badge cursor-pointer ${checked ? 'badge-blue' : ''}`} style={{ padding: '0.5rem 0.75rem', minHeight: 44 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => patchBalancer(b.id, { outboundIds: e.target.checked ? [...b.outboundIds, o.id] : b.outboundIds.filter((x) => x !== o.id) })}
+                      style={{ width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' }}
+                    />
+                    {o.name} · {o.type}
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void saveBalancers(balancers)}>{t('save')}</button>
+              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void saveBalancers(balancers.filter((x) => x.id !== b.id))}>
+                <Trash2 size={14} /> {t('delete')}
+              </button>
+            </div>
+          </div>
+        ))}
+        <button type="button" className="btn btn-primary w-fit" disabled={busy} onClick={addBalancer}>
+          <Plus size={16} /> {t('balancerAdd')}
+        </button>
+      </div>
+
+      <div className="card p-5 flex flex-col gap-4">
+        <h2 className="section-title"><Globe size={19} /> {t('presetTitle')}</h2>
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('presetSub')}</p>
+        <div className="form-grid">
+          <Field label="NordVPN / PIA">
+            <select
+              className="input"
+              value={preset}
+              onChange={(e) => {
+                const v = e.target.value as 'nordvpn' | 'pia';
+                setPreset(v);
+                setPresetHost(v === 'nordvpn' ? 'amsterdam.nl.socks.nordhold.net' : 'proxy-nl.privateinternetaccess.com');
+              }}
+            >
+              <option value="nordvpn">NordVPN</option>
+              <option value="pia">PIA (Private Internet Access)</option>
+            </select>
+          </Field>
+          <Field label={t('presetHost')}>
+            <input className="input mono" dir="ltr" value={presetHost} onChange={(e) => setPresetHost(e.target.value)} />
+          </Field>
+          <Field label={t('presetUsername')}>
+            <input className="input mono" dir="ltr" autoComplete="off" value={presetUser} onChange={(e) => setPresetUser(e.target.value)} />
+          </Field>
+          <Field label={t('presetPassword')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={presetPass} onChange={(e) => setPresetPass(e.target.value)} />
+          </Field>
+        </div>
+        <button type="button" className="btn btn-orange w-fit" disabled={busy || !presetHost.trim()} onClick={() => void addPreset()}>
+          <Plus size={16} /> {t('presetAdd')}
+        </button>
+      </div>
+
+      <div className="card p-5 flex flex-col gap-4">
+        <h2 className="section-title"><Search size={19} /> {t('geoTitle')}</h2>
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('geoSub')}</p>
+        <input className="input" placeholder={t('geoSearch')} value={geoQuery} onChange={(e) => setGeoQuery(e.target.value)} aria-label={t('geoTitle')} />
+        <div className="flex flex-wrap gap-1.5">
+          {geoVisible.map((g) => (
+            <button key={`${g.kind}:${g.name}`} type="button" className="badge geo-chip mono" dir="ltr" onClick={() => void copyText(`${g.kind}:${g.name}`)} title={t('copy')}>
+              {g.kind}:{g.name}
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const TEMPLATE_VARS = ['{remark}', '{protocol}', '{port}', '{host}', '{traffic}', '{expire}', '{daysLeft}', '{userGroup}', '{index}'];
+const TEMPLATE_SAMPLE: Record<string, string> = {
+  '{remark}': 'khodam.mobile', '{protocol}': 'VLESS-Reality', '{port}': '443',
+  '{host}': 'data.tipstopnetwork.ir', '{traffic}': '42GB/100GB', '{expire}': '2027-01-20',
+  '{daysLeft}': '30', '{userGroup}': 'vip', '{index}': '1',
+};
+
+function TemplateSection() {
+  const { t, toast } = useUi();
+  const [template, setTemplate] = useState('{remark} · {protocol} · {traffic} · {daysLeft}d');
+  const [pending, setPending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    api.getSubscriptionTemplate()
+      .then((res) => { if (alive && res.template) setTemplate(res.template); })
+      .catch(() => { if (alive) setPending(true); });
+    return () => { alive = false; };
+  }, []);
+  const preview = TEMPLATE_VARS.reduce((acc, v) => acc.replaceAll(v, TEMPLATE_SAMPLE[v]), template);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api.updateSubscriptionTemplate(template);
+      setPending(false);
+      toast(t('templateSaved'));
+    } catch {
+      setPending(true);
+      toast(t('backendPending'), 'info');
+    } finally { setBusy(false); }
+  };
+  return (
+    <section className="flex flex-col gap-4">
+      <SectionHead title={t('templateTitle')} sub={t('templateSub')} />
+      {pending && <p className="card p-4 text-sm font-semibold" role="status">{t('backendPending')}</p>}
+      <div className="card p-5 flex flex-col gap-4">
+        <Field label={t('templateTitle')}>
+          <textarea className="input mono" dir="ltr" rows={3} value={template} onChange={(e) => setTemplate(e.target.value)} />
+        </Field>
+        <span className="field-label">{t('templateVariables')}</span>
+        <div className="flex flex-wrap gap-1.5">
+          {TEMPLATE_VARS.map((v) => (
+            <button key={v} type="button" className="badge geo-chip mono" dir="ltr" onClick={() => setTemplate((prev) => `${prev} ${v}`)}>{v}</button>
+          ))}
+        </div>
+        <div className="inner-card">
+          <span className="field-label">{t('templatePreview')}</span>
+          <p className="font-bold break-all">{preview}</p>
+          <p className="mono text-xs mt-2 break-all" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>
+            vless://…@data.tipstopnetwork.ir:443#{encodeURIComponent(preview)}
+          </p>
+        </div>
+        <button type="button" className="btn btn-primary w-fit" disabled={busy} onClick={() => void save()}>
+          {busy && <Loader2 size={16} className="spin" />} {t('save')}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function BotPwaSection() {
+  const { t, toast, lang, setLang } = useUi();
+  const [tgEnabled, setTgEnabled] = useState(false);
+  const [tgHasToken, setTgHasToken] = useState(false);
+  const [tgToken, setTgToken] = useState('');
+  const [tgChat, setTgChat] = useState('');
+  const [dcEnabled, setDcEnabled] = useState(false);
+  const [dcHasToken, setDcHasToken] = useState(false);
+  const [dcToken, setDcToken] = useState('');
+  const [dcChannel, setDcChannel] = useState('');
+  const [pwaEnabled, setPwaEnabled] = useState(true);
+  const [pwaName, setPwaName] = useState('TipsTopNetwork TipUI');
+  const [pwaShort, setPwaShort] = useState('TipUI');
+  const [pwaColor, setPwaColor] = useState('#0a1f44');
+  const [pending, setPending] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api.getBotSettings().then((res) => {
+      if (!alive) return;
+      setTgEnabled(Boolean(res.telegram?.enabled));
+      setTgHasToken(Boolean(res.telegram?.hasToken));
+      setTgChat(res.telegram?.chatId || res.telegram?.adminIds || '');
+      setDcEnabled(Boolean(res.discord?.enabled));
+      setDcHasToken(Boolean(res.discord?.hasToken));
+      setDcChannel(res.discord?.channelId || '');
+    }).catch(() => { if (alive) setPending(true); });
+    api.getPwaSettings().then((res) => {
+      if (!alive) return;
+      setPwaEnabled(res.enabled !== false);
+      if (res.name) setPwaName(res.name);
+      if (res.shortName) setPwaShort(res.shortName);
+      if (res.themeColor) setPwaColor(res.themeColor);
+    }).catch(() => { if (alive) setPending(true); });
+    return () => { alive = false; };
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    let ok = true;
+    try {
+      await api.updateBotSettings({
+        telegram: { enabled: tgEnabled, chatId: tgChat.trim(), ...(tgToken.trim() ? { token: tgToken.trim() } : {}) },
+        discord: { enabled: dcEnabled, channelId: dcChannel.trim(), ...(dcToken.trim() ? { token: dcToken.trim() } : {}) },
+      });
+      if (tgToken.trim()) setTgHasToken(true);
+      if (dcToken.trim()) setDcHasToken(true);
+      setTgToken(''); setDcToken('');
+    } catch { ok = false; }
+    try {
+      await api.updatePwaSettings({ enabled: pwaEnabled, name: pwaName, shortName: pwaShort, themeColor: pwaColor, language: lang });
+    } catch { ok = false; }
+    setBusy(false);
+    setPending(!ok);
+    toast(ok ? t('savedOk') : t('backendPending'), ok ? 'success' : 'info');
+  };
+
+  return (
+    <section className="flex flex-col gap-4">
+      <SectionHead title={t('navBotPwa')} sub={t('botSub')} />
+      {pending && <p className="card p-4 text-sm font-semibold" role="status">{t('backendPending')}</p>}
+      <div className="grid2">
+        <div className="card p-5 flex flex-col gap-3">
+          <h2 className="section-title"><Send size={19} /> {t('telegramBot')}</h2>
+          <Switch checked={tgEnabled} onChange={setTgEnabled} label={t('telegramBot')} />
+          <Field label={t('botToken')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={tgToken} onChange={(e) => setTgToken(e.target.value)} placeholder={tgHasToken ? t('botTokenSet') : '123456:ABC…'} />
+          </Field>
+          <Field label={t('botChatId')}>
+            <input className="input mono" dir="ltr" value={tgChat} onChange={(e) => setTgChat(e.target.value)} />
+          </Field>
+        </div>
+        <div className="card p-5 flex flex-col gap-3">
+          <h2 className="section-title"><Globe size={19} /> {t('discordBot')}</h2>
+          <Switch checked={dcEnabled} onChange={setDcEnabled} label={t('discordBot')} />
+          <Field label={t('botToken')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={dcToken} onChange={(e) => setDcToken(e.target.value)} placeholder={dcHasToken ? t('botTokenSet') : '••••••••'} />
+          </Field>
+          <Field label={t('discordChannel')}>
+            <input className="input mono" dir="ltr" value={dcChannel} onChange={(e) => setDcChannel(e.target.value)} />
+          </Field>
+        </div>
+      </div>
+      <div className="card p-5 flex flex-col gap-4">
+        <h2 className="section-title"><Smartphone size={19} /> {t('pwaTitle')}</h2>
+        <p className="text-sm" style={{ color: 'var(--muted)' }}>{t('pwaSub')}</p>
+        <Switch checked={pwaEnabled} onChange={setPwaEnabled} label={t('pwaEnabled')} />
+        <div className="form-grid">
+          <Field label={t('pwaName')}>
+            <input className="input" value={pwaName} onChange={(e) => setPwaName(e.target.value)} />
+          </Field>
+          <Field label={t('pwaShortName')}>
+            <input className="input" value={pwaShort} onChange={(e) => setPwaShort(e.target.value)} />
+          </Field>
+          <Field label={t('pwaThemeColor')}>
+            <span className="flex items-center gap-2">
+              <input type="color" value={pwaColor} onChange={(e) => setPwaColor(e.target.value)} aria-label={t('pwaThemeColor')} style={{ width: 52, height: 46, border: 'none', background: 'transparent', cursor: 'pointer' }} />
+              <input className="input mono" dir="ltr" value={pwaColor} onChange={(e) => setPwaColor(e.target.value)} />
+            </span>
+          </Field>
+          <Field label={t('panelLanguage')}>
+            <select className="input" value={lang} onChange={(e) => setLang(e.target.value as Lang)}>
+              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+            </select>
+          </Field>
+        </div>
+        <button type="button" className="btn btn-primary w-fit" disabled={busy} onClick={() => void save()}>
+          {busy && <Loader2 size={16} className="spin" />} {t('save')}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function NodesSection() {
+  const { t, toast, lang } = useUi();
+  const [nodes, setNodes] = useState<NodeView[]>([]);
+  const [pending, setPending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [name, setName] = useState('');
+  const [address, setAddress] = useState('');
+  const [token, setToken] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.getNodes();
+      setNodes(res.nodes || []);
+      setPending(false);
+    } catch { setPending(true); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const add = async () => {
+    setBusy(true);
+    try {
+      await api.createNode({ name: name.trim(), address: address.trim(), token: token.trim() });
+      setName(''); setAddress(''); setToken('');
+      toast(t('savedOk'));
+      await load();
+    } catch {
+      setPending(true);
+      toast(t('backendPending'), 'info');
+    } finally { setBusy(false); }
+  };
+
+  const health = async (node: NodeView) => {
+    try {
+      const res = await api.checkNodeHealth(node.id);
+      setNodes((prev) => prev.map((n) => (n.id === node.id ? { ...n, ...res.node } : n)));
+    } catch (err) { toast(errorMessage(err, t), 'error'); }
+  };
+
+  return (
+    <section className="flex flex-col gap-4">
+      <SectionHead title={t('nodesTitle')} sub={t('nodesSub')} />
+      {pending && <p className="card p-4 text-sm font-semibold" role="status">{t('backendPending')}</p>}
+      <div className="card p-5 flex flex-col gap-4">
+        <div className="form-grid">
+          <Field label={t('nodeName')}>
+            <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label={t('nodeAddress')}>
+            <input className="input mono" dir="ltr" placeholder="https://panel.example.com" value={address} onChange={(e) => setAddress(e.target.value)} />
+          </Field>
+          <Field label={t('nodeToken')}>
+            <input className="input mono" dir="ltr" type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} />
+          </Field>
+        </div>
+        <button type="button" className="btn btn-primary w-fit" disabled={busy || !address.trim() || !token.trim()} onClick={() => void add()}>
+          <Plus size={16} /> {t('nodeAdd')}
+        </button>
+      </div>
+      {nodes.length === 0 && !pending && (
+        <p className="card p-5 text-sm" style={{ color: 'var(--muted)' }}>{t('nodeEmpty')}</p>
+      )}
+      <div className="grid2">
+        {nodes.map((node) => {
+          const online = node.healthy === true || node.status === 'online';
+          const offline = node.healthy === false || node.status === 'offline';
+          return (
+            <div key={node.id} className="card p-5 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`dot ${online ? 'dot-green' : offline ? 'dot-red' : ''}`} aria-hidden="true" />
+                <strong>{node.name || node.address}</strong>
+                <span className={`badge ${online ? 'badge-green' : offline ? 'badge-red' : ''}`}>
+                  {online ? t('nodeOnline') : offline ? t('nodeOffline') : t('nodeUnknown')}
+                </span>
+                {typeof node.latencyMs === 'number' && <span className="badge mono" dir="ltr">{formatNumber(node.latencyMs, lang)} ms</span>}
+              </div>
+              <p className="mono text-xs break-all" dir="ltr" style={{ color: 'var(--muted)', textAlign: 'start' }}>{node.address}</p>
+              <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                {node.version ? <span className="mono" dir="ltr">v{node.version} · </span> : null}
+                {typeof node.userCount === 'number' ? `${formatNumber(node.userCount, lang)} ${t('inboundUsers')} · ` : ''}
+                {node.lastCheckAt ? formatDate(node.lastCheckAt, lang) : ''}
+                {node.error ? ` · ${node.error}` : ''}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn btn-sm" onClick={() => void health(node)}>
+                  <Activity size={14} /> {t('nodeHealth')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => void api.deleteNode(node.id).then(load).catch((err) => toast(errorMessage(err, t), 'error'))}
+                >
+                  <Trash2 size={14} /> {t('delete')}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function HeroBanner({ configs, status }: { configs: AnyTlsConfig[]; status: ServerStatus | null }) {
+  const { t, lang } = useUi();
+  const online = configs.filter((c) => c.online).length;
+  const active = status?.activeConfigsCount ?? configs.filter((c) => c.status === 'active').length;
+  return (
+    <section className="card hero">
+      <div className="sphere" aria-label={`${formatNumber(online, lang)} ${t('onlineUsers')}`}>
+        <span>
+          <b>{formatNumber(online, lang)}</b>
+          <span>{t('onlineUsers')}</span>
+        </span>
+      </div>
+      <div className="hero-grow">
+        <span className="status-pill">
+          <span className="dot dot-green" aria-hidden="true" />
+          {formatNumber(active, lang)} / {formatNumber(status?.totalConfigsCount ?? configs.length, lang)} · {t('statUsers')}
+        </span>
+        <h2>{t('heroTitle')}</h2>
+        <p>{t('heroSub')}</p>
+        <div className="dot-wave" aria-hidden="true" />
+      </div>
+    </section>
+  );
+}
+
 function Dashboard({
   username,
   configs,
@@ -7396,11 +8158,11 @@ function Dashboard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'amneziawg' | 'plans') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans') => {
     setDrawerOpen(false);
     setNavSection(id);
-    if (id === 'inbounds' || id === 'logs' || id === 'tls' || id === 'outbounds' || id === 'amneziawg' || id === 'plans') {
+    if (id !== 'dashboard' && id !== 'configs') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -7645,44 +8407,60 @@ function Dashboard({
         </div>
         <div className="dot-wave" aria-hidden="true" />
         <button type="button" className={`side-nav-item ${navSection === 'dashboard' ? 'active' : ''}`} onClick={() => goSection('dashboard')}>
-          <span className="nav-icon"><Gauge size={18} /></span>
-          {t('navDashboard')}
+          <span className="nav-icon nic-cyan"><Gauge size={18} /></span>
+          <span className="nav-label">{t('navDashboard')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'configs' ? 'active' : ''}`} onClick={() => goSection('configs')}>
-          <span className="nav-icon"><List size={18} /></span>
-          {t('navConfigs')}
+          <span className="nav-icon nic-violet"><Users size={18} /></span>
+          <span className="nav-label">{t('navConfigs')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'inbounds' ? 'active' : ''}`} onClick={() => goSection('inbounds')}>
-          <span className="nav-icon"><Route size={18} /></span>
-          {t('navInbounds')}
+          <span className="nav-icon nic-orange"><Download size={18} /></span>
+          <span className="nav-label">{t('navInbounds')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'logs' ? 'active' : ''}`} onClick={() => goSection('logs')}>
-          <span className="nav-icon"><ScrollText size={18} /></span>
-          {t('navLogs')}
+          <span className="nav-icon nic-slate"><ScrollText size={18} /></span>
+          <span className="nav-label">{t('navLogs')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'tls' ? 'active' : ''}`} onClick={() => goSection('tls')}>
-          <span className="nav-icon"><ShieldCheck size={18} /></span>
-          {t('navTls')}
+          <span className="nav-icon nic-green"><ShieldCheck size={18} /></span>
+          <span className="nav-label">{t('navTls')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'outbounds' ? 'active' : ''}`} onClick={() => goSection('outbounds')}>
-          <span className="nav-icon"><Route size={18} /></span>
-          {t('navOutbounds')}
+          <span className="nav-icon nic-blue"><Route size={18} /></span>
+          <span className="nav-label">{t('navOutbounds')}</span>
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'routing' ? 'active' : ''}`} onClick={() => goSection('routing')}>
+          <span className="nav-icon nic-green"><Scale size={18} /></span>
+          <span className="nav-label">{t('navRouting')}</span>
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'template' ? 'active' : ''}`} onClick={() => goSection('template')}>
+          <span className="nav-icon nic-coral"><ClipboardList size={18} /></span>
+          <span className="nav-label">{t('navTemplate')}</span>
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'botpwa' ? 'active' : ''}`} onClick={() => goSection('botpwa')}>
+          <span className="nav-icon nic-blue"><Send size={18} /></span>
+          <span className="nav-label">{t('navBotPwa')}</span>
+        </button>
+        <button type="button" className={`side-nav-item ${navSection === 'nodes' ? 'active' : ''}`} onClick={() => goSection('nodes')}>
+          <span className="nav-icon nic-teal"><Server size={18} /></span>
+          <span className="nav-label">{t('navNodes')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'amneziawg' ? 'active' : ''}`} onClick={() => goSection('amneziawg')}>
-          <span className="nav-icon"><KernelIcon /></span>
-          {t('navAmneziawg')}
+          <span className="nav-icon nic-teal"><KernelIcon /></span>
+          <span className="nav-label">{t('navAmneziawg')}</span>
         </button>
         <button type="button" className={`side-nav-item ${navSection === 'plans' ? 'active' : ''}`} onClick={() => goSection('plans')}>
-          <span className="nav-icon"><ClipboardList size={18} /></span>
-          {t('navPlans')}
+          <span className="nav-icon nic-coral"><ClipboardList size={18} /></span>
+          <span className="nav-label">{t('navPlans')}</span>
         </button>
         <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'create' }); }}>
-          <span className="nav-icon"><Plus size={18} /></span>
-          {t('newConfig')}
+          <span className="nav-icon nic-orange"><Plus size={18} /></span>
+          <span className="nav-label">{t('newConfig')}</span>
         </button>
         <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'settings' }); }}>
-          <span className="nav-icon"><Settings size={18} /></span>
-          {t('settings')}
+          <span className="nav-icon nic-slate"><Settings size={18} /></span>
+          <span className="nav-label">{t('settings')}</span>
         </button>
         {!isStandalone && (
           <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'install' }); }}>
@@ -7698,7 +8476,14 @@ function Dashboard({
             <Copy size={13} />
           </button>
         )}
-        <p className="text-xs text-center mt-2" style={{ color: 'var(--muted)' }}>
+        <div className="serverchip">
+          <b><span className="dot dot-green" aria-hidden="true" /> {host || t('serverIp')}</b>
+          <p>
+            <span className="mono" dir="ltr">{serverIp || status?.serverIp || host}</span>
+            {status ? <> · {t('uptime')} <span className="mono" dir="ltr">{formatUptime(status.uptimeSeconds)}</span></> : null}
+          </p>
+        </div>
+        <p className="text-xs text-center mt-2 side-version" style={{ color: 'var(--muted)' }}>
           {t('versionLabel')} <span className="mono" dir="ltr">{panelVersion}</span>
           {' · '}
           <span className="mono" dir="ltr">{username}</span>
@@ -7721,6 +8506,10 @@ function Dashboard({
           <span className="brand-mobile">
             <BrandLockup version={panelVersion} />
           </span>
+          <div className="top-title min-w-0">
+            <h1>{lang === 'fa' ? <>پنل <span className="grad">TipUI</span></> : lang === 'ar' ? <>لوحة <span className="grad">TipUI</span></> : <><span className="grad">TipUI</span> Panel</>}</h1>
+            <p className="sub">{t('heroSub')}</p>
+          </div>
           <div className="flex-1" />
           {(serverIp || status?.serverIp) && (
             <button
@@ -7788,10 +8577,19 @@ function Dashboard({
           <OutboundsSection />
         ) : navSection === 'amneziawg' ? (
           <AmneziaWgSection onChanged={onReload} />
+        ) : navSection === 'routing' ? (
+          <RoutingExtrasSection />
+        ) : navSection === 'template' ? (
+          <TemplateSection />
+        ) : navSection === 'botpwa' ? (
+          <BotPwaSection />
+        ) : navSection === 'nodes' ? (
+          <NodesSection />
         ) : navSection === 'plans' ? (
           <PlansSection configs={configs} onReload={onReload} askConfirm={setConfirm} />
         ) : (
           <>
+        <HeroBanner configs={configs} status={status} />
         <section className="card page-head">
           <div className="min-w-0 flex-1">
             <h1>{t('configsTitle')}</h1>
@@ -8121,6 +8919,30 @@ function Dashboard({
       </main>
       </div>
 
+
+      <nav className="bottom-nav" aria-label={t('menu')}>
+        {([
+          ['dashboard', t('navDashboard'), <Gauge key="i" size={19} />],
+          ['inbounds', t('navInbounds'), <Download key="i" size={19} />],
+          ['configs', t('navConfigs'), <Users key="i" size={19} />],
+          ['routing', t('navRouting'), <Scale key="i" size={19} />],
+          ['template', t('navTemplate'), <ClipboardList key="i" size={19} />],
+          ['botpwa', t('navBotPwa'), <Send key="i" size={19} />],
+          ['nodes', t('navNodes'), <Server key="i" size={19} />],
+          ['plans', t('navPlans'), <ClipboardList key="i" size={19} />],
+        ] as const).map(([id, label, icon]) => (
+          <button
+            key={id}
+            type="button"
+            className={`bottom-nav-item ${navSection === id ? 'active' : ''}`}
+            onClick={() => goSection(id)}
+            aria-current={navSection === id ? 'page' : undefined}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
 
       {/* Modals */}
       {modal?.kind === 'create' && (

@@ -2,8 +2,17 @@
 // No filesystem, network or process access lives in this file.
 
 import crypto from 'crypto';
+import {
+  normalizeTransport, normalizeTransportSettings, transportAppliesTo,
+  xrayStreamSettingsForTransport, transportLinkParams, normalizeFallbacks,
+  xrayFallbacks, normalizeBalancers, activeBalancers, balancerTag,
+  normalizeSanaeiSettings, stripSanaeiSecrets, isValidMtprotoSecret,
+  type TransportType, type TransportSettings, type InboundFallback,
+  type BalancerDef, type SanaeiSettings,
+} from './sanaei';
+export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.35';
+export const PANEL_VERSION = '1.2.36';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -592,7 +601,7 @@ export function rankSniCandidates(
 
 export type ConfigStatus = 'active' | 'disabled' | 'expired';
 /** Tunnel protocol of a config (1.1.0 multi-protocol branch, step 1). */
-export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg';
+export type ConfigProtocol = 'anytls' | 'hysteria2' | 'ssh' | 'vless' | 'vless-ws' | 'vless-grpc' | 'vmess' | 'trojan' | 'ss2022' | 'tuic' | 'shadowtls' | 'amneziawg' | 'mtproto' | 'http' | 'socks' | 'dokodemo' | 'tun';
 /** TUIC congestion control (1.2.1); bbr is the sensible default. */
 export type TuicCongestion = 'bbr' | 'cubic' | 'new_reno';
 export const TUIC_CONGESTIONS: TuicCongestion[] = ['bbr', 'cubic', 'new_reno'];
@@ -605,19 +614,29 @@ export function normalizeProtocol(value: unknown): ConfigProtocol {
   return value === 'hysteria2' || value === 'ssh' || value === 'vless' ||
     value === 'vless-ws' || value === 'vless-grpc' || value === 'vmess' ||
     value === 'trojan' || value === 'ss2022' || value === 'tuic' || value === 'shadowtls' ||
-    value === 'amneziawg'
+    value === 'amneziawg' || value === 'mtproto' || value === 'http' || value === 'socks' ||
+    value === 'dokodemo' || value === 'tun'
     ? value
     : 'anytls';
 }
 /** Xray-family protocols (1.1.6 Reality, 1.1.8 WS/gRPC/VMess). */
 export function isXrayProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'vless' || v === 'vless-ws' || v === 'vless-grpc' || v === 'vmess';
+  return v === 'vless' || v === 'vless-ws' || v === 'vless-grpc' || v === 'vmess' ||
+    v === 'mtproto' || v === 'dokodemo';
+}
+/** Trojan with a non-TCP transport runs on Xray (sing-box trojan has no
+ *  mKCP/HTTPUpgrade/XHTTP server transport); plain Trojan stays sing-box. */
+export function isXrayConfig(cfg: { protocol?: unknown; transport?: unknown }): boolean {
+  const v = normalizeProtocol(cfg.protocol);
+  if (isXrayProtocol(v)) return true;
+  return v === 'trojan' && normalizeTransport(cfg.transport) !== 'tcp';
 }
 /** sing-box server protocols (1.1.9 Trojan + Shadowsocks 2022). */
 export function isSingBoxProtocol(p: unknown): boolean {
   const v = normalizeProtocol(p);
-  return v === 'trojan' || v === 'ss2022' || v === 'tuic' || v === 'shadowtls';
+  return v === 'trojan' || v === 'ss2022' || v === 'tuic' || v === 'shadowtls' ||
+    v === 'http' || v === 'socks' || v === 'tun';
 }
 /** UDP-only protocols (own UDP port, ufw UDP rules). */
 export function isUdpProtocol(p: unknown): boolean {
@@ -633,16 +652,17 @@ export function isKernelProtocol(p: unknown): boolean {
 }
 /** UUID-credential protocols (client UUID stored in password). */
 export function isUuidProtocol(p: unknown): boolean {
-  return isXrayProtocol(p);
+  const v = normalizeProtocol(p);
+  return v === 'vless' || v === 'vless-ws' || v === 'vless-grpc' || v === 'vmess';
 }
 /** Display/order rank: TCP protocols first (AnyTLS default), then SSH, then UDP. */
 export function protocolRank(p: unknown): number {
   const v = normalizeProtocol(p);
-  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : v === 'tuic' ? 10 : 11;
+  return v === 'anytls' ? 0 : v === 'vless' ? 1 : v === 'vless-ws' ? 2 : v === 'vless-grpc' ? 3 : v === 'vmess' ? 4 : v === 'trojan' ? 5 : v === 'ss2022' ? 6 : v === 'shadowtls' ? 7 : v === 'ssh' ? 8 : v === 'hysteria2' ? 9 : v === 'tuic' ? 10 : v === 'mtproto' ? 12 : v === 'http' ? 13 : v === 'socks' ? 14 : v === 'dokodemo' ? 15 : v === 'tun' ? 16 : 11;
 }
 export function protocolLabel(p: unknown): string {
   const v = normalizeProtocol(p);
-  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : v === 'amneziawg' ? 'AmneziaWG' : 'AnyTLS';
+  return v === 'hysteria2' ? 'Hysteria2' : v === 'ssh' ? 'SSH' : v === 'vless' ? 'VLESS Reality' : v === 'vless-ws' ? 'VLESS WebSocket' : v === 'vless-grpc' ? 'VLESS gRPC' : v === 'vmess' ? 'VMess' : v === 'trojan' ? 'Trojan' : v === 'ss2022' ? 'Shadowsocks 2022' : v === 'tuic' ? 'TUIC' : v === 'shadowtls' ? 'ShadowTLS' : v === 'amneziawg' ? 'AmneziaWG' : v === 'mtproto' ? 'MTProto' : v === 'http' ? 'HTTP' : v === 'socks' ? 'SOCKS5 / Mixed' : v === 'dokodemo' ? 'Dokodemo-door' : v === 'tun' ? 'TUN' : 'AnyTLS';
 }
 
 /** Group key of a config: explicit groupId, else its remark (legacy rows). */
@@ -672,6 +692,9 @@ export function groupMembers<T extends Pick<StoredConfig, 'id' | 'groupId' | 're
 export const SHARED_INBOUND_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
   'ss2022', 'shadowtls', 'ssh', 'hysteria2', 'tuic', 'amneziawg',
+  // 1.2.36: mtproto users[], http/socks users[] share one port;
+  // dokodemo/tun have no per-user auth, so they are not shared.
+  'mtproto', 'http', 'socks',
 ];
 export function isSharedInboundProtocol(p: unknown): boolean {
   return SHARED_INBOUND_PROTOCOLS.includes(normalizeProtocol(p));
@@ -769,6 +792,17 @@ export interface StoredInbound {
   portHopping?: boolean;
   hopIntervalSec?: number;
   tuicCongestion?: TuicCongestion;
+  /** 1.2.36 transport (vless/vmess/trojan) + fallbacks + dokodemo target. */
+  transport?: TransportType;
+  transportPath?: string;
+  transportHost?: string;
+  mkcpHeaderType?: string;
+  mkcpSeed?: string;
+  xhttpMode?: string;
+  fallbacks?: InboundFallback[];
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
   /** Included in the default set for new/sales users. */
   isDefault: boolean;
   /** Created by the 1.2.35 migration from historical twins. */
@@ -787,6 +821,11 @@ export function inboundTransportOf(protocol: unknown): string {
     : p === 'hysteria2' || p === 'tuic' ? 'QUIC / UDP'
     : p === 'amneziawg' ? 'UDP (kernel)'
     : p === 'ssh' ? 'TCP (SSH)'
+    : p === 'mtproto' ? 'TCP (MTProto)'
+    : p === 'http' ? 'TCP (HTTP proxy)'
+    : p === 'socks' ? 'TCP+UDP (SOCKS5/Mixed)'
+    : p === 'dokodemo' ? 'TCP+UDP (port forward)'
+    : p === 'tun' ? 'TUN (not started, see capability)'
     : 'TCP + TLS';
 }
 
@@ -828,6 +867,11 @@ export function normalizeStoredInbound(raw: unknown): StoredInbound | null {
     portHopping: r.portHopping === true ? true : undefined,
     hopIntervalSec: typeof r.hopIntervalSec === 'number' && r.hopIntervalSec >= 5 && r.hopIntervalSec <= 120 ? r.hopIntervalSec : undefined,
     tuicCongestion: normalizeProtocol(r.protocol) === 'tuic' ? normalizeTuicCongestion(r.tuicCongestion as TuicCongestion) : undefined,
+    ...(transportAppliesTo(normalizeProtocol(r.protocol)) ? normalizeTransportSettings(r) : {}),
+    fallbacks: normalizeFallbacks(r.fallbacks).length ? normalizeFallbacks(r.fallbacks) : undefined,
+    dokodemoAddress: normalizeProtocol(r.protocol) === 'dokodemo' && typeof r.dokodemoAddress === 'string' && r.dokodemoAddress.trim() ? r.dokodemoAddress.trim().slice(0, 253) : undefined,
+    dokodemoPort: normalizeProtocol(r.protocol) === 'dokodemo' && typeof r.dokodemoPort === 'number' && Number.isInteger(r.dokodemoPort) && r.dokodemoPort >= 1 && r.dokodemoPort <= 65535 ? r.dokodemoPort : undefined,
+    dokodemoNetwork: normalizeProtocol(r.protocol) === 'dokodemo' && ['tcp', 'udp', 'tcp,udp'].includes(String(r.dokodemoNetwork)) ? String(r.dokodemoNetwork) : undefined,
     isDefault: r.isDefault !== false,
     legacy: r.legacy === true ? true : undefined,
     createdAt: typeof r.createdAt === 'string' ? r.createdAt : now,
@@ -1056,6 +1100,28 @@ export interface StoredConfig {
    *  never a silent hard cut. */
   ipLimit?: number;
   trustedIps?: string[];
+  /** 1.2.36: Xray transport for vless/vmess/trojan (tcp = historical). */
+  transport?: TransportType;
+  transportPath?: string;
+  transportHost?: string;
+  mkcpHeaderType?: string;
+  mkcpSeed?: string;
+  xhttpMode?: string;
+  /** 1.2.36 one-port fallback list (Xray fallbacks). */
+  fallbacks?: InboundFallback[];
+  /** 1.2.36 dokodemo-door fixed target. */
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
+  /** 1.2.36 scheduled auto-renew: extend by N days at expiry (0/absent=off). */
+  autoRenewDays?: number;
+  autoRenewResetTraffic?: boolean;
+  lastAutoRenewAt?: string | null;
+  /** 1.2.36 hard IP/HWID enforcement state (only when admin opted in). */
+  ipBlocked?: boolean;
+  ipBlockedReason?: string;
+  hwidLimit?: number;
+  seenHwids?: string[];
 }
 
 /** One external subscription source merged into a config (1.2.4). */
@@ -1125,6 +1191,10 @@ export interface AppData {
   /** First-class inbounds (1.2.35): templates created/edited in the
    *  Inbounds section; user configs are their clients/memberships. */
   inbounds?: StoredInbound[];
+  /** 1.2.36 Sanaei superset settings (sub template, panel bot, nodes,
+   *  IP enforcement opt-in, PostgreSQL placeholder). Secrets inside are
+   *  write-only and stripped from backup exports. */
+  sanaei?: SanaeiSettings;
   /** Login guard (1.2.14): per-IP failure/block records, persisted so
    *  a panel restart does not clear a block. */
   loginGuard?: LoginGuardRecord[];
@@ -2577,6 +2647,10 @@ export function stripBackupSecrets<T extends Record<string, any>>(data: T): T {
   if (clone.sales && typeof clone.sales === 'object') {
     clone.sales = { locationOutboundIds: clone.sales.locationOutboundIds || [] };
   }
+  // 1.2.36: panel-bot token/webhook and node tokens never leave in a backup.
+  if (clone.sanaei && typeof clone.sanaei === 'object') {
+    clone.sanaei = stripSanaeiSecrets(clone.sanaei);
+  }
   return clone as T;
 }
 
@@ -2819,12 +2893,16 @@ export interface RoutingRule {
   ips: string[];
   protocols: RoutingProtocol[];
   network: 'any' | 'tcp' | 'udp';
+  /** 1.2.36: target a load balancer instead of a single outbound. */
+  balancerId?: string;
 }
 
 export interface OutboundSettings {
   outbounds: OutboundDef[];
   defaultOutboundId: string;
   rules: RoutingRule[];
+  /** 1.2.36 load balancers (Xray balancers / sing-box urltest). */
+  balancers?: BalancerDef[];
   /** Psiphon base config JSON pasted by the admin (1.2.13). Write-only:
    *  stored server-side, never returned; the panel only overwrites
    *  EgressRegion/LocalSocksProxyPort/ListenInterface/DataRootDirectory
@@ -3240,11 +3318,14 @@ function sanitizeRoutingRule(raw: unknown, knownIds: Set<string>): RoutingRule |
     ? raw.outboundId
     : DIRECT_OUTBOUND_ID;
   const name = cleanOutboundName(raw.name);
+  const balancerId = typeof raw.balancerId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.balancerId)
+    ? raw.balancerId : undefined;
   return {
     id: raw.id,
     name: name && !hasControlChars(name) ? name : 'Rule',
     enabled: raw.enabled !== false,
     outboundId, domains, ips, protocols, network,
+    ...(balancerId ? { balancerId } : {}),
   };
 }
 
@@ -3295,8 +3376,10 @@ export function normalizeOutboundSettings(raw: unknown): OutboundSettings {
       ? stored.defaultOutboundId
       : DIRECT_OUTBOUND_ID;
   const psiphonBaseConfig = stored ? validatePsiphonBaseConfig(stored.psiphonBaseConfig) : null;
+  const balancers = normalizeBalancers(stored?.balancers, new Set(outbounds.map((o) => o.id)));
   return {
     outbounds, defaultOutboundId, rules,
+    ...(balancers.length ? { balancers } : {}),
     ...(psiphonBaseConfig ? { psiphonBaseConfig } : {}),
   };
 }
@@ -3530,6 +3613,8 @@ export function validateOutboundSettingsInput(
     rules.push({
       id, name, enabled: raw.enabled !== false, outboundId: target.id,
       domains: domains.value, ips: ips.value, protocols, network,
+      ...(typeof raw.balancerId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.balancerId)
+        ? { balancerId: raw.balancerId } : {}),
     });
   }
   for (const kind of ['tor', 'psiphon'] as const) {
@@ -3555,10 +3640,17 @@ export function validateOutboundSettingsInput(
       ? validatePsiphonBaseConfig(existing.psiphonBaseConfig) || undefined
       : undefined;
   }
+  const balancers = normalizeBalancers(
+    (input as Record<string, unknown>).balancers !== undefined
+      ? (input as Record<string, unknown>).balancers
+      : existing?.balancers,
+    new Set(outbounds.map((o) => o.id)),
+  );
   return {
     ok: true,
     value: {
       outbounds, defaultOutboundId, rules,
+      ...(balancers.length ? { balancers } : {}),
       ...(psiphonBaseConfig ? { psiphonBaseConfig } : {}),
     },
   };
@@ -4173,6 +4265,7 @@ export function outboundEngineMatrix(): OutboundEngineSupport[] {
   const protocols: ConfigProtocol[] = [
     'anytls', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan',
     'ss2022', 'shadowtls', 'tuic', 'hysteria2', 'ssh', 'amneziawg',
+    'mtproto', 'http', 'socks', 'dokodemo', 'tun',
   ];
   return protocols.map((p) => outboundEngineSupport(p, false));
 }
@@ -4191,7 +4284,7 @@ export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
  *  their location twins. */
 export function supportsLocationEgress(protocol: unknown): boolean {
   const p = normalizeProtocol(protocol);
-  if (p === 'tuic' || p === 'hysteria2') return false;
+  if (p === 'tuic' || p === 'hysteria2' || p === 'tun' || p === 'dokodemo') return false;
   const s = outboundEngineSupport(p, false);
   return s.tor && s.psiphon;
 }
@@ -4231,6 +4324,7 @@ export interface OutboundView {
   outbounds: OutboundViewEntry[];
   defaultOutboundId: string;
   rules: RoutingRule[];
+  balancers: BalancerDef[];
   engines: OutboundEngineSupport[];
   routingActive: boolean;
   /** Psiphon base config present? (value itself never leaves, 1.2.13) */
@@ -4269,6 +4363,7 @@ export function buildOutboundView(
     }),
     defaultOutboundId: s.defaultOutboundId,
     rules: s.rules,
+    balancers: s.balancers || [],
     engines: outboundEngineMatrix(),
     routingActive: isOutboundRoutingActive(s),
     hasPsiphonBaseConfig: Boolean(s.psiphonBaseConfig),
@@ -4298,6 +4393,7 @@ interface EffectiveOutbounds {
   list: OutboundDef[];
   defaultId: string;
   rules: RoutingRule[];
+  balancers: BalancerDef[];
   active: boolean;
 }
 
@@ -4318,8 +4414,18 @@ function effectiveOutbounds(
   );
   const ids = new Set(list.map((o) => o.id));
   const defaultId = ids.has(s.defaultOutboundId) ? s.defaultOutboundId : DIRECT_OUTBOUND_ID;
+  // 1.2.36 balancers: only members this engine can actually emit.
+  const balancers = (support.chain ? activeBalancers(s.balancers) : [])
+    .map((b) => ({
+      ...b,
+      outboundIds: b.outboundIds.filter((id) => ids.has(id)),
+      fallbackOutboundId: b.fallbackOutboundId && ids.has(b.fallbackOutboundId) ? b.fallbackOutboundId : undefined,
+    }))
+    .filter((b) => b.outboundIds.length > 0);
+  const balancerIds = new Set(balancers.map((b) => b.id));
   const rules = s.rules
-    .filter((r) => r.enabled && ids.has(r.outboundId))
+    .filter((r) => r.enabled && (ids.has(r.outboundId) || (r.balancerId && balancerIds.has(r.balancerId))))
+    .map((r) => (r.balancerId && !balancerIds.has(r.balancerId) ? { ...r, balancerId: undefined } : r))
     .map((r) => ({
       ...r,
       protocols: r.protocols.filter((p) => support.protocolRouting.includes(p)),
@@ -4330,16 +4436,18 @@ function effectiveOutbounds(
   // Only emit outbounds that can actually be selected (default, rule
   // targets, direct): an unused WARP endpoint would otherwise start
   // handshaking on every core for no reason.
-  const usedIds = new Set([DIRECT_OUTBOUND_ID, defaultId, ...rules.map((r) => r.outboundId)]);
+  const usedIds = new Set([DIRECT_OUTBOUND_ID, defaultId, ...rules.map((r) => r.outboundId),
+    ...balancers.flatMap((b) => [...b.outboundIds, ...(b.fallbackOutboundId ? [b.fallbackOutboundId] : [])])]);
   // A Tailscale endpoint is always emitted on sing-box: the automatic
   // 100.64.0.0/10 tailnet route must work even when it is neither the
   // default nor a rule target. (WARP stays unused-until-selected.)
   for (const o of list) if (o.type === 'tailscale') usedIds.add(o.id);
   const emitted = list.filter((o) => usedIds.has(o.id));
   return {
-    list: emitted, defaultId, rules,
+    list: emitted, defaultId, rules, balancers,
     active:
       defaultId !== DIRECT_OUTBOUND_ID || rules.length > 0 ||
+      rules.some((r) => r.balancerId) ||
       emitted.some((o) => o.type === 'tailscale'),
   };
 }
@@ -4415,12 +4523,21 @@ export function buildSingBoxOutboundParts(
       });
     }
   }
+  // 1.2.36: sing-box equivalent of a balancer is a urltest group.
+  for (const b of eff.balancers) {
+    outbounds.push({
+      type: 'urltest', tag: balancerTag(b.id),
+      outbounds: b.outboundIds.map((id) => outboundTag(id)),
+      url: b.probeUrl || 'https://www.gstatic.com/generate_204',
+      interval: `${b.probeIntervalSec || 180}s`, tolerance: 50,
+    });
+  }
   const routeRules: Array<Record<string, unknown>> = [];
   if (eff.rules.some((r) => r.domains.length > 0 || r.protocols.length > 0)) {
     routeRules.push({ action: 'sniff', timeout: '1s' });
   }
   for (const rule of eff.rules) {
-    const tag = outboundTag(rule.outboundId);
+    const tag = rule.balancerId ? balancerTag(rule.balancerId) : outboundTag(rule.outboundId);
     const network = rule.network !== 'any' ? { network: rule.network } : {};
     // OR semantics: one core rule per condition group.
     if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, outbound: tag });
@@ -4461,6 +4578,7 @@ export function buildSingBoxOutboundParts(
 export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
   outbounds: Array<Record<string, unknown>>;
   routing: Record<string, unknown>;
+  observatory?: Record<string, unknown>;
 } {
   const eff = effectiveOutbounds(settings, 'xray');
   const direct = { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } };
@@ -4514,15 +4632,17 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
   ];
   const rules: Array<Record<string, unknown>> = [];
   for (const rule of eff.rules) {
-    const tag = outboundTag(rule.outboundId);
+    const target = rule.balancerId
+      ? { balancerTag: balancerTag(rule.balancerId) }
+      : { outboundTag: outboundTag(rule.outboundId) };
     const network = rule.network !== 'any' ? { network: rule.network } : {};
     if (rule.domains.length) {
-      rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, outboundTag: tag });
+      rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, ...target });
     }
-    if (rule.ips.length) rules.push({ type: 'field', ip: rule.ips, ...network, outboundTag: tag });
-    if (rule.protocols.length) rules.push({ type: 'field', protocol: rule.protocols, ...network, outboundTag: tag });
+    if (rule.ips.length) rules.push({ type: 'field', ip: rule.ips, ...network, ...target });
+    if (rule.protocols.length) rules.push({ type: 'field', protocol: rule.protocols, ...network, ...target });
     if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
-      rules.push({ type: 'field', network: rule.network, outboundTag: tag });
+      rules.push({ type: 'field', network: rule.network, ...target });
     }
   }
   rules.push({ type: 'field', ip: ['geoip:private'], outboundTag: 'block' });
@@ -4532,7 +4652,23 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
   if (defaultDef && isLocationOutboundType(defaultDef.type)) {
     rules.push({ type: 'field', network: 'udp', outboundTag: 'direct' });
   }
-  return { outbounds: ordered, routing: { domainStrategy: 'IPIfNonMatch', rules } };
+  const routing: Record<string, unknown> = { domainStrategy: 'IPIfNonMatch', rules };
+  let observatory: Record<string, unknown> | undefined;
+  if (eff.balancers.length) {
+    routing.balancers = eff.balancers.map((b) => ({
+      tag: balancerTag(b.id),
+      selector: b.outboundIds.map((id) => outboundTag(id)),
+      strategy: { type: b.strategy },
+      ...(b.fallbackOutboundId ? { fallbackTag: outboundTag(b.fallbackOutboundId) } : {}),
+    }));
+    observatory = {
+      subjectSelector: [...new Set(eff.balancers.flatMap((b) => b.outboundIds.map((id) => outboundTag(id))))],
+      probeUrl: eff.balancers[0].probeUrl || 'https://www.gstatic.com/generate_204',
+      probeInterval: `${eff.balancers[0].probeIntervalSec || 180}s`,
+      enableConcurrency: true,
+    };
+  }
+  return { outbounds: ordered, routing, ...(observatory ? { observatory } : {}) };
 }
 
 function hysteriaOutboundName(id: string): string {
@@ -5629,6 +5765,20 @@ export interface NormalizedConfigInput {
   outboundId?: string;
   /** Device limit (1.2.14); 0 = unlimited, warning-only. */
   deviceLimit: number;
+  /** 1.2.36 transport + fallbacks + dokodemo + auto-renew. */
+  transport: TransportType;
+  transportPath?: string;
+  transportHost?: string;
+  mkcpHeaderType?: string;
+  mkcpSeed?: string;
+  xhttpMode?: string;
+  fallbacks: InboundFallback[];
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
+  autoRenewDays: number;
+  autoRenewResetTraffic: boolean;
+  hwidLimit: number;
 }
 
 export function validateConfigInput(
@@ -5648,8 +5798,8 @@ export function validateConfigInput(
   // protocol (1.1.0): missing = anytls for legacy clients/data.
   let protocol: ConfigProtocol = 'anytls';
   if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
-    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg'].includes(input.protocol as string)) {
-      return fail("protocol must be 'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls' or 'amneziawg'", 'protocol');
+    if (!['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg', 'mtproto', 'http', 'socks', 'dokodemo', 'tun'].includes(input.protocol as string)) {
+      return fail("protocol must be a known TipUI protocol", 'protocol');
     }
     protocol = input.protocol as ConfigProtocol;
   }
@@ -5680,6 +5830,9 @@ export function validateConfigInput(
   }
   if (isUuidProtocol(protocol) && password !== undefined && !isValidUuid(password)) {
     return fail('VLESS/VMess password must be a UUID (leave empty to generate one)', 'password');
+  }
+  if (protocol === 'mtproto' && password !== undefined && !isValidMtprotoSecret(password)) {
+    return fail('MTProto secret must be 32 hex characters (leave empty to generate one)', 'password');
   }
   // TUIC (1.2.1): separate UUID + password; congestion selectable, bbr default.
   let tuicUuid: string | undefined;
@@ -5720,15 +5873,15 @@ export function validateConfigInput(
       }
       sni = input.sni.trim().toLowerCase();
     }
-  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022' || protocol === 'amneziawg') {
-    // SSH/WS/gRPC/VMess/SS2022/AmneziaWG have no user-chosen SNI.
+  } else if (protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'ss2022' || protocol === 'amneziawg' || protocol === 'mtproto' || protocol === 'http' || protocol === 'socks' || protocol === 'dokodemo' || protocol === 'tun') {
+    // SSH/WS/gRPC/VMess/SS2022/AmneziaWG/MTProto/HTTP/SOCKS/Dokodemo/TUN: no SNI.
     sni = '';
   } else if (input.sni !== undefined && input.sni !== null) {
     if (typeof input.sni !== 'string') return fail('sni must be a string', 'sni');
     sni = input.sni.trim().toLowerCase();
   }
   if (sni === '') {
-    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic' || protocol === 'amneziawg') {
+    if (protocol === 'hysteria2' || protocol === 'ssh' || protocol === 'vless-ws' || protocol === 'vless-grpc' || protocol === 'vmess' || protocol === 'trojan' || protocol === 'ss2022' || protocol === 'tuic' || protocol === 'amneziawg' || protocol === 'mtproto' || protocol === 'http' || protocol === 'socks' || protocol === 'dokodemo' || protocol === 'tun') {
       // Hysteria2 TLS server_name must match its real/self-signed cert;
       // the AnyTLS camouflage SNI scan does not apply. Empty = host/domain.
     } else if (protocol === 'vless' || protocol === 'shadowtls') {
@@ -5900,7 +6053,56 @@ export function validateConfigInput(
   const externalSubsChecked = validateExternalSubs(input.externalSubs);
   if (!externalSubsChecked.ok) return fail(externalSubsChecked.error || 'invalid externalSubs', 'externalSubs');
 
-  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, awgAddress, outboundId, deviceLimit } };
+  // 1.2.36: transport (vless/vmess/trojan), fallbacks, dokodemo, auto-renew.
+  let transportSettings: TransportSettings = {};
+  if (input.transport !== undefined && input.transport !== null && input.transport !== '') {
+    if (!['tcp', 'mkcp', 'httpupgrade', 'xhttp'].includes(input.transport as string)) {
+      return fail("transport must be 'tcp', 'mkcp', 'httpupgrade' or 'xhttp'", 'transport');
+    }
+    if (input.transport !== 'tcp' && !transportAppliesTo(protocol)) {
+      return fail('mKCP/HTTPUpgrade/XHTTP transports apply to VLESS, VMess and Trojan only', 'transport');
+    }
+    transportSettings = normalizeTransportSettings(input);
+  }
+  let fallbacks: InboundFallback[] = [];
+  if (input.fallbacks !== undefined && input.fallbacks !== null) {
+    if (!Array.isArray(input.fallbacks)) return fail('fallbacks must be an array', 'fallbacks');
+    fallbacks = normalizeFallbacks(input.fallbacks);
+    if (fallbacks.length !== Math.min(input.fallbacks.length, 8)) {
+      return fail('each fallback needs a destPort between 1 and 65535', 'fallbacks');
+    }
+  }
+  let dokodemoAddress: string | undefined;
+  let dokodemoPort: number | undefined;
+  let dokodemoNetwork: string | undefined;
+  if (protocol === 'dokodemo') {
+    dokodemoAddress = typeof input.dokodemoAddress === 'string' && input.dokodemoAddress.trim()
+      ? input.dokodemoAddress.trim().toLowerCase() : '127.0.0.1';
+    if (!isValidHost(dokodemoAddress)) return fail('dokodemoAddress must be a valid hostname or IP', 'dokodemoAddress');
+    dokodemoPort = typeof input.dokodemoPort === 'number' ? input.dokodemoPort : 443;
+    if (!Number.isInteger(dokodemoPort) || dokodemoPort < 1 || dokodemoPort > 65535) {
+      return fail('dokodemoPort must be between 1 and 65535', 'dokodemoPort');
+    }
+    dokodemoNetwork = ['tcp', 'udp', 'tcp,udp'].includes(String(input.dokodemoNetwork))
+      ? String(input.dokodemoNetwork) : 'tcp,udp';
+  }
+  let autoRenewDays = 0;
+  if (input.autoRenewDays !== undefined && input.autoRenewDays !== null) {
+    if (typeof input.autoRenewDays !== 'number' || !Number.isInteger(input.autoRenewDays) || input.autoRenewDays < 0 || input.autoRenewDays > 3650) {
+      return fail('autoRenewDays must be an integer between 0 and 3650', 'autoRenewDays');
+    }
+    autoRenewDays = input.autoRenewDays;
+  }
+  const autoRenewResetTraffic = input.autoRenewResetTraffic !== false;
+  let hwidLimit = 0;
+  if (input.hwidLimit !== undefined && input.hwidLimit !== null) {
+    if (typeof input.hwidLimit !== 'number' || !Number.isInteger(input.hwidLimit) || input.hwidLimit < 0 || input.hwidLimit > 100) {
+      return fail('hwidLimit must be an integer between 0 and 100', 'hwidLimit');
+    }
+    hwidLimit = input.hwidLimit;
+  }
+
+  return { ok: true, value: { remark, protocol, port, password, sni, sniList: protocol === 'anytls' || protocol === 'vless' ? sniList : sni ? [sni] : [], trafficLimitGB, expireDays, notes, tags, insecure, obfsEnabled, obfsPassword, portHopping, portRangeEnd, hopIntervalSec, tlsSource, tuicUuid, tuicCongestion, userGroup, expireOnFirstUse, trafficResetDays, extraHosts: extraHostsChecked.value, externalSubs: externalSubsChecked.value, awgAddress, outboundId, deviceLimit, transport: normalizeTransport(transportSettings.transport), transportPath: transportSettings.transportPath, transportHost: transportSettings.transportHost, mkcpHeaderType: transportSettings.mkcpHeaderType, mkcpSeed: transportSettings.mkcpSeed, xhttpMode: transportSettings.xhttpMode, fallbacks, dokodemoAddress, dokodemoPort, dokodemoNetwork, autoRenewDays, autoRenewResetTraffic, hwidLimit } };
 }
 
 // ---------------------------------------------------------------------------
@@ -6195,6 +6397,17 @@ export interface LinkParams {
   /** Subscription entry label for location rotation (1.2.22), e.g.
    *  'Direct' or 'Tor DE' / 'Psiphon US'; appended to the entry tag. */
   locationLabel?: string;
+  /** 1.2.36 transport + new-protocol fields. */
+  transport?: TransportType;
+  transportPath?: string;
+  transportHost?: string;
+  mkcpHeaderType?: string;
+  mkcpSeed?: string;
+  xhttpMode?: string;
+  proxyUsername?: string;
+  dokodemoAddress?: string;
+  dokodemoPort?: number;
+  dokodemoNetwork?: string;
 }
 
 /** One params entry per address: main host first, then extraHosts
@@ -6376,6 +6589,10 @@ export function buildSshdConfig(opts: { port: number; username: string; username
 }
 
 export function generateVlessRealityLink(params: LinkParams): string {
+  if (normalizeTransport(params.transport) !== 'tcp') {
+    const q = new URLSearchParams({ encryption: 'none', security: 'none', ...transportLinkParams(params) });
+    return `vless://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${q.toString()}#${encodeURIComponent(params.remark)}`;
+  }
   const query = new URLSearchParams();
   query.set('encryption', 'none');
   query.set('flow', REALITY_FLOW);
@@ -6394,6 +6611,7 @@ export function generateVlessRealityLink(params: LinkParams): string {
 export function buildXrayRealityServerConfig(opts: {
   port: number; uuid: string; uuids?: string[]; sni: string; privateKey: string; shortId: string;
   outboundSettings?: OutboundSettings | null;
+  fallbacks?: InboundFallback[];
 }): Record<string, unknown> {
   const dest = effectiveSni(opts.sni || DEFAULT_REALITY_SNI);
   const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
@@ -6401,7 +6619,10 @@ export function buildXrayRealityServerConfig(opts: {
     log: { loglevel: 'warning' },
     inbounds: [{
       tag: 'vless-reality-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
-      settings: { clients: uuids.map((id) => ({ id, flow: REALITY_FLOW })), decryption: 'none' },
+      settings: {
+        clients: uuids.map((id) => ({ id, flow: REALITY_FLOW })), decryption: 'none',
+        ...(xrayFallbacks(opts.fallbacks).length ? { fallbacks: xrayFallbacks(opts.fallbacks) } : {}),
+      },
       streamSettings: {
         network: 'tcp', security: 'reality', sockopt: XRAY_SOCKOPT,
         realitySettings: {
@@ -6459,10 +6680,17 @@ export function generateVlessGrpcLink(params: LinkParams): string {
 
 /** VMess AEAD link (1.1.8): vmess:// + base64 JSON (v2rayN format). */
 export function generateVmessLink(params: LinkParams): string {
+  const t = normalizeTransport(params.transport);
   const payload = {
     v: '2', ps: params.remark, add: params.host, port: String(params.port),
-    id: params.password, aid: '0', scy: 'auto', net: 'tcp', type: 'none',
-    host: '', path: '', tls: '', sni: '', alpn: '', fp: '',
+    id: params.password, aid: '0', scy: 'auto',
+    net: t === 'tcp' ? 'tcp' : t,
+    type: t === 'mkcp' ? (params.mkcpHeaderType || 'none') : 'none',
+    host: params.transportHost || '',
+    path: t === 'httpupgrade' || t === 'xhttp' ? (params.transportPath || '/tip-x') : '',
+    tls: '', sni: '', alpn: '', fp: '',
+    ...(t === 'xhttp' ? { mode: params.xhttpMode || 'auto' } : {}),
+    ...(t === 'mkcp' && params.mkcpSeed ? { seed: params.mkcpSeed } : {}),
   };
   return `vmess://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}`;
 }
@@ -6474,13 +6702,81 @@ export function buildXrayServerConfig(opts: {
   sni?: string; privateKey?: string; shortId?: string;
   wsPath?: string; grpcServiceName?: string;
   outboundSettings?: OutboundSettings | null;
+  /** 1.2.36 */
+  transport?: TransportType; transportPath?: string; transportHost?: string;
+  mkcpHeaderType?: string; mkcpSeed?: string; xhttpMode?: string;
+  fallbacks?: InboundFallback[];
+  users?: Array<{ name: string; password: string }>;
+  dokodemoAddress?: string; dokodemoPort?: number; dokodemoNetwork?: string;
+  certFile?: string; keyFile?: string; serverName?: string;
 }): Record<string, unknown> {
   const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
+  const transport = normalizeTransport(opts.transport);
+  // 1.2.36 new Xray protocols.
+  if (opts.protocol === 'mtproto' || opts.protocol === 'dokodemo') {
+    const inbound: Record<string, unknown> = opts.protocol === 'mtproto'
+      ? {
+          tag: 'mtproto-in', listen: '0.0.0.0', port: opts.port, protocol: 'mtproto',
+          settings: {
+            users: (opts.users?.length ? opts.users : [{ name: 'user', password: opts.uuid }])
+              .map((u) => ({ email: u.name, secret: u.password })),
+          },
+        }
+      : {
+          tag: 'dokodemo-in', listen: '0.0.0.0', port: opts.port, protocol: 'dokodemo-door',
+          settings: {
+            address: opts.dokodemoAddress || '127.0.0.1',
+            port: opts.dokodemoPort || 443,
+            network: opts.dokodemoNetwork || 'tcp,udp',
+            followRedirect: false,
+          },
+        };
+    inbound.sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'] };
+    return {
+      log: { loglevel: 'warning' },
+      inbounds: [inbound],
+      policy: XRAY_POLICY,
+      ...buildXrayOutboundParts(opts.outboundSettings),
+    };
+  }
+  // 1.2.36 transports for vless/vmess/trojan.
+  if (transport !== 'tcp' && transportAppliesTo(opts.protocol)) {
+    const fallbacks = xrayFallbacks(opts.fallbacks);
+    const settings: Record<string, unknown> =
+      opts.protocol === 'trojan'
+        ? {
+            clients: (opts.users?.length ? opts.users : [{ name: 'user', password: opts.uuid }])
+              .map((u) => ({ password: u.password, email: u.name })),
+            ...(fallbacks.length ? { fallbacks } : {}),
+          }
+        : opts.protocol === 'vmess'
+          ? { clients: uuids.map((id) => ({ id, alterId: 0 })) }
+          : {
+              clients: uuids.map((id) => ({ id })), decryption: 'none',
+              ...(fallbacks.length ? { fallbacks } : {}),
+            };
+    const inbound: Record<string, unknown> = {
+      tag: `${opts.protocol}-${transport}-in`, listen: '0.0.0.0', port: opts.port,
+      protocol: opts.protocol, settings,
+      streamSettings: {
+        ...xrayStreamSettingsForTransport(opts, 'none'),
+        sockopt: XRAY_SOCKOPT,
+      },
+      sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
+    };
+    return {
+      log: { loglevel: 'warning' },
+      inbounds: [inbound],
+      policy: XRAY_POLICY,
+      ...buildXrayOutboundParts(opts.outboundSettings),
+    };
+  }
   if (opts.protocol === 'vless') {
     return buildXrayRealityServerConfig({
       port: opts.port, uuid: opts.uuid, uuids, sni: opts.sni || DEFAULT_REALITY_SNI,
       privateKey: opts.privateKey || '', shortId: opts.shortId || '',
       outboundSettings: opts.outboundSettings,
+      fallbacks: opts.fallbacks,
     });
   }
   const inbound: Record<string, unknown> =
@@ -6509,6 +6805,10 @@ export function buildXrayServerConfig(opts: {
           };
   inbound.sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'] };
   (inbound.streamSettings as Record<string, unknown>).sockopt = XRAY_SOCKOPT;
+  const fallbacks = xrayFallbacks(opts.fallbacks);
+  if (fallbacks.length && (opts.protocol === 'vless-ws' || opts.protocol === 'vless-grpc')) {
+    (inbound.settings as Record<string, unknown>).fallbacks = fallbacks;
+  }
   return {
     log: { loglevel: 'warning' },
     inbounds: [inbound],
@@ -6523,7 +6823,11 @@ export function generateTrojanLink(params: LinkParams): string {
   const serverName = effectiveHysteriaServerName(params);
   if (serverName) query.set('sni', serverName);
   query.set('allowInsecure', effectiveCertPin(params) ? '1' : '0');
-  query.set('type', 'tcp');
+  if (normalizeTransport(params.transport) !== 'tcp') {
+    for (const [k, v] of Object.entries(transportLinkParams(params))) query.set(k, v);
+  } else {
+    query.set('type', 'tcp');
+  }
   return `trojan://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}?${query.toString()}#${encodeURIComponent(params.remark)}`;
 }
 
@@ -6637,6 +6941,22 @@ export function buildSingBoxServerConfig(opts: {
             certificate_path: opts.certFile || '',
             key_path: opts.keyFile || '',
           },
+        }
+      : opts.protocol === 'http' || opts.protocol === 'socks'
+      ? {
+          // 1.2.36: sing-box mixed = SOCKS5 + HTTP on one port with
+          // per-user auth. 'http' and 'socks' both use it; the link
+          // scheme differs, the wire behaviour is identical and honest.
+          type: 'mixed', tag: `${opts.protocol}-in`, listen: '::', listen_port: opts.port,
+          tcp_fast_open: true,
+          users: users.map((u) => ({ username: u.name, password: u.password })),
+        }
+      : opts.protocol === 'tun'
+      ? {
+          // Generated for completeness; the panel does not start TUN
+          // server inbounds (host routing capture, no per-user auth).
+          type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'],
+          auto_route: false, strict_route: false, stack: 'mixed',
         }
       : {
           type: 'trojan', tag: 'trojan-in', listen: '::', listen_port: opts.port, tcp_fast_open: true, multiplex: { enabled: true },
@@ -6776,6 +7096,8 @@ export function buildConsolidatedXrayServerConfig(
   const outboundsByTag = new Map<string, Record<string, unknown>>();
   const globalRules: Array<Record<string, unknown>> = [];
   const defaultRules: Array<Record<string, unknown>> = [];
+  const balancersByTag = new Map<string, Record<string, unknown>>();
+  let observatory: Record<string, unknown> | undefined;
   for (const entry of entries) {
     const { key, ...opts } = entry;
     const built = buildXrayServerConfig(opts) as {
@@ -6786,6 +7108,10 @@ export function buildConsolidatedXrayServerConfig(
     for (const inbound of built.inbounds) inbounds.push({ ...inbound, tag: key });
     for (const o of built.outbounds || []) {
       if (!outboundsByTag.has(String(o.tag))) outboundsByTag.set(String(o.tag), o);
+    }
+    if ((built as any).observatory && !observatory) observatory = (built as any).observatory;
+    for (const b of ((built.routing as any)?.balancers || []) as Array<Record<string, unknown>>) {
+      if (!balancersByTag.has(String(b.tag))) balancersByTag.set(String(b.tag), b);
     }
     let udpDirectFallback = false;
     for (const rule of built.routing?.rules || []) {
@@ -6817,12 +7143,14 @@ export function buildConsolidatedXrayServerConfig(
     outbounds: [direct, ...rest, block],
     routing: {
       domainStrategy: 'IPIfNonMatch',
+      ...(balancersByTag.size ? { balancers: [...balancersByTag.values()] } : {}),
       rules: [
         ...dedupeJson(globalRules),
         { type: 'field', ip: ['geoip:private'], outboundTag: 'block' },
         ...defaultRules,
       ],
     },
+    ...(observatory ? { observatory } : {}),
   };
 }
 
@@ -6877,6 +7205,35 @@ export function generateAmneziaWgClientConfig(params: LinkParams): string {
   return lines.join('\n');
 }
 
+/** MTProto link (1.2.36): tg://proxy deep link Telegram understands. */
+export function generateMtprotoLink(params: LinkParams): string {
+  const q = new URLSearchParams({ server: params.host, port: String(params.port), secret: params.password });
+  return `tg://proxy?${q.toString()}`;
+}
+/** HTTP proxy link (1.2.36). */
+export function generateHttpProxyLink(params: LinkParams): string {
+  const user = encodeURIComponent(params.proxyUsername || 'user');
+  return `http://${user}:${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
+}
+/** SOCKS5 link (1.2.36); the same port also speaks HTTP (mixed). */
+export function generateSocksLink(params: LinkParams): string {
+  const user = encodeURIComponent(params.proxyUsername || 'user');
+  return `socks5://${user}:${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark)}`;
+}
+/** Dokodemo-door has no share-link standard; this documents the forward. */
+export function generateDokodemoLink(params: LinkParams): string {
+  const q = new URLSearchParams({
+    address: params.dokodemoAddress || '127.0.0.1',
+    port: String(params.dokodemoPort || 443),
+    network: params.dokodemoNetwork || 'tcp,udp',
+  });
+  return `dokodemo://${hostForUrl(params.host)}:${params.port}?${q.toString()}#${encodeURIComponent(params.remark)}`;
+}
+/** TUN is client-side only; no honest share link exists. */
+export function generateTunLink(params: LinkParams): string {
+  return `tun://${hostForUrl(params.host)}:${params.port}#${encodeURIComponent(params.remark + ' (client-side TUN, not a server tunnel)')}`;
+}
+
 export function generateDirectLink(params: LinkParams): string {
   const p = normalizeProtocol(params.protocol);
   return p === 'hysteria2' ? generateHysteria2Link(params)
@@ -6890,6 +7247,11 @@ export function generateDirectLink(params: LinkParams): string {
     : p === 'tuic' ? generateTuicLink(params)
     : p === 'shadowtls' ? generateShadowTlsLink(params)
     : p === 'amneziawg' ? generateAmneziaWgClientConfig(params)
+    : p === 'mtproto' ? generateMtprotoLink(params)
+    : p === 'http' ? generateHttpProxyLink(params)
+    : p === 'socks' ? generateSocksLink(params)
+    : p === 'dokodemo' ? generateDokodemoLink(params)
+    : p === 'tun' ? generateTunLink(params)
     : generateAnyTlsLink(params);
 }
 
@@ -6999,6 +7361,27 @@ export function singBoxOutbounds(
 ): Record<string, unknown>[] {
   const tagBase = options.tagBase || 'proxy';
   const direct = options.includeDirect === false ? [] : [{ type: 'direct', tag: 'direct' }];
+  // 1.2.36: HTTP/SOCKS client outbounds; MTProto/Dokodemo/TUN and
+  // mKCP/XHTTP transports have no sing-box client outbound — they are
+  // filtered out of sing-box subscriptions (direct links carry them)
+  // and only reach here when they are the sole entry.
+  if (normalizeProtocol(params.protocol) === 'http' || normalizeProtocol(params.protocol) === 'socks') {
+    const isSocks = normalizeProtocol(params.protocol) === 'socks';
+    return [
+      {
+        type: isSocks ? 'socks' : 'http', tag: tagBase, server: params.host,
+        server_port: params.port,
+        username: params.proxyUsername || 'user', password: params.password,
+        ...(isSocks ? { version: '5' } : {}),
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (['mtproto', 'dokodemo', 'tun'].includes(normalizeProtocol(params.protocol)) ||
+      ['mkcp', 'xhttp'].includes(normalizeTransport(params.transport))) {
+    return [{ type: 'direct', tag: tagBase }, ...direct];
+  }
   if (normalizeProtocol(params.protocol) === 'hysteria2') {
     const serverName = effectiveHysteriaServerName(params);
     return [
@@ -7025,6 +7408,17 @@ export function singBoxOutbounds(
         ...(options.hiddify
           ? {}
           : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
+      },
+      ...direct,
+    ];
+  }
+  if (normalizeProtocol(params.protocol) === 'vless' && normalizeTransport(params.transport) === 'httpupgrade') {
+    return [
+      {
+        type: 'vless', tag: tagBase, server: params.host, server_port: params.port,
+        uuid: params.password, packet_encoding: 'xudp',
+        transport: { type: 'httpupgrade', path: params.transportPath || '/tip-x', ...(params.transportHost ? { host: params.transportHost } : {}) },
+        ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
     ];
@@ -7077,6 +7471,9 @@ export function singBoxOutbounds(
         uuid: params.password,
         security: 'auto',
         alter_id: 0,
+        ...(normalizeTransport(params.transport) === 'httpupgrade'
+          ? { transport: { type: 'httpupgrade', path: params.transportPath || '/tip-x', ...(params.transportHost ? { host: params.transportHost } : {}) } }
+          : {}),
         ...(options.hiddify ? {} : { domain_resolver: { server: 'dns-bootstrap', strategy: 'ipv4_only' } }),
       },
       ...direct,
@@ -7088,6 +7485,9 @@ export function singBoxOutbounds(
       {
         type: 'trojan', tag: tagBase, server: params.host, server_port: params.port,
         password: params.password,
+        ...(normalizeTransport(params.transport) === 'httpupgrade'
+          ? { transport: { type: 'httpupgrade', path: params.transportPath || '/tip-x', ...(params.transportHost ? { host: params.transportHost } : {}) } }
+          : {}),
         // 1.2.28: no client multiplex. h2mux over Tor/Psiphon location
         // exits made health checks and site opens time out on the live
         // server (SS/ShadowTLS location entries dead, VLESS/Hysteria2
@@ -7261,7 +7661,12 @@ export function generateSingBoxFullMulti(
   paramsList: LinkParams[],
   options: { hiddify?: boolean; extraOutbounds?: Array<Record<string, unknown>> } = {},
 ): Record<string, unknown> {
-  const list = [...expandLinkParamsHosts(paramsList)].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
+  const expanded = [...expandLinkParamsHosts(paramsList)].sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
+  // 1.2.36: entries sing-box cannot express stay in direct links only.
+  const supported = expanded.filter((x) =>
+    !['mtproto', 'dokodemo', 'tun'].includes(normalizeProtocol(x.protocol)) &&
+    !['mkcp', 'xhttp'].includes(normalizeTransport(x.transport)));
+  const list = supported.length ? supported : expanded;
   const memberOutbounds: Record<string, unknown>[] = [];
   const selectorTags: string[] = [];
   // External subscription outbounds (1.2.4) join the same selector;
@@ -7532,6 +7937,10 @@ export function generateClashMulti(
       lines.push('  # AmneziaWG omitted: Mihomo/Clash has no AmneziaWG support (use TipPro or the .conf)');
       continue;
     }
+    if (['mtproto', 'dokodemo', 'tun'].includes(normalizeProtocol(item.protocol))) {
+      lines.push(`  # ${protocolLabel(item.protocol)} omitted: no Mihomo/Clash proxy type (use the direct link)`);
+      continue;
+    }
     const isHy2 = normalizeProtocol(item.protocol) === 'hysteria2';
     const isSsh = normalizeProtocol(item.protocol) === 'ssh';
     const proto = normalizeProtocol(item.protocol);
@@ -7658,6 +8067,16 @@ export function generateClashMulti(
         `    cipher: ${SHADOWTLS_INNER_METHOD}`,`    password: ${yamlString(item.shadowtlsInnerKey || '')}`,'    udp: false',
         '    plugin: shadow-tls','    plugin-opts:',`      host: ${yamlString(effectiveSni(item.sni || DEFAULT_REALITY_SNI))}`,
         `      password: ${yamlString(item.password)}`,'      version: 3',
+      );
+    } else if (proto === 'http' || proto === 'socks') {
+      lines.push(
+        `  - name: ${yamlString(names[0])}`,
+        `    type: ${proto === 'socks' ? 'socks5' : 'http'}`,
+        `    server: ${yamlString(item.host)}`,
+        `    port: ${item.port}`,
+        `    username: ${yamlString(item.proxyUsername || 'user')}`,
+        `    password: ${yamlString(item.password)}`,
+        '    udp: true',
       );
     } else if (isSsh) {
       lines.push(
@@ -8327,6 +8746,19 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
       extraHosts: raw.extraHosts,
       outboundId: raw.outboundId,
       deviceLimit: raw.deviceLimit,
+      transport: raw.transport,
+      transportPath: raw.transportPath,
+      transportHost: raw.transportHost,
+      mkcpHeaderType: raw.mkcpHeaderType,
+      mkcpSeed: raw.mkcpSeed,
+      xhttpMode: raw.xhttpMode,
+      fallbacks: raw.fallbacks,
+      dokodemoAddress: raw.dokodemoAddress,
+      dokodemoPort: raw.dokodemoPort,
+      dokodemoNetwork: raw.dokodemoNetwork,
+      autoRenewDays: raw.autoRenewDays,
+      autoRenewResetTraffic: raw.autoRenewResetTraffic,
+      hwidLimit: raw.hwidLimit,
       wgAddress: raw.wgAddress,
       awgAddress: raw.awgAddress,
       externalSubs: Array.isArray(raw.externalSubs)
@@ -8456,6 +8888,23 @@ function normalizeStoredConfig(raw: unknown): ValidationResult<StoredConfig> {
         ? raw.trustedIps.filter((x: unknown) => typeof x === 'string' && x.length <= 45).slice(0, 32)
         : undefined,
       deviceLimit: v.deviceLimit || undefined,
+      transport: v.transport !== 'tcp' ? v.transport : undefined,
+      transportPath: v.transportPath,
+      transportHost: v.transportHost,
+      mkcpHeaderType: v.mkcpHeaderType,
+      mkcpSeed: v.mkcpSeed,
+      xhttpMode: v.xhttpMode,
+      fallbacks: v.fallbacks.length ? v.fallbacks : undefined,
+      dokodemoAddress: v.dokodemoAddress,
+      dokodemoPort: v.dokodemoPort,
+      dokodemoNetwork: v.dokodemoNetwork,
+      autoRenewDays: v.autoRenewDays || undefined,
+      autoRenewResetTraffic: v.autoRenewDays ? v.autoRenewResetTraffic : undefined,
+      lastAutoRenewAt: typeof raw.lastAutoRenewAt === 'string' && Number.isFinite(new Date(raw.lastAutoRenewAt).getTime()) ? raw.lastAutoRenewAt : null,
+      ipBlocked: raw.ipBlocked === true ? true : undefined,
+      ipBlockedReason: typeof raw.ipBlockedReason === 'string' ? raw.ipBlockedReason.slice(0, 200) : undefined,
+      hwidLimit: v.hwidLimit || undefined,
+      seenHwids: Array.isArray(raw.seenHwids) ? raw.seenHwids.filter((x: unknown) => typeof x === 'string' && x.length <= 128).slice(0, 50) : undefined,
       seenIps: normalizeSeenIps(raw.seenIps).length ? normalizeSeenIps(raw.seenIps) : undefined,
       lastDeviceWarnAt: typeof raw.lastDeviceWarnAt === 'string' && Number.isFinite(new Date(raw.lastDeviceWarnAt).getTime()) ? raw.lastDeviceWarnAt : null,
       awgPrivateKey: v.protocol === 'amneziawg' && isValidWireGuardKey(raw.awgPrivateKey) ? (raw.awgPrivateKey as string).trim() : undefined,
@@ -8637,6 +9086,8 @@ export function validateBackup(input: unknown): ValidationResult<AppData> {
       amneziawg: backupAmneziaWg,
       plans: normalizePlans((data as any).plans),
       inbounds: normalizeStoredInbounds((data as any).inbounds),
+      sanaei: normalizeSanaeiSettings((data as any).sanaei),
+      sales: normalizeSalesSettings((data as any).sales),
       loginGuard: normalizeLoginGuard((data as any).loginGuard),
       settings,
       configs,

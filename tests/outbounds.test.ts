@@ -72,7 +72,7 @@ function settings(): OutboundSettings {
 }
 
 test('panel version 1.2.15; factory default is direct-only, routing inactive', () => {
-  assert.equal(PANEL_VERSION, '1.2.35');
+  assert.equal(PANEL_VERSION, '1.2.36');
   const s = defaultOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   assert.equal(s.outbounds.length, 1);
@@ -188,7 +188,7 @@ test('engine matrix is honest: anytls on consolidated sing-box, sshd direct, hys
   assert.deepEqual(hy.protocolRouting, []);
   assert.deepEqual(outboundEngineSupport('vless').protocolRouting, ['http', 'tls', 'quic', 'bittorrent']);
   assert.equal(outboundEngineSupport('trojan').protocolRouting.length, 9);
-  assert.equal(outboundEngineMatrix().length, 12); // one row per protocol (1.2.27: AnyTLS single sing-box row)
+  assert.equal(outboundEngineMatrix().length, 17); // one row per protocol (1.2.27: AnyTLS single sing-box row)
 });
 
 test('factory settings reproduce the 1.2.4 core configs exactly', () => {

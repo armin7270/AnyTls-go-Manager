@@ -1,5 +1,52 @@
 # Changelog — تغییرات
 
+## 1.2.36 — 2026-12-21
+
+- **برابری با سنایی (3x-ui) + طراحی پریمیوم ریسپانسیو + PWA:** طبق
+  قانون ابرمجموعه‌بودن، امکانات باقی‌مانده سنایی به TipUI آمد و
+  طراحی تأییدشده پریمیوم (روشن/تیره، نور و هایلایت نورانی،
+  رنگ‌های زنده) برای هر چهار صفحه گوشی، تبلت، اندروید TV و
+  دسکتاپ ریسپانسیو شد: اینباندهای MTProto و HTTP/SOCKS و
+  Dokodemo-door و TUN، ترنسپورت‌های mKCP و HTTPUpgrade و XHTTP،
+  فالبک تک‌پورت، لودبالانسر، قالب سفارشی اشتراک و ربات مدیریت
+  پنل. چندسرور/نود طبق تصمیم قبلی آرمین همچنان آرشیو است و نام و
+  لینک برند نسخه اصلی برنگشته است. راهنمای کامل:
+  [docs/SANAEI-1236-FA.md](docs/SANAEI-1236-FA.md).
+- **PWA قابل‌نصب:** مانیفست (`TipUI TipsTopNetwork`، تم
+  `#0A1F44`، حالت standalone، آیکون‌های ۱۹۲/۵۱۲ و maskable) و
+  سرویس‌ورکر کش‌اول فقط برای پوسته ثابت برنامه (HTML/JS/CSS/
+  فونت/آیکون). مسیرهای `/api` و `/sub` هرگز کش نمی‌شوند تا داده
+  پنل، اعتبارنامه و لینک اشتراک همیشه تازه از شبکه بیاید. نصب
+  روی گوشی از منوی مرورگر («افزودن به صفحه اصلی»/Install app)؛
+  برای نصب PWA معمولاً HTTPS لازم است.
+- **صداقت تست:** این نسخه محلی ساخته و تست شده است؛ نصب روی
+  سرور و تست واقعی گوشی/شبکه ایران هنوز انجام نشده و تا تأیید
+  آرمین «حل‌شده قطعی» نیست. اتصال واقعی هر پروتکل/ترنسپورت تازه
+  فقط با ترافیک واقعی ثابت می‌شود، نه با سبز بودن بیلد.
+
+- **Sanaei (3x-ui) parity + premium responsive design + PWA**:
+  under the superset rule the remaining Sanaei features landed in
+  TipUI, and the approved premium design (light/dark, luminous
+  highlights, vivid colours) is responsive across phone, tablet,
+  Android TV and desktop: MTProto, HTTP/SOCKS, Dokodemo-door and
+  TUN inbounds, mKCP / HTTPUpgrade / XHTTP transports, one-port
+  fallback, load balancer, custom subscription template and the
+  panel management bot. Multi-server/nodes stay archived per
+  Armin's earlier decision, and no upstream brand name or link
+  returned. Full guide: [docs/SANAEI-1236-FA.md](docs/SANAEI-1236-FA.md).
+- **Installable PWA**: web manifest (`TipUI TipsTopNetwork`,
+  theme `#0A1F44`, standalone display, 192/512 + maskable icons)
+  and a cache-first service worker for the static app shell only
+  (HTML/JS/CSS/fonts/icons). `/api` and `/sub` are never cached,
+  so panel data, credentials and subscription links always come
+  fresh from the network. Install from the browser menu ("Add to
+  Home screen" / Install app); PWA install normally needs HTTPS.
+- **Honest test status**: built and tested locally; server
+  install and real phone/Iran-network testing are still pending
+  and nothing here is "definitely fixed" until Armin confirms.
+  Real connectivity of every new protocol/transport is proven by
+  real traffic only, never by a green build.
+
 ## 1.2.35 — 2026-12-21
 
 - **Inbounds section (Sanaei-style)**: all inbounds are now created

@@ -26,7 +26,7 @@ import {
 } from '../server/core.ts';
 
 test('1.2.29: plain wireguard is not a creatable protocol anywhere', () => {
-  assert.equal(PANEL_VERSION, '1.2.35');
+  assert.equal(PANEL_VERSION, '1.2.36');
   assert.equal((ALL_CONFIG_PROTOCOLS as string[]).includes('wireguard'), false);
   assert.equal((ALL_CONFIG_PROTOCOLS as string[]).includes('amneziawg'), true);
   const checked = validateConfigInput({
@@ -219,7 +219,7 @@ test('tailscale endpoint lands in sing-box only, with tailnet route', () => {
   assert.equal(awg.engine, 'amneziawg-kernel');
   assert.equal(awg.directOnly, true);
   assert.equal(awg.tailscale, false);
-  assert.equal(outboundEngineMatrix().length, 12); // one row per protocol (1.2.29: plain WireGuard removed)
+  assert.equal(outboundEngineMatrix().length, 17); // one row per protocol (1.2.29: plain WireGuard removed)
   assert.equal(outboundEngineMatrix().some((e) => (e.protocol as string) === 'wireguard'), false);
 });
 

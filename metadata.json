@@ -1,6 +1,7 @@
 {
-  "description": "TipsTopNetwork TipUI: multi-protocol panel (AnyTLS, VLESS Reality/WS/gRPC, VMess, Trojan, Shadowsocks 2022, TUIC, SSH, Hysteria2) with traffic accounting, expiration limits, subscription links, QR sharing and one-click Ubuntu deployment.",
+  "description": "TipsTopNetwork TipUI 1.2.36: multi-protocol panel (AnyTLS, VLESS Reality/WS/gRPC/XHTTP, VMess, Trojan, Shadowsocks 2022, TUIC, SSH, Hysteria2, MTProto, HTTP/SOCKS, Dokodemo-door, TUN) with Sanaei-style inbounds, fallback, load balancing, custom subscription templates, panel bot, traffic accounting, expiration limits, subscription links, QR sharing, installable PWA and one-click Ubuntu deployment.",
   "majorCapabilities": [],
   "name": "TipUI",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "version": "1.2.36"
 }
