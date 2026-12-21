@@ -372,7 +372,7 @@ function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
   ensureDataDirs();
   rotateBackup(Boolean(opts.forceBackup));
   const tmpFile = path.join(DATA_DIR, `.config.json.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-  const payload = JSON.stringify(data, null, 2);
+  const payload = JSON.stringify(data); // 1.2.43 compact: less CPU/IO
   const fd = fs.openSync(tmpFile, 'w', 0o600);
   try {
     fs.writeSync(fd, payload, null, 'utf-8');
@@ -384,6 +384,33 @@ function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
   try {
     fs.chmodSync(DATA_FILE, 0o600);
   } catch {}
+}
+
+// 1.2.43: traffic counters change every sync; persisting the whole
+// data file (stringify+fsync) each time burned CPU/IO on 1GB servers.
+// Coalesce counter saves to at most once per 5 minutes; structural
+// changes still save immediately via saveData, shutdown flushes.
+let saveSoonTimer: ReturnType<typeof setTimeout> | null = null;
+let saveSoonPending = false;
+function saveDataSoon(): void {
+  saveSoonPending = true;
+  if (saveSoonTimer) return;
+  saveSoonTimer = setTimeout(() => {
+    saveSoonTimer = null;
+    if (!saveSoonPending) return;
+    saveSoonPending = false;
+    try { if (appDataRef.current) saveData(appDataRef.current); } catch (err: any) {
+      console.error(`[Panel] deferred save failed: ${err.message}`);
+    }
+  }, 300000);
+  saveSoonTimer.unref?.();
+}
+function flushSaveSoon(): void {
+  if (saveSoonTimer) { clearTimeout(saveSoonTimer); saveSoonTimer = null; }
+  if (saveSoonPending) {
+    saveSoonPending = false;
+    try { if (appDataRef.current) saveData(appDataRef.current); } catch {}
+  }
 }
 
 function addAudit(data: AppData, action: string, detail: string): void {
@@ -2041,7 +2068,7 @@ function stopAnyTlsServer(configId: string): Promise<void> {
     }
     if (!profileKey) return Promise.resolve();
     if (coreBatchDepth > 0) {
-      coreBatchPending.add(`${family}:${profileKey}`);
+      coreBatchPending.add(`${family}:all`);
       return Promise.resolve();
     }
     return reconcileCoreProfile(family, profileKey).then(() => undefined).catch(() => undefined);
@@ -2381,7 +2408,7 @@ const coreExcluded = new Set<string>();
 let coreBatchDepth = 0;
 const coreBatchPending = new Set<string>();
 let panelShuttingDown = false;
-const CORE_SHARD_SIZE = 48;
+const CORE_SHARD_SIZE = 128; // 1.2.43: one core per family for ALL profiles
 
 function coreFamilyOf(protocol: unknown): CoreFamily | null {
   // Accepts a protocol string or a config (transport decides Trojan's core).
@@ -2749,17 +2776,20 @@ async function spawnCoreGroup(
  * Desired members are derived, so disable/expiry/delete/limit paths
  * only need to trigger this; excluded ids are explicit stops.
  */
-async function reconcileCoreProfile(family: CoreFamily, profileKey: string): Promise<boolean> {
+async function reconcileCoreProfile(family: CoreFamily, _requestedProfileKey: string): Promise<boolean> {
+  // 1.2.43 RAM fix: sing-box/Xray are global (all profiles in one
+  // process per family, sharded only at 128 inbounds) instead of one
+  // Go core per profile. 5 profiles meant 5 Xray + 4 sing-box
+  // processes; now 1 + 1. Ports/credentials/subscriptions unchanged;
+  // sing-box hot-reloads, Xray restarts on config change (batched).
+  const profileKey = 'all';
   reconcileLocationSidecars();
   // Stale-group sweep: a config whose profile key changed since its
   // group spawned (All create assigns groupId after the first
   // protocol starts) must not leave an orphan core holding its port.
   for (const [id, group] of [...coreGroups.entries()]) {
     if (group.family !== family || group.profileKey === profileKey) continue;
-    const moved = group.memberIds.some((memberId) => {
-      const cfg = appData.configs.find((c) => c.id === memberId);
-      return cfg && configGroupKey(inboundPrimary(cfg)) !== group.profileKey;
-    });
+    const moved = group.profileKey !== 'all'; // pre-1.2.43 per-profile group
     if (moved) {
       if (group.child) await stopCoreGroupChild(group);
       coreGroups.delete(id);
@@ -2772,7 +2802,6 @@ async function reconcileCoreProfile(family: CoreFamily, profileKey: string): Pro
     if (handled.has(primary.id)) continue;
     handled.add(primary.id);
     if (coreFamilyOf(primary) !== family) continue;
-    if (configGroupKey(primary) !== profileKey) continue;
     if (coreExcluded.has(primary.id)) continue;
     if (activeInboundMembers(primary).length === 0) continue;
     primaries.push(primary);
@@ -2962,13 +2991,13 @@ async function startAnyTlsServer(configIn: StoredConfig, reason = ''): Promise<b
     if (activeInboundMembers(config).length === 0) {
       coreExcluded.add(config.id);
       info.status = 'stopped';
-      if (coreBatchDepth > 0) coreBatchPending.add(`${family}:${configGroupKey(config)}`);
+      if (coreBatchDepth > 0) coreBatchPending.add(`${family}:all`);
       else await reconcileCoreProfile(family, configGroupKey(config)).catch(() => {});
       return false;
     }
     coreExcluded.delete(config.id);
     if (coreBatchDepth > 0) {
-      coreBatchPending.add(`${family}:${configGroupKey(config)}`);
+      coreBatchPending.add(`${family}:all`);
       return true;
     }
     await reconcileCoreProfile(family, configGroupKey(config));
@@ -3638,13 +3667,15 @@ async function nftExec(args: string[]): Promise<string> {
 // teardown, on counter-read failure, and updated on add/remove.
 let nftSetupCacheAt = 0;
 let nftCounterKeysCache: { at: number; keys: Set<string> } | null = null;
+const nftHopCache = new Set<number>(); // 1.2.43: no chain list per sync
 function invalidateNftCaches(): void {
   nftSetupCacheAt = 0;
   nftCounterKeysCache = null;
+  nftHopCache.clear();
 }
 
 async function ensureNftSetup(): Promise<boolean> {
-  if (appData.settings.trafficAccounting && nftSetupCacheAt && Date.now() - nftSetupCacheAt < 30000) {
+  if (appData.settings.trafficAccounting && nftSetupCacheAt && Date.now() - nftSetupCacheAt < 600000) {
     return true;
   }
   if (!appData.settings.trafficAccounting) {
@@ -3692,7 +3723,7 @@ async function ensureNftSetup(): Promise<boolean> {
 }
 
 async function nftExistingCounterKeys(): Promise<Set<string>> {
-  if (nftCounterKeysCache && Date.now() - nftCounterKeysCache.at < 30000) {
+  if (nftCounterKeysCache && Date.now() - nftCounterKeysCache.at < 600000) {
     return nftCounterKeysCache.keys;
   }
   const keys = new Set<string>();
@@ -3717,15 +3748,17 @@ async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytl
     appData.settings.trafficAccounting = prev;
     if (!okSetup) return;
   } else if (!(await ensureNftSetup())) return;
-  if (hopping) {
+  if (hopping && !nftHopCache.has(port)) {
     try {
       const chain = await nftExec(['list', 'chain', 'inet', 'anytls_panel', 'prerouting']).catch(() => '');
-      if (!chain.includes(`hy2hop_${port}`)) {
+      if (chain.includes(`hy2hop_${port}`)) nftHopCache.add(port);
+      else {
         await nftExec([
           'add', 'rule', 'inet', 'anytls_panel', 'prerouting',
           'udp', 'dport', `${port}-${portRangeEnd}`, 'redirect', 'to', `:${port}`,
           'comment', `"hy2hop_${port}"`,
         ]);
+        nftHopCache.add(port);
       }
     } catch (err: any) {
       const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
@@ -3819,11 +3852,16 @@ async function syncTrafficCounters(): Promise<void> {
     return;
   }
 
-  // Make sure rules exist for every active config (kernel protocols
-  // excluded: per-peer kernel counters above are the honest source).
-  for (const cfg of appData.configs) {
-    if (cfg.status === 'active' && !isKernelProtocol(cfg.protocol)) {
-      await nftAddConfigRules(cfg.port, normalizeProtocol(cfg.protocol), cfg.portRangeEnd);
+  // 1.2.43: rules are created at start; per sync only repair missing
+  // counters (one cached key list) instead of 180 nftAdd calls.
+  {
+    const known = await nftExistingCounterKeys();
+    for (const cfg of appData.configs) {
+      if (cfg.status !== 'active' || isKernelProtocol(cfg.protocol)) continue;
+      const p = normalizeProtocol(cfg.protocol);
+      if (!known.has(`${p}:${cfg.port}`)) {
+        await nftAddConfigRules(cfg.port, p, cfg.portRangeEnd);
+      }
     }
   }
 
@@ -3878,13 +3916,7 @@ async function syncTrafficCounters(): Promise<void> {
   trafficState.lastSyncAt = nowIso;
   trafficState.method = 'nftables';
   trafficState.error = null;
-  if (changed) {
-    try {
-      saveData(appData);
-    } catch (err: any) {
-      console.error(`[Traffic] Failed to persist usage: ${err.message}`);
-    }
-  }
+  if (changed) saveDataSoon();
   await expireOverdueConfigs();
 }
 
@@ -4016,23 +4048,25 @@ function startWatchdog(): void {
     } catch (err: any) {
       console.error(`[Watchdog] Error during supervisor cycle: ${err.message}`);
     }
-  }, 20000);
+  }, 45000);
 
   setInterval(() => {
     syncTrafficCounters().catch((err: any) =>
       console.error(`[Traffic] Sync failed: ${err.message}`),
     );
-  }, 30000);
+  }, 60000);
 }
 
 process.on('SIGTERM', async () => {
   panelShuttingDown = true;
+  flushSaveSoon();
   locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
 });
 process.on('SIGINT', async () => {
   panelShuttingDown = true;
+  flushSaveSoon();
   locationSidecars.stopAll();
   for (const id of Array.from(activeProcesses.keys())) await stopAnyTlsServer(id);
   process.exit(0);
@@ -6394,7 +6428,9 @@ async function startServer() {
       singboxInstalled: Boolean(getSingBoxBinaryPath()),
       amneziawgInstalled: Boolean(getAmneziaWgBinaryPath()),
       amneziawg: buildAmneziaWgView(appData.amneziawg, appData.configs),
-      onlineCount: appData.configs.filter((c) => isRecentlyOnline(c)).length,
+      onlineCount: new Set(appData.configs.filter((c) => isRecentlyOnline(c)).map((c) => configGroupKey(c))).size,
+      activeUsersCount: new Set(appData.configs.filter((c) => c.status === 'active' && !isExpired(c)).map((c) => configGroupKey(c))).size,
+      totalUsersCount: new Set(appData.configs.map((c) => configGroupKey(c))).size,
       protocolStats: protocolTrafficStats(appData.configs),
       inbounds: ensureInboundTemplates().map((t) => inboundView(t)),
     });
@@ -6591,7 +6627,7 @@ async function startServer() {
       outboundType: outboundDef ? outboundDef.type : 'direct',
       userCount: new Set(members.map((m) => configGroupKey(m))).size,
       clientCount: members.length,
-      onlineCount: members.filter((m) => inboundClientView(m).online).length,
+      onlineCount: new Set(members.filter((m) => inboundClientView(m).online).map((m) => configGroupKey(m))).size,
       trafficUsedBytes: members.reduce((a, m) => a + Math.max(0, m.trafficUsedBytes || 0), 0),
       ports,
       status: !tpl.enabled ? 'disabled' : members.length === 0 ? 'no-users'
@@ -10063,6 +10099,10 @@ async function startServer() {
       resources: tunnelResourceStats(),
       activeConfigsCount: activeConfigs.length,
       totalConfigsCount: appData.configs.length,
+      // 1.2.43: users = distinct profiles, configs counted separately.
+      activeUsersCount: new Set(activeConfigs.filter((c) => !isExpired(c)).map((c) => configGroupKey(c))).size,
+      totalUsersCount: new Set(appData.configs.map((c) => configGroupKey(c))).size,
+      onlineUsersCount: new Set(appData.configs.filter((c) => isRecentlyOnline(c)).map((c) => configGroupKey(c))).size,
       osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
       isStandalone: isStandalone(),
       settings: appData.settings,
@@ -10439,6 +10479,8 @@ async function startServer() {
             inbounds: (appData.inbounds || []).length,
             configs: appData.configs.length,
             users: profileKeys.size,
+            activeUsers: new Set(appData.configs.filter((c) => c.status === 'active' && !isExpired(c)).map((c) => configGroupKey(c))).size,
+            onlineUsers: new Set(appData.configs.filter((c) => isRecentlyOnline(c)).map((c) => configGroupKey(c))).size,
             enabledConfigs: appData.configs.filter((c) => c.status !== 'disabled').length,
             byProtocol,
           },

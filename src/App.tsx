@@ -4495,6 +4495,14 @@ function MeterBar({ percent }: { percent: number }) {
   );
 }
 
+// 1.2.43: a user is a profile (group), never a single config.
+function profileKeyOf(c: AnyTlsConfig): string {
+  return c.groupId || c.remark || c.id;
+}
+function distinctUsers(configs: AnyTlsConfig[], pred: (c: AnyTlsConfig) => boolean): number {
+  return new Set(configs.filter(pred).map(profileKeyOf)).size;
+}
+
 function StatsSection({
   status,
   configs,
@@ -4513,10 +4521,10 @@ function StatsSection({
     <section className="stats-grid" aria-label={t('navDashboard')}>
       <StatCard icon={<Users size={16} />} label={t('statUsers')}>
         <p className="text-2xl font-bold">
-          {formatNumber(status?.activeConfigsCount ?? configs.filter((c) => c.status === 'active').length, lang)}
+          {formatNumber(status?.activeUsersCount ?? distinctUsers(configs, (c) => c.status === 'active'), lang)}
           <span className="text-base" style={{ color: 'var(--muted)' }}>
             {' / '}
-            {formatNumber(status?.totalConfigsCount ?? configs.length, lang)}
+            {formatNumber(status?.totalUsersCount ?? distinctUsers(configs, () => true), lang)}
           </span>
         </p>
         {status && (
@@ -4542,7 +4550,7 @@ function StatsSection({
           </p>
         )}
         <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
-          {t('onlineNow')}: {formatNumber(configs.filter((c) => c.online).length, lang)}
+          {t('onlineNow')}: {formatNumber(status?.onlineUsersCount ?? distinctUsers(configs, (c) => Boolean(c.online)), lang)}
         </p>
         <div className="flex flex-wrap gap-1.5 mt-2" aria-label={t('protocolStats')}>
           {[...new Set(configs.map((c) => c.protocol ?? 'anytls'))].map((p) => {
@@ -8268,8 +8276,8 @@ function NodesSection() {
 
 function HeroBanner({ configs, status }: { configs: AnyTlsConfig[]; status: ServerStatus | null }) {
   const { t, lang } = useUi();
-  const online = configs.filter((c) => c.online).length;
-  const active = status?.activeConfigsCount ?? configs.filter((c) => c.status === 'active').length;
+  const online = status?.onlineUsersCount ?? distinctUsers(configs, (c) => Boolean(c.online));
+  const active = status?.activeUsersCount ?? distinctUsers(configs, (c) => c.status === 'active');
   return (
     <section className="card hero">
       <div className="sphere" aria-label={`${formatNumber(online, lang)} ${t('onlineUsers')}`}>
@@ -8281,7 +8289,7 @@ function HeroBanner({ configs, status }: { configs: AnyTlsConfig[]; status: Serv
       <div className="hero-grow">
         <span className="status-pill">
           <span className="dot dot-green" aria-hidden="true" />
-          {formatNumber(active, lang)} / {formatNumber(status?.totalConfigsCount ?? configs.length, lang)} · {t('statUsers')}
+          {formatNumber(active, lang)} / {formatNumber(status?.totalUsersCount ?? distinctUsers(configs, () => true), lang)} · {t('statUsers')}
         </span>
         <h2>{t('heroTitle')}</h2>
         <p>{t('heroSub')}</p>
@@ -9253,7 +9261,7 @@ function PanelApp() {
   }, [auth, loadData]);
 
 
-  // Light polling: server status every 15s, configs every 45s.
+  // 1.2.43 light polling: status 30s, configs 60s (1GB servers).
   useEffect(() => {
     if (auth !== 'ready') return;
     const statusTimer = setInterval(() => {
@@ -9262,7 +9270,7 @@ function PanelApp() {
         .getServerStatus()
         .then(setStatus)
         .catch(() => undefined);
-    }, 15000);
+    }, 30000);
     const configsTimer = setInterval(() => {
       if (document.hidden) return;
       api
@@ -9275,7 +9283,7 @@ function PanelApp() {
           if (res.tlsCenter) setTlsCenter(res.tlsCenter);
         })
         .catch(() => undefined);
-    }, 45000);
+    }, 60000);
     return () => {
       clearInterval(statusTimer);
       clearInterval(configsTimer);

@@ -1,3 +1,14 @@
+## 1.2.43 — 2026-12-21
+
+- **شمارش کاربر درست شد:** «کاربران فعال» دیگر کانفیگ‌ها را نمی‌شمارد؛
+  کاربر = پروفایل یکتا (180 کانفیگِ 5 پروفایل = 5 کاربر فعال، آنلاین هم
+  یکتا). داشبورد، API آمار و گزارش تشخیصی هم‌معنا شدند؛ شمارش کانفیگ جدا ماند.
+- **پنل سبک‌تر (رم/CPU):** هسته‌های sing-box و Xray به‌جای یک پروسس برای هر
+  پروفایل، یک پروسس سراسری برای همه پروفایل‌ها شدند (5 پروفایل: از 9 هسته
+  به 2 هسته). همگام‌سازی ترافیک 60 ثانیه و فقط تعمیر شمارنده گمشده،
+  watchdog هر 45 ثانیه، ذخیره شمارنده‌ها تجمیعی هر 5 دقیقه، JSON فشرده،
+  سقف heap نود 160MB و پولینگ داشبورد سبک‌تر. پورت/اعتبار/اشتراک دست نخورد.
+
 ## 1.2.42 — 2026-12-21
 
 - Installer never runs npm/build on the server (OOM `Killed` on 956MB): panel ships prebuilt in `dist/` (server fully bundled, no node_modules needed), installer verifies `dist/SHA256SUMS` before stopping the panel and aborts untouched if missing/corrupt. Staging/rollback/trap kept.

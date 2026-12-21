@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.42';
+export const PANEL_VERSION = '1.2.43';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2816,6 +2816,10 @@ export interface ApiStatsView {
   disabledConfigs: number;
   expiredConfigs: number;
   totalProfiles: number;
+  /** 1.2.43: users are profiles, never configs. */
+  activeUsers: number;
+  totalUsers: number;
+  onlineUsers: number;
   onlineCount: number;
   trafficUsedBytes: number;
   expiringWithin7Days: number;
@@ -2824,13 +2828,22 @@ export interface ApiStatsView {
 
 export function buildApiStats(configs: StoredConfig[], now: Date = new Date()): ApiStatsView {
   const profileKeys = new Set(configs.map((c) => configGroupKey(c)));
+  const activeProfileKeys = new Set(
+    configs.filter((c) => c.status === 'active' && !isExpired(c, now)).map((c) => configGroupKey(c)),
+  );
+  const onlineProfileKeys = new Set(
+    configs.filter((c) => isRecentlyOnline(c, now)).map((c) => configGroupKey(c)),
+  );
   return {
     totalConfigs: configs.length,
     activeConfigs: configs.filter((c) => c.status === 'active' && !isExpired(c, now)).length,
     disabledConfigs: configs.filter((c) => c.status === 'disabled').length,
     expiredConfigs: configs.filter((c) => c.status === 'expired' || isExpired(c, now)).length,
     totalProfiles: profileKeys.size,
-    onlineCount: configs.filter((c) => isRecentlyOnline(c, now)).length,
+    activeUsers: activeProfileKeys.size,
+    totalUsers: profileKeys.size,
+    onlineUsers: onlineProfileKeys.size,
+    onlineCount: onlineProfileKeys.size,
     trafficUsedBytes: configs.reduce((sum, c) => sum + Math.max(0, c.trafficUsedBytes || 0), 0),
     expiringWithin7Days: configs.filter((c) => {
       const days = daysRemaining(c.expireAt, now);
@@ -9631,6 +9644,8 @@ export interface DiagnosticInput {
       inbounds: number;
       configs: number;
       users: number;
+      activeUsers?: number;
+      onlineUsers?: number;
       enabledConfigs: number;
       byProtocol: Record<string, number>;
     };
@@ -9741,7 +9756,9 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
     lines.push(
       `${fa ? 'شمارش' : 'Counts'}: ${fa ? 'اینباند' : 'inbounds'}=${a.counts.inbounds} ` +
         `${fa ? 'کانفیگ' : 'configs'}=${a.counts.configs} ${fa ? 'فعال' : 'enabled'}=${a.counts.enabledConfigs} ` +
-        `${fa ? 'کاربر/پروفایل' : 'users/profiles'}=${a.counts.users}`,
+        `${fa ? 'کاربر/پروفایل' : 'users/profiles'}=${a.counts.users} ` +
+        `${fa ? 'کاربر فعال' : 'active users'}=${a.counts.activeUsers ?? a.counts.users} ` +
+        `${fa ? 'کاربر آنلاین' : 'online users'}=${a.counts.onlineUsers ?? 0}`,
     );
     const byProto = Object.entries(a.counts.byProtocol).sort().map(([k, v]) => `${k}=${v}`).join(' ');
     lines.push(`${fa ? 'کانفیگ به تفکیک پروتکل' : 'Configs by protocol'}: ${byProto || L.none}`);

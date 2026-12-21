@@ -41,8 +41,8 @@
     "lint": "tsc --noEmit",
     "preview": "vite preview",
     "start": "node dist/server.cjs",
-    "test": "tsx --test tests/core.test.ts tests/profiles.test.ts tests/tls-center.test.ts tests/tuic.test.ts tests/shadowtls.test.ts tests/user-management.test.ts tests/shared-inbound-external.test.ts tests/outbounds.test.ts tests/api-tokens.test.ts tests/tailscale.test.ts tests/tipclient-branding.test.ts tests/amneziawg.test.ts tests/security-plans.test.ts tests/version-alignment.test.ts tests/server-migration.test.ts tests/optimization.test.ts tests/all-location.test.ts tests/consolidation.test.ts tests/location-udp.test.ts tests/sales-api.test.ts tests/subscription-compat.test.ts tests/delete-speed.test.ts tests/port-uniqueness.test.ts tests/profile-edit.test.ts tests/inbounds.test.ts tests/sanaei-1236.test.ts tests/sni-rotation-1238.test.ts tests/diagnostic-ana-1239.test.ts tests/subscription-router-1240.test.ts tests/installer-prebuilt-1242.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/profiles.test.ts tests/tls-center.test.ts tests/tuic.test.ts tests/shadowtls.test.ts tests/user-management.test.ts tests/shared-inbound-external.test.ts tests/outbounds.test.ts tests/api-tokens.test.ts tests/tailscale.test.ts tests/tipclient-branding.test.ts tests/amneziawg.test.ts tests/security-plans.test.ts tests/version-alignment.test.ts tests/server-migration.test.ts tests/optimization.test.ts tests/all-location.test.ts tests/consolidation.test.ts tests/location-udp.test.ts tests/sales-api.test.ts tests/subscription-compat.test.ts tests/delete-speed.test.ts tests/port-uniqueness.test.ts tests/profile-edit.test.ts tests/inbounds.test.ts tests/sanaei-1236.test.ts tests/sni-rotation-1238.test.ts tests/diagnostic-ana-1239.test.ts tests/subscription-router-1240.test.ts tests/installer-prebuilt-1242.test.ts tests/user-count-light-1243.test.ts"
   },
   "type": "module",
-  "version": "1.2.42"
+  "version": "1.2.43"
 }

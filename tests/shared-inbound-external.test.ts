@@ -26,7 +26,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 }
 
 test('1.2.4 version and shared protocol set', () => {
-  assert.equal(PANEL_VERSION, '1.2.42');
+  assert.equal(PANEL_VERSION, '1.2.43');
   for (const p of ['anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022', 'tuic', 'shadowtls']) {
     assert.equal(isSharedInboundProtocol(p), true, p);
   }

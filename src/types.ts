@@ -740,6 +740,9 @@ export interface ServerStatus {
   coreStatus: string;
   activeConfigsCount: number;
   totalConfigsCount: number;
+  activeUsersCount?: number;
+  totalUsersCount?: number;
+  onlineUsersCount?: number;
   osInfo: string;
   isStandalone: boolean;
   trafficAccounting: TrafficAccounting;
