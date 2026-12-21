@@ -22,7 +22,7 @@ const handler = serverTs.slice(
 );
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.44');
+  assert.equal(PANEL_VERSION, '1.2.45');
 });
 
 test('profile edit endpoint registered for PATCH and PUT with auth', () => {

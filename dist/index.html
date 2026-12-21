@@ -20,7 +20,7 @@
       // worker never caches /api or /sub (see public/sw.js).
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', function () {
-          navigator.serviceWorker.register('sw.js').catch(function () {});
+          navigator.serviceWorker.register('sw.js?v=1.2.45').then(function(r){return r.update();}).catch(function () {});
         });
       }
     </script>
@@ -37,8 +37,8 @@
         } catch (e) {}
       })();
     </script>
-    <script type="module" crossorigin src="/assets/index-Bx507q2d.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-gBUnroZn.css">
+    <script type="module" crossorigin src="/assets/index-NAIERifx.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-mebiS6DG.css">
   </head>
   <body>
     <div id="root"></div>

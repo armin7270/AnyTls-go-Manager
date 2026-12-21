@@ -9,7 +9,7 @@ import {
 } from '../server/core.ts';
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.44');
+  assert.equal(PANEL_VERSION, '1.2.45');
 });
 
 test('ticked rotation list keeps only valid deduped hostnames, capped at 4', () => {

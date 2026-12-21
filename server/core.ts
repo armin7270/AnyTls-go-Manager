@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.44';
+export const PANEL_VERSION = '1.2.45';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';

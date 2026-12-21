@@ -8,7 +8,7 @@ const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const layer = css.slice(css.indexOf('TipUI 1.2.44'));
 
-test('version 1.2.44', () => assert.equal(PANEL_VERSION, '1.2.44'));
+test('version 1.2.44', () => assert.equal(PANEL_VERSION, '1.2.45'));
 test('stitch tokens light soft + dark navy', () => {
   assert.ok(layer.includes('--bg: #ecf2fa'));
   assert.ok(layer.includes('--bg: #071124'));

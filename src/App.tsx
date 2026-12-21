@@ -8274,28 +8274,132 @@ function NodesSection() {
   );
 }
 
-function HeroBanner({ configs, status }: { configs: AnyTlsConfig[]; status: ServerStatus | null }) {
-  const { t, lang } = useUi();
-  const online = status?.onlineUsersCount ?? distinctUsers(configs, (c) => Boolean(c.online));
-  const active = status?.activeUsersCount ?? distinctUsers(configs, (c) => c.status === 'active');
+function Donut({ percent, label, sub, color }: { percent: number; label: string; sub: string; color: string }) {
+  const r = 52; const c = 2 * Math.PI * r; const pct = Math.max(0, Math.min(100, percent || 0));
   return (
-    <section className="card hero">
-      <div className="sphere" aria-label={`${formatNumber(online, lang)} ${t('onlineUsers')}`}>
-        <span>
-          <b>{formatNumber(online, lang)}</b>
-          <span>{t('onlineUsers')}</span>
-        </span>
-      </div>
-      <div className="hero-grow">
-        <span className="status-pill">
-          <span className="dot dot-green" aria-hidden="true" />
-          {formatNumber(active, lang)} / {formatNumber(status?.totalUsersCount ?? distinctUsers(configs, () => true), lang)} · {t('statUsers')}
-        </span>
-        <h2>{t('heroTitle')}</h2>
-        <p>{t('heroSub')}</p>
-        <div className="dot-wave" aria-hidden="true" />
-      </div>
-    </section>
+    <div className="donut-box">
+      <svg viewBox="0 0 128 128" className="donut" role="img" aria-label={`${label} ${Math.round(pct)}%`}>
+        <circle cx="64" cy="64" r={r} className="donut-track" />
+        <circle cx="64" cy="64" r={r} className="donut-arc" stroke={color}
+          strokeDasharray={`${(pct / 100) * c} ${c}`} transform="rotate(-90 64 64)" />
+        <text x="64" y="70" textAnchor="middle" className="donut-num">{Math.round(pct)}%</text>
+      </svg>
+      <p className="donut-label">{label}</p>
+      <p className="donut-sub mono" dir="ltr">{sub}</p>
+    </div>
+  );
+}
+
+function StitchDashboard({ configs, status, onGo }: {
+  configs: AnyTlsConfig[]; status: ServerStatus | null;
+  onGo: (id: 'inbounds' | 'configs' | 'outbounds' | 'logs') => void;
+}) {
+  const { t, lang } = useUi();
+  const [inboundCount, setInboundCount] = useState<number | null>(null);
+  const [locations, setLocations] = useState<Array<{ name: string; ready: boolean }>>([]);
+  const [activity, setActivity] = useState<AuditEntry[]>([]);
+  useEffect(() => {
+    let alive = true;
+    api.getInbounds().then((r) => { if (alive) setInboundCount(r.inbounds.filter((i: any) => i.enabled !== false).length); }).catch(() => undefined);
+    api.getOutbounds().then((r) => {
+      if (!alive) return;
+      setLocations(r.outbounds.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => ({
+        name: o.name, ready: r.runtime?.[o.id]?.state === 'ready',
+      })));
+    }).catch(() => undefined);
+    api.getAudit().then((r) => { if (alive) setActivity((r.auditLog || []).slice(-5).reverse()); }).catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
+  const activeUsers = status?.activeUsersCount ?? distinctUsers(configs, (c) => c.status === 'active');
+  const onlineUsers = status?.onlineUsersCount ?? distinctUsers(configs, (c) => Boolean(c.online));
+  const activeConfigs = status ? status.activeConfigsCount : configs.filter((c) => c.status === 'active').length;
+  const buckets = useMemo(() => {
+    const now = Date.now(); const out = new Array(7).fill(0) as number[];
+    for (const cfg of configs) {
+      const pts = (cfg.trafficHistory || []).filter((p: any) => Number.isFinite(p.usedBytes) && now - new Date(p.t).getTime() < 24 * 3600e3)
+        .sort((a: any, b: any) => +new Date(a.t) - +new Date(b.t));
+      for (let i = 1; i < pts.length; i++) {
+        const delta = Math.max(0, pts[i].usedBytes - pts[i - 1].usedBytes);
+        const ageH = (now - new Date(pts[i].t).getTime()) / 3600e3;
+        out[Math.min(6, Math.floor(ageH / (24 / 7)))] += delta;
+      }
+    }
+    return out.reverse();
+  }, [configs]);
+  const maxBucket = Math.max(...buckets, 0);
+  const totalTraffic = configs.reduce((a, c) => a + (c.trafficUsedBytes || 0), 0);
+  const ramPct = status && status.memoryTotalMB > 0 ? (status.memoryUsedMB / status.memoryTotalMB) * 100 : 0;
+  const cards = [
+    { label: t('statActiveUsers'), value: activeUsers, sub: t('validSubs'), icon: <Users size={20} />, cls: 'chip-blue', go: 'configs' as const },
+    { label: t('statOnlineUsers'), value: onlineUsers, sub: t('connectedNow'), icon: <Activity size={20} />, cls: 'chip-green', go: 'configs' as const },
+    { label: t('statActiveConfigs'), value: activeConfigs, sub: t('issuedConfigs'), icon: <LayoutGrid size={20} />, cls: 'chip-orange', go: 'configs' as const },
+    { label: t('statInbounds'), value: inboundCount ?? '—', sub: t('activePorts'), icon: <Download size={20} />, cls: 'chip-blue', go: 'inbounds' as const },
+  ];
+  return (
+    <div className="stitch-dash">
+      <section className="stitch-stats" aria-label={t('dashTitle')}>
+        {cards.map((c) => (
+          <button type="button" key={c.label} className="card stitch-stat" onClick={() => onGo(c.go)}>
+            <span className={`stitch-chip ${c.cls}`}>{c.icon}</span>
+            <span className="stitch-stat-label">{c.label}</span>
+            <b className="stitch-stat-value">{typeof c.value === 'number' ? formatNumber(c.value, lang) : c.value}</b>
+            <span className="stitch-stat-sub">{c.sub}</span>
+          </button>
+        ))}
+      </section>
+      <section className="stitch-row">
+        <div className="card stitch-panel">
+          <h3>{t('resourcesTitle')}</h3>
+          <div className="donut-row">
+            <Donut percent={status?.cpuReady ? status.cpuUsage : 0} label={`${t('statCpu')} (CPU)`}
+              sub={status?.osInfo || ''} color="#0057c0" />
+            <Donut percent={ramPct} label={`${t('statRam')} (RAM)`}
+              sub={status ? `${formatBytes(status.memoryUsedMB * 1024 ** 2)} / ${formatBytes(status.memoryTotalMB * 1024 ** 2)}` : ''} color="#22d3ee" />
+          </div>
+          {status && <p className="stitch-foot mono" dir="ltr">Disk {status.diskUsedGB.toFixed(1)} / {status.diskTotalGB.toFixed(1)} GB · ↓ {formatBps(status.netRxBps)} · ↑ {formatBps(status.netTxBps)}</p>}
+        </div>
+        <div className="card stitch-panel">
+          <div className="stitch-panel-head">
+            <h3>{t('traffic24Title')}</h3>
+            <span className="stitch-legend"><span className="dot" style={{ background: '#0057c0' }} /> {t('totalLabel')}: <b className="mono" dir="ltr">{formatBytes(totalTraffic)}</b></span>
+          </div>
+          {maxBucket > 0 ? (
+            <div className="traffic-bars" role="img" aria-label={t('traffic24Title')}>
+              {buckets.map((v, i) => (
+                <span key={i} className="traffic-col">
+                  <span className={`traffic-bar ${i === buckets.indexOf(maxBucket) ? 'peak' : ''}`} style={{ height: `${Math.max(4, (v / maxBucket) * 100)}%` }} title={formatBytes(v)} />
+                  <small className="mono" dir="ltr">{String(Math.round((6 - i) * (24 / 7))).padStart(2, '0')}</small>
+                </span>
+              ))}
+            </div>
+          ) : <p className="stitch-empty">{t('noTrafficData')}</p>}
+        </div>
+      </section>
+      <section className="stitch-row">
+        <div className="card stitch-panel">
+          <h3>{t('locationsStatus')}</h3>
+          <div className="loc-chips">
+            {locations.length ? locations.map((l) => (
+              <button type="button" key={l.name} className="loc-chip" onClick={() => onGo('outbounds')}>
+                <span className={`dot ${l.ready ? 'dot-green' : 'dot-red'}`} aria-hidden="true" />
+                <span dir="ltr">{l.name}</span> · {l.ready ? t('readyLabel') : t('notReadyLabel')}
+              </button>
+            )) : <p className="stitch-empty">{t('notReadyLabel')}</p>}
+          </div>
+        </div>
+        <div className="card stitch-panel">
+          <h3>{t('recentActivity')}</h3>
+          {activity.length ? (
+            <ul className="activity-list">
+              {activity.map((a, i) => (
+                <li key={i}><span>{a.detail || a.action}</span><time>{formatDate(a.t, lang)}</time></li>
+              ))}
+            </ul>
+          ) : <p className="stitch-empty">{t('noActivity')}</p>}
+          <button type="button" className="btn btn-sm" onClick={() => onGo('logs')}>{t('navLogs')}</button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -8335,11 +8439,11 @@ function Dashboard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans'>('dashboard');
-  const goSection = (id: 'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans') => {
+  const [navSection, setNavSection] = useState<'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans' | 'settings'>('dashboard');
+  const goSection = (id: 'dashboard' | 'configs' | 'inbounds' | 'logs' | 'tls' | 'outbounds' | 'routing' | 'template' | 'botpwa' | 'nodes' | 'amneziawg' | 'plans' | 'settings') => {
     setDrawerOpen(false);
     setNavSection(id);
-    if (id !== 'dashboard' && id !== 'configs') {
+    if (id !== 'configs') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -8582,69 +8686,21 @@ function Dashboard({
             <X size={18} />
           </button>
         </div>
-        <div className="dot-wave" aria-hidden="true" />
-        <button type="button" className={`side-nav-item ${navSection === 'dashboard' ? 'active' : ''}`} onClick={() => goSection('dashboard')}>
-          <span className="nav-icon nic-cyan"><Gauge size={18} /></span>
-          <span className="nav-label">{t('navDashboard')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'configs' ? 'active' : ''}`} onClick={() => goSection('configs')}>
-          <span className="nav-icon nic-violet"><Users size={18} /></span>
-          <span className="nav-label">{t('navConfigs')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'inbounds' ? 'active' : ''}`} onClick={() => goSection('inbounds')}>
-          <span className="nav-icon nic-orange"><Download size={18} /></span>
-          <span className="nav-label">{t('navInbounds')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'logs' ? 'active' : ''}`} onClick={() => goSection('logs')}>
-          <span className="nav-icon nic-slate"><ScrollText size={18} /></span>
-          <span className="nav-label">{t('navLogs')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'tls' ? 'active' : ''}`} onClick={() => goSection('tls')}>
-          <span className="nav-icon nic-green"><ShieldCheck size={18} /></span>
-          <span className="nav-label">{t('navTls')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'outbounds' ? 'active' : ''}`} onClick={() => goSection('outbounds')}>
-          <span className="nav-icon nic-blue"><Route size={18} /></span>
-          <span className="nav-label">{t('navOutbounds')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'routing' ? 'active' : ''}`} onClick={() => goSection('routing')}>
-          <span className="nav-icon nic-green"><Scale size={18} /></span>
-          <span className="nav-label">{t('navRouting')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'template' ? 'active' : ''}`} onClick={() => goSection('template')}>
-          <span className="nav-icon nic-coral"><ClipboardList size={18} /></span>
-          <span className="nav-label">{t('navTemplate')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'botpwa' ? 'active' : ''}`} onClick={() => goSection('botpwa')}>
-          <span className="nav-icon nic-blue"><Send size={18} /></span>
-          <span className="nav-label">{t('navBotPwa')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'nodes' ? 'active' : ''}`} onClick={() => goSection('nodes')}>
-          <span className="nav-icon nic-teal"><Server size={18} /></span>
-          <span className="nav-label">{t('navNodes')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'amneziawg' ? 'active' : ''}`} onClick={() => goSection('amneziawg')}>
-          <span className="nav-icon nic-teal"><KernelIcon /></span>
-          <span className="nav-label">{t('navAmneziawg')}</span>
-        </button>
-        <button type="button" className={`side-nav-item ${navSection === 'plans' ? 'active' : ''}`} onClick={() => goSection('plans')}>
-          <span className="nav-icon nic-coral"><ClipboardList size={18} /></span>
-          <span className="nav-label">{t('navPlans')}</span>
-        </button>
-        <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'create' }); }}>
-          <span className="nav-icon nic-orange"><Plus size={18} /></span>
-          <span className="nav-label">{t('newConfig')}</span>
-        </button>
-        <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'settings' }); }}>
-          <span className="nav-icon nic-slate"><Settings size={18} /></span>
-          <span className="nav-label">{t('settings')}</span>
-        </button>
-        {!isStandalone && (
-          <button type="button" className="side-nav-item" onClick={() => { setDrawerOpen(false); setModal({ kind: 'install' }); }}>
-            <span className="nav-icon"><Download size={18} /></span>
-            {t('installGuide')}
-          </button>
-        )}
+        <nav className="stitch-nav" aria-label={t('menu')}>
+          {([
+            ['dashboard', t('navDashboard'), <LayoutGrid key="i" size={19} />],
+            ['inbounds', t('navInbounds'), <Download key="i" size={19} />],
+            ['configs', t('navUsers'), <Users key="i" size={19} />],
+            ['outbounds', t('navLocations'), <Globe key="i" size={19} />],
+            ['logs', t('navLogs'), <ScrollText key="i" size={19} />],
+            ['settings', t('settings'), <Settings key="i" size={19} />],
+          ] as const).map(([id, label, icon]) => (
+            <button key={id} type="button" className={`side-nav-item ${navSection === id || (id === 'settings' && ['tls','routing','template','botpwa','nodes','amneziawg','plans'].includes(navSection)) ? 'active' : ''}`} onClick={() => goSection(id)} aria-current={navSection === id ? 'page' : undefined}>
+              <span className="nav-icon">{icon}</span>
+              <span className="nav-label">{label}</span>
+            </button>
+          ))}
+        </nav>
         <div className="flex-1" />
         {(serverIp || status?.serverIp) && (
           <button type="button" className="btn btn-sm w-full" onClick={() => copyText(serverIp || status?.serverIp || '')} title={t('serverIp')}>
@@ -8684,24 +8740,10 @@ function Dashboard({
             <BrandLockup version={panelVersion} />
           </span>
           <div className="top-title min-w-0">
-            <h1>{lang === 'fa' ? <>پنل <span className="grad">TipUI</span></> : lang === 'ar' ? <>لوحة <span className="grad">TipUI</span></> : <><span className="grad">TipUI</span> Panel</>}</h1>
-            <p className="sub">{t('heroSub')}</p>
+            <h1>{navSection === 'dashboard' ? t('dashTitle') : navSection === 'configs' ? t('configsTitle') : navSection === 'inbounds' ? t('navInbounds') : navSection === 'outbounds' ? t('navLocations') : navSection === 'logs' ? t('navLogs') : t('settings')}</h1>
+            <p className="sub">{navSection === 'dashboard' ? t('dashSub') : t('configsSubtitle')}</p>
           </div>
           <div className="flex-1" />
-          {(serverIp || status?.serverIp) && (
-            <button
-              type="button"
-              className="btn btn-sm hidden sm:inline-flex"
-              onClick={() => copyText(serverIp || status?.serverIp || '')}
-              title={t('serverIp')}
-            >
-              <Server size={15} />
-              <span className="mono" dir="ltr">
-                {serverIp || status?.serverIp}
-              </span>
-              <Copy size={13} />
-            </button>
-          )}
           <LangThemeButtons />
           <div className="relative" ref={menuRef}>
             <button
@@ -8764,9 +8806,29 @@ function Dashboard({
           <NodesSection />
         ) : navSection === 'plans' ? (
           <PlansSection configs={configs} onReload={onReload} askConfirm={setConfirm} />
+        ) : navSection === 'settings' ? (
+          <section className="flex flex-col gap-4">
+            <SectionHead title={t('settings')} sub={t('settingsHubSub')} />
+            <div className="settings-hub">
+              <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'settings' })}><Settings size={20} /><span>{t('settings')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('tls')}><ShieldCheck size={20} /><span>{t('navTls')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('routing')}><Scale size={20} /><span>{t('navRouting')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('template')}><ClipboardList size={20} /><span>{t('navTemplate')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('botpwa')}><Send size={20} /><span>{t('navBotPwa')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('nodes')}><Server size={20} /><span>{t('navNodes')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('amneziawg')}><KernelIcon /><span>{t('navAmneziawg')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('plans')}><ClipboardList size={20} /><span>{t('navPlans')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'create' })}><Plus size={20} /><span>{t('newConfig')}</span></button>
+              {!isStandalone && <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'install' })}><Download size={20} /><span>{t('installGuide')}</span></button>}
+            </div>
+          </section>
+        ) : navSection === 'dashboard' ? (
+          <>
+            <StitchDashboard configs={configs} status={status} onGo={goSection} />
+            <WarningsBar status={status} />
+          </>
         ) : (
           <>
-        <HeroBanner configs={configs} status={status} />
         <section className="card page-head">
           <div className="min-w-0 flex-1">
             <h1>{t('configsTitle')}</h1>
@@ -8811,7 +8873,6 @@ function Dashboard({
           </div>
         )}
 
-        <StatsSection status={status} configs={configs} binaryInstalled={binaryInstalled} />
         <WarningsBar status={status} />
 
         {/* Toolbar */}
@@ -9099,14 +9160,12 @@ function Dashboard({
 
       <nav className="bottom-nav" aria-label={t('menu')}>
         {([
-          ['dashboard', t('navDashboard'), <Gauge key="i" size={19} />],
+          ['dashboard', t('navDashboard'), <LayoutGrid key="i" size={19} />],
           ['inbounds', t('navInbounds'), <Download key="i" size={19} />],
-          ['configs', t('navConfigs'), <Users key="i" size={19} />],
-          ['routing', t('navRouting'), <Scale key="i" size={19} />],
-          ['template', t('navTemplate'), <ClipboardList key="i" size={19} />],
-          ['botpwa', t('navBotPwa'), <Send key="i" size={19} />],
-          ['nodes', t('navNodes'), <Server key="i" size={19} />],
-          ['plans', t('navPlans'), <ClipboardList key="i" size={19} />],
+          ['configs', t('navUsers'), <Users key="i" size={19} />],
+          ['outbounds', t('navLocations'), <Globe key="i" size={19} />],
+          ['logs', t('navLogs'), <ScrollText key="i" size={19} />],
+          ['settings', t('settings'), <Settings key="i" size={19} />],
         ] as const).map(([id, label, icon]) => (
           <button
             key={id}

@@ -3,8 +3,8 @@
 d02e2312fd11842ead4e6de49733501d34f6980dbebf5807798eafe7dc3d648e  ./assets/archivo-black-latin-400-normal-HW9MwEcM.woff
 98a2e04f869b97c8f2627b69699fd3a71839e2cfea3e9b79c75b48daac2d07af  ./assets/archivo-black-latin-ext-400-normal--j5WRK12.woff
 a69dfe4ff8ea7fd225bc3c1fe703866e9ec308024bbac1b27cd76cc63f5e3e54  ./assets/archivo-black-latin-ext-400-normal-DQAASfvW.woff2
-fc07cfe1fc19bb40dfa6c6092fcfeda167aad51959fe15ff2fbc01a1828f83e0  ./assets/index-Bx507q2d.js
-c31e097edef9d295aa6ef845c01b817a12da82223e5aec868f91a0531801d42c  ./assets/index-gBUnroZn.css
+18ee8a7efc260fd42ba181ee2da28150197217148bc300a18361e53ad69613d4  ./assets/index-NAIERifx.js
+3e871c79a740af6849cb83135e77f3d318e5a69afae4d5c870c84b7d4a04aa33  ./assets/index-mebiS6DG.css
 b209cdb728fbf0a8a5c6fa59ee4754f9264459f4e3c781a6174e30cde720ada0  ./assets/reddit-mono-latin-400-normal-CiupRC3A.woff
 6ed1bea22a4569b775615e7ac48eeeef7c4cfe46ac85a25032c908e7c7d6d03e  ./assets/reddit-mono-latin-400-normal-CsiA6gCn.woff2
 d16f6a27960869eeb7ed2e5429ebf97cf2935a393509d0c4f1beb149aab1175c  ./assets/reddit-mono-latin-600-normal-5cm5qJH8.woff2
@@ -56,8 +56,8 @@ c3ba22b0d9a9b52482b8517dee5a1efd4a20f5662ee46af3794d45f39106eac5  ./assets/vazir
 7ed4c37a9e03438581a3a126b93d35e5e14f4cbaabbf0ff1a527be372b2a1507  ./icon-192.png
 3681b45b4eaba610a22739ca819f086fe377d6eeced39faec0d09ce6cb3ab00b  ./icon-512.png
 7a75760ed84941875e40dd1767da1fabcd3a1ccb84134387aa764ef3f52e08af  ./icon.svg
-d8e490bfb3bbb609c2e1a6408dd6164b9c0c9d3e1b9230a7b772a20eec6e74ac  ./index.html
+7cf4ccd76426e475d9332183ed0a7284e489b8d332ab98a4ada62643142774a0  ./index.html
 913598520090155f5641a423d24e88fb580fd493a7d3f76126140ce806a00bc7  ./manifest.webmanifest
 9fcf12b3b9665f6eb2859b036d7271e655135bd4942ae0f2560f2ffa7ba6f56c  ./maskable-512.png
-d163a29599e690ee5d3445054d4cfec2ecbb981ef1fd908429f5031e05b9a8b3  ./server.cjs
-599282de1b489eba119e111bf609a3db0162d659bd148624de5b67ddf880f776  ./sw.js
+35b603c4f7f1c97758a5c5cd2d972b6a759c596bf9e27ee4aa627c4d3e8096f0  ./server.cjs
+06abc2fa599940537113cd819e21dc82321b0dadb778829d2ee0b7dbf422ffca  ./sw.js
