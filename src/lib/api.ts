@@ -180,6 +180,13 @@ export const api = {
     });
   },
 
+  async editProfile(id: string, payload: Record<string, unknown>): Promise<{ config: AnyTlsConfig; group: AnyTlsConfig[] }> {
+    return apiRequest(`/api/configs/${encodeURIComponent(id)}/profile`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async deleteConfig(id: string): Promise<void> {
     await apiRequest(`/api/configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },

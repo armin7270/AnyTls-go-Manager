@@ -12,14 +12,14 @@ import { PANEL_VERSION } from '../server/core';
 
 const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 
-test('version is 1.2.33', () => {
-  assert.equal(PANEL_VERSION, '1.2.33');
+test('version is 1.2.34', () => {
+  assert.equal(PANEL_VERSION, '1.2.34');
 });
 
 test('bulk-action batches cores, syncs traffic once, defers cleanup', () => {
   const bulk = serverTs.slice(
     serverTs.indexOf("api.post('/configs/bulk-action'"),
-    serverTs.indexOf("api.put('/configs/:id'"),
+    serverTs.indexOf("const editProfileHandler"),
   );
   assert.match(bulk, /beginCoreBatch\(\)/);
   assert.match(bulk, /await endCoreBatch\(\)/);

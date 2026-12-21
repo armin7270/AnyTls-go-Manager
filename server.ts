@@ -168,6 +168,7 @@ import {
   outboundSettingsForConfig,
   isLocationOutboundType,
   ALL_CONFIG_PROTOCOLS,
+  DEVICE_LIMIT_MAX,
   supportsLocationEgress,
   isImpossibleLocationTwin,
   locationOutboundLabel,
@@ -7685,7 +7686,201 @@ async function startServer() {
     res.json({ success: true, results });
   });
 
-  api.put('/configs/:id', requireAuth, async (req: Request, res: Response) => {
+  // Edit a whole user/profile after creation (1.2.34). Until now the
+  // panel could only edit ONE member config at a time, so renaming a
+  // user or changing expiry/volume/device cap meant editing every
+  // protocol twin by hand (and the profile card had no edit at all).
+  // PATCH applies the shared fields to every member, adds/removes
+  // location twins and protocol twins to match the requested sets,
+  // and preserves subscription token, credentials, ports and traffic
+  // counters of everything that stays. One core batch for the edit.
+  const editProfileHandler = async (req: Request, res: Response) => {
+    const base = appData.configs.find((c) => c.id === req.params.id);
+    if (!base) {
+      res.status(404).json({ error: 'Configuration not found' });
+      return;
+    }
+    const body = req.body || {};
+    const bad = (error: string, field: string) => res.status(400).json({ error, field });
+    if (body.remark !== undefined && (typeof body.remark !== 'string' || body.remark.trim().length < 1 || body.remark.trim().length > 64 || /[\u0000-\u001f\u007f]/.test(body.remark))) {
+      bad('remark must be between 1 and 64 characters', 'remark'); return;
+    }
+    if (body.trafficLimitGB !== undefined && (typeof body.trafficLimitGB !== 'number' || !Number.isFinite(body.trafficLimitGB) || body.trafficLimitGB < 0 || body.trafficLimitGB > 100000)) {
+      bad('trafficLimitGB must be a number between 0 and 100000', 'trafficLimitGB'); return;
+    }
+    if (body.expireDays !== undefined && (typeof body.expireDays !== 'number' || !Number.isInteger(body.expireDays) || body.expireDays < 0 || body.expireDays > 3650)) {
+      bad('expireDays must be an integer between 0 and 3650', 'expireDays'); return;
+    }
+    if (body.expireAt !== undefined && body.expireAt !== null && (typeof body.expireAt !== 'string' || !Number.isFinite(new Date(body.expireAt).getTime()))) {
+      bad('expireAt must be an ISO date or null', 'expireAt'); return;
+    }
+    if (body.deviceLimit !== undefined && (typeof body.deviceLimit !== 'number' || !Number.isInteger(body.deviceLimit) || body.deviceLimit < 0 || body.deviceLimit > DEVICE_LIMIT_MAX)) {
+      bad(`deviceLimit must be an integer between 0 and ${DEVICE_LIMIT_MAX}`, 'deviceLimit'); return;
+    }
+    if (body.userGroup !== undefined && (typeof body.userGroup !== 'string' || body.userGroup.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(body.userGroup))) {
+      bad('userGroup must be at most 32 characters', 'userGroup'); return;
+    }
+    if (body.notes !== undefined && (typeof body.notes !== 'string' || body.notes.length > 500)) {
+      bad('notes must be at most 500 characters', 'notes'); return;
+    }
+    if (body.tags !== undefined && (!Array.isArray(body.tags) || body.tags.some((x: unknown) => typeof x !== 'string' || x.length > 32) || body.tags.length > 16)) {
+      bad('tags must be an array of up to 16 short strings', 'tags'); return;
+    }
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+      bad('enabled must be a boolean', 'enabled'); return;
+    }
+    if (body.externalRef !== undefined && (typeof body.externalRef !== 'string' || body.externalRef.length > 128 || /[\u0000-\u001f\u007f]/.test(body.externalRef))) {
+      bad('externalRef must be at most 128 characters', 'externalRef'); return;
+    }
+    let wantedProtocols: ConfigProtocol[] | null = null;
+    if (body.protocols !== undefined) {
+      if (!Array.isArray(body.protocols) || body.protocols.length < 1 || body.protocols.some((p: unknown) => !ALL_CONFIG_PROTOCOLS.includes(p as ConfigProtocol))) {
+        bad('protocols must be a non-empty array of known protocols', 'protocols'); return;
+      }
+      wantedProtocols = [...new Set(body.protocols)] as ConfigProtocol[];
+    }
+    let wantedLocations: string[] | null = null;
+    if (body.locationOutboundIds !== undefined) {
+      if (!Array.isArray(body.locationOutboundIds) || body.locationOutboundIds.some((x: unknown) => typeof x !== 'string')) {
+        bad('locationOutboundIds must be an array of outbound ids', 'locationOutboundIds'); return;
+      }
+      const rotation = resolveLocationRotationIds({ locationRotationOutboundIds: body.locationOutboundIds });
+      if (rotation.error) { bad(rotation.error, 'locationOutboundIds'); return; }
+      wantedLocations = rotation.ids;
+    }
+    const members = groupMembers(appData.configs, base);
+    if (body.externalRef) {
+      const clash = appData.configs.find((c) => c.externalRef === body.externalRef && !members.some((m) => m.id === c.id));
+      if (clash) {
+        res.status(409).json({ error: 'externalRef already belongs to another user', field: 'externalRef' });
+        return;
+      }
+    }
+    // Ensure a stable groupId before any rename, so legacy remark-keyed
+    // groups stay one profile under the new name.
+    const groupId = base.groupId || base.id;
+    for (const m of members) m.groupId = groupId;
+
+    const created: StoredConfig[] = [];
+    const removed: string[] = [];
+    const cleanup: Array<() => Promise<void>> = [];
+    beginCoreBatch();
+    try {
+      // Protocol set: delete direct members (and their twins) whose
+      // protocol is no longer wanted; create missing protocols.
+      if (wantedProtocols) {
+        const drop = groupMembers(appData.configs, base).filter(
+          (m) => !wantedProtocols!.includes(normalizeProtocol(m.protocol)),
+        );
+        if (drop.length) await syncTrafficCounters().catch(() => {});
+        for (const m of drop) {
+          removed.push(m.id);
+          await deleteConfig(m, { skipTrafficSync: true, cleanup });
+        }
+        const have = new Set(
+          groupMembers(appData.configs, base).filter((m) => !m.locationTwin).map((m) => normalizeProtocol(m.protocol)),
+        );
+        for (const protocol of wantedProtocols) {
+          if (have.has(protocol)) continue;
+          const anchor = groupMembers(appData.configs, base)[0] || base;
+          const result = await createConfigFromBody({
+            remark: anchor.remark, protocol,
+            port: kernelKindOf(protocol) ? 0 : freePortForProtocol(protocol),
+            password: '', sni: defaultSniFor(protocol),
+            sniList: defaultSniFor(protocol) ? [defaultSniFor(protocol)] : [],
+            trafficLimitGB: anchor.trafficLimitGB, expireDays: anchor.expireDays,
+            notes: anchor.notes, tags: anchor.tags, insecure: true,
+            userGroup: anchor.userGroup, expireOnFirstUse: anchor.expireOnFirstUse,
+            trafficResetDays: anchor.trafficResetDays, deviceLimit: anchor.deviceLimit,
+            groupId, outboundId: DIRECT_OUTBOUND_ID,
+            obfsEnabled: protocol === 'hysteria2' ? true : undefined,
+            portHopping: protocol === 'hysteria2' ? true : undefined,
+          }, '');
+          if (result.config) {
+            result.config.subToken = anchor.subToken;
+            result.config.expireAt = anchor.expireAt;
+            result.config.externalRef = anchor.externalRef;
+            created.push(result.config, ...(result.siblings || []));
+          }
+        }
+      }
+      // Location set: delete twins for locations no longer wanted,
+      // create missing twins for every direct member that supports it.
+      if (wantedLocations) {
+        const dropTwins = groupMembers(appData.configs, base).filter(
+          (m) => m.locationTwin && !wantedLocations!.includes(m.outboundId || ''),
+        );
+        if (dropTwins.length) await syncTrafficCounters().catch(() => {});
+        for (const m of dropTwins) {
+          removed.push(m.id);
+          await deleteConfig(m, { skipTrafficSync: true, cleanup });
+        }
+        for (const member of groupMembers(appData.configs, base).filter((m) => !m.locationTwin)) {
+          created.push(...(await createLocationTwins(member, wantedLocations)));
+        }
+      }
+      // Shared fields on every remaining member. Token, credentials,
+      // ports and counters are deliberately untouched.
+      for (const m of groupMembers(appData.configs, base)) {
+        if (body.remark !== undefined) m.remark = body.remark.trim();
+        if (body.trafficLimitGB !== undefined) m.trafficLimitGB = body.trafficLimitGB;
+        if (body.deviceLimit !== undefined) m.deviceLimit = body.deviceLimit || undefined;
+        if (body.userGroup !== undefined) m.userGroup = body.userGroup.trim() || undefined;
+        if (body.notes !== undefined) m.notes = body.notes;
+        if (body.tags !== undefined) m.tags = body.tags.map((x: string) => x.trim()).filter(Boolean);
+        if (body.externalRef !== undefined) m.externalRef = body.externalRef || undefined;
+        if (body.expireAt !== undefined) {
+          m.expireAt = body.expireAt ? new Date(body.expireAt).toISOString() : null;
+          if (body.expireDays === undefined && m.expireAt) {
+            m.expireDays = Math.max(0, Math.ceil((new Date(m.expireAt).getTime() - Date.now()) / 86400000));
+          }
+        }
+        if (body.expireDays !== undefined) {
+          m.expireDays = body.expireDays;
+          if (body.expireAt === undefined) {
+            m.expireAt = body.expireDays <= 0 ? null
+              : m.expireOnFirstUse && !m.firstUsedAt ? null
+              : new Date(new Date(m.firstUsedAt || m.createdAt).getTime() + body.expireDays * 86400000).toISOString();
+          }
+        }
+        if (m.status === 'expired' && !isExpired(m)) m.status = 'active';
+        if (m.status === 'active' && isExpired(m)) m.status = 'expired';
+      }
+      if (body.enabled !== undefined) {
+        for (const m of groupMembers(appData.configs, base)) {
+          if (body.enabled) {
+            if (!isExpired(m)) await activateConfig(m);
+          } else {
+            await deactivateConfig(m, 'disabled', { skipTrafficSync: true, cleanup });
+          }
+        }
+      } else {
+        // Revive members whose raised limit/expiry un-expired them.
+        for (const m of groupMembers(appData.configs, base)) {
+          if (m.status === 'active' && activeInboundMembers(m).length > 0 && processStatusFor(m) !== 'running') {
+            await activateConfig(m);
+          }
+        }
+      }
+    } finally {
+      await endCoreBatch();
+    }
+    await runCleanupBatch(cleanup);
+    const anchor = groupMembers(appData.configs, base)[0] || base;
+    addAudit(appData, 'config.edit-profile', `${anchor.remark} members=${groupMembers(appData.configs, base).length} created=${created.length} removed=${removed.length}`);
+    saveData(appData);
+    res.json({
+      success: true,
+      config: toAdminConfig(anchor),
+      group: groupMembers(appData.configs, base).map(toAdminConfig),
+      created: created.map(toAdminConfig),
+      removed,
+    });
+  };
+  api.patch('/configs/:id/profile', requireAuth, editProfileHandler);
+  api.put('/configs/:id/profile', requireAuth, editProfileHandler);
+
+  const updateConfigHandler = async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);
     if (!cfg) {
       res.status(404).json({ error: 'Configuration not found' });
@@ -7959,7 +8154,10 @@ async function startServer() {
       await refreshStaleExternalSubs([cfg]).catch(() => {});
     }
     res.json({ success: true, config: toAdminConfig(cfg) });
-  });
+  };
+
+  api.put('/configs/:id', requireAuth, updateConfigHandler);
+  api.patch('/configs/:id', requireAuth, updateConfigHandler);
 
   api.delete('/configs/:id', requireAuth, async (req: Request, res: Response) => {
     const cfg = appData.configs.find((c) => c.id === req.params.id);

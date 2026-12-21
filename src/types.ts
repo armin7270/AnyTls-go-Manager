@@ -239,6 +239,7 @@ export interface AnyTlsConfig {
   locationTwin?: boolean;
   /** Device limit (1.2.14): 0 = unlimited, warning-only. */
   deviceLimit?: number;
+  externalRef?: string;
   recentIpCount?: number;
   recentIpsMasked?: string[];
   deviceWindowHours?: number;

@@ -124,7 +124,7 @@ import {
   effectiveSni,
 } from './lib/formatters';
 import { makeT, type Lang, type TFunction } from './lib/i18n';
-import { filterProfiles, groupProfiles, protocolOf, sortProfiles, type Profile } from './lib/profiles';
+import { ALL_PROTOCOLS, filterProfiles, groupProfiles, protocolOf, sortProfiles, type Profile } from './lib/profiles';
 
 /* ------------------------------------------------------------------ */
 /* UI context: language, theme, toasts                                 */
@@ -4474,6 +4474,7 @@ interface ConfigActions {
   onUnshare: (config: AnyTlsConfig) => void;
   onRefreshExternal: (config: AnyTlsConfig) => void;
   onRenewProfile: (profile: Profile) => void;
+  onEditProfile: (profile: Profile) => void;
   onAddRealityRotation: (profile: Profile) => void;
   onDeleteProfile: (profile: Profile) => void;
 }
@@ -4685,6 +4686,169 @@ function ProtocolRow({ config, actions }: { config: AnyTlsConfig; actions: Confi
   );
 }
 
+
+/** Edit a whole user/profile after creation (1.2.34): shared fields,
+ * protocol set and location set in one place. Token/credentials/ports
+ * of staying members are preserved server-side. */
+function ProfileEditModal({
+  profile,
+  onClose,
+  onSaved,
+}: {
+  profile: Profile;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t, lang } = useUi();
+  const primary = profile.primary;
+  const [remark, setRemark] = useState(profile.remark);
+  const [trafficGB, setTrafficGB] = useState(String(primary.trafficLimitGB ?? 0));
+  const [days, setDays] = useState(String(primary.expireDays ?? 0));
+  const [expireDate, setExpireDate] = useState(primary.expireAt ? primary.expireAt.slice(0, 10) : '');
+  const [deviceLimit, setDeviceLimit] = useState(String(primary.deviceLimit ?? 0));
+  const [userGroup, setUserGroup] = useState(profile.userGroup || '');
+  const [notes, setNotes] = useState(profile.notes || '');
+  const [tags, setTags] = useState(profile.tags.join(', '));
+  const [externalRef, setExternalRef] = useState(primary.externalRef || '');
+  const [enabled, setEnabled] = useState(profile.status === 'active');
+  const [protocols, setProtocols] = useState<ConfigProtocol[]>(
+    [...new Set(profile.members.filter((m) => !m.locationTwin).map((m) => protocolOf(m)))],
+  );
+  const [locationIds, setLocationIds] = useState<string[]>(
+    [...new Set(profile.members.filter((m) => m.locationTwin && m.outboundId).map((m) => m.outboundId as string))],
+  );
+  const [locationOptions, setLocationOptions] = useState<OutboundEntry[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [serverError, setServerError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    void api.getOutbounds().then((view) => {
+      if (alive) setLocationOptions(view.outbounds.filter((o) => o.enabled && (o.type === 'tor' || o.type === 'psiphon')));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!protocols.length) { setServerError(t('editProfileProtocols')); return; }
+    setBusy(true);
+    setServerError('');
+    try {
+      await api.editProfile(primary.id, {
+        remark: remark.trim(),
+        trafficLimitGB: Number(trafficGB) || 0,
+        expireDays: Number(days) || 0,
+        ...(expireDate ? { expireAt: new Date(`${expireDate}T23:59:59`).toISOString() } : {}),
+        deviceLimit: Number(deviceLimit) || 0,
+        userGroup: userGroup.trim(),
+        notes,
+        tags: tags.split(',').map((x) => x.trim()).filter(Boolean),
+        externalRef: externalRef.trim(),
+        enabled,
+        protocols,
+        locationOutboundIds: locationIds,
+      });
+      await onSaved();
+      onClose();
+    } catch (err) {
+      setServerError(errorMessage(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const chip = (checked: boolean) => `badge cursor-pointer ${checked ? 'badge-blue' : ''}`;
+  const chipStyle = { padding: '0.45rem 0.7rem' } as const;
+  const checkStyle = { width: '1rem', height: '1rem', accentColor: 'var(--accent)', marginInlineEnd: '0.35rem' } as const;
+  return (
+    <Modal title={t('editProfileTitle')} onClose={onClose} wide>
+      <form onSubmit={submit} className="flex flex-col gap-3">
+        <p className="text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('editProfileHint')}</p>
+        <Field label={t('fieldRemark')}>
+          <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} required maxLength={64} />
+        </Field>
+        <div className="grid grid-cols-2 gap-2">
+          <Field label={t('fieldTraffic')}>
+            <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDays')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+          </Field>
+          <Field label={t('editProfileExpireDate')}>
+            <input className="input mono" dir="ltr" type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} />
+          </Field>
+          <Field label={t('fieldDeviceLimit')}>
+            <input className="input mono" dir="ltr" inputMode="numeric" value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} />
+          </Field>
+          <Field label={t('fieldUserGroup')}>
+            <input className="input" value={userGroup} onChange={(e) => setUserGroup(e.target.value)} maxLength={32} />
+          </Field>
+          <Field label={t('editProfileExternalRef')}>
+            <input className="input mono" dir="ltr" value={externalRef} onChange={(e) => setExternalRef(e.target.value)} maxLength={128} />
+          </Field>
+        </div>
+        <Field label={t('fieldNotes')}>
+          <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={500} />
+        </Field>
+        <Field label={t('fieldTags')}>
+          <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
+        </Field>
+        <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={checkStyle} />
+          {t('editProfileEnabled')}
+        </label>
+        <Field label={t('editProfileProtocols')}>
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_PROTOCOLS.map((proto) => {
+              const checked = protocols.includes(proto);
+              return (
+                <label key={proto} className={chip(checked)} style={chipStyle}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setProtocols((prev) => e.target.checked ? [...prev, proto] : prev.filter((x) => x !== proto))}
+                    style={checkStyle}
+                  />
+                  {proto}
+                </label>
+              );
+            })}
+          </div>
+        </Field>
+        {locationOptions.length > 0 && (
+          <Field label={t('locationRotation')}>
+            <div className="flex flex-wrap gap-1.5">
+              {locationOptions.map((o) => {
+                const checked = locationIds.includes(o.id);
+                return (
+                  <label key={o.id} className={chip(checked)} style={chipStyle}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => setLocationIds((prev) => e.target.checked ? [...prev, o.id] : prev.filter((x) => x !== o.id))}
+                      style={checkStyle}
+                    />
+                    {o.name}{o.country ? ` · ${countryLabel(o.country, lang)}` : ''} · {o.type === 'tor' ? 'Tor' : 'Psiphon'}
+                  </label>
+                );
+              })}
+            </div>
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('locationRotationHint')}</span>
+          </Field>
+        )}
+        {serverError && (
+          <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">{serverError}</p>
+        )}
+        <div className="flex gap-2">
+          <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>{t('cancel')}</button>
+          <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
+            {busy && <Loader2 size={16} className="spin" />}
+            {t('save')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 /** One card per user/profile; protocols live inside it as rows (1.1.7). */
 function ProfileCard({
   profile,
@@ -4837,6 +5001,10 @@ function ProfileCard({
           <QrCode size={15} />
           {t('qrCode')}
         </button>
+        <button type="button" className="btn btn-sm" onClick={() => actions.onEditProfile(profile)}>
+          <Pencil size={15} />
+          {t('editProfile')}
+        </button>
         <button type="button" className="btn btn-sm" onClick={() => actions.onRenewProfile(profile)}>
           <CalendarClock size={15} />
           {t('renewProfile')}
@@ -4859,6 +5027,7 @@ type SortKey = 'newest' | 'name' | 'port' | 'expiry' | 'usage';
 type ModalState =
   | { kind: 'create' }
   | { kind: 'edit'; config: AnyTlsConfig }
+  | { kind: 'editProfile'; profile: Profile }
   | { kind: 'bulkCreate' }
   | { kind: 'qr'; config: AnyTlsConfig }
   | { kind: 'renew'; config: AnyTlsConfig }
@@ -7043,6 +7212,7 @@ function Dashboard({
         toast(errorMessage(err, t), 'error');
       }
     },
+    onEditProfile: (profile) => setModal({ kind: 'editProfile', profile }),
     onRenewProfile: (profile) => {
       setSelected(new Set(profile.members.map((m) => m.id)));
       setModal({ kind: 'bulkRenew' });
@@ -7504,6 +7674,9 @@ function Dashboard({
                         <button type="button" className="icon-btn" style={{ width: '1.95rem', height: '1.95rem' }} onClick={() => actions.onShare(profile.primary)} title={t('shareSub')} aria-label={`${t('shareSub')} — ${profile.remark}`}>
                           <Share2 size={15} />
                         </button>
+                        <button type="button" className="icon-btn" style={{ width: '1.95rem', height: '1.95rem' }} onClick={() => actions.onEditProfile(profile)} title={t('editProfile')} aria-label={`${t('editProfile')} — ${profile.remark}`}>
+                          <Pencil size={15} />
+                        </button>
                         <button type="button" className="icon-btn danger" style={{ width: '1.95rem', height: '1.95rem' }} onClick={() => actions.onDeleteProfile(profile)} title={t('deleteProfile')} aria-label={`${t('deleteProfile')} — ${profile.remark}`}>
                           <Trash2 size={15} />
                         </button>
@@ -7564,6 +7737,9 @@ function Dashboard({
       )}
       {modal?.kind === 'edit' && (
         <ConfigFormModal editing={modal.config} configs={configs} ssl={status?.ssl} tlsCenter={tlsCenter} onClose={() => setModal(null)} onSaved={onReload} />
+      )}
+      {modal?.kind === 'editProfile' && (
+        <ProfileEditModal profile={modal.profile} onClose={() => setModal(null)} onSaved={onReload} />
       )}
       {modal?.kind === 'bulkCreate' && (
         <BulkCreateModal ssl={status?.ssl} tlsCenter={tlsCenter} onClose={() => setModal(null)} onSaved={onReload} />

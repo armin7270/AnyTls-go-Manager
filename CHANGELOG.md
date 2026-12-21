@@ -1,5 +1,25 @@
 # Changelog — تغییرات
 
+## 1.2.34 — 2026-12-21
+
+- **Edit users/profiles after creation**: until now only one member
+  config could be edited at a time and the profile card had no edit,
+  so renaming a user or changing expiry/volume/device cap meant
+  editing every protocol twin by hand. The profile card and table
+  now have «ویرایش کاربر / Edit user»: rename, traffic limit, expiry
+  days/date, device cap, user group, notes, tags, externalRef,
+  enable/disable, the protocol set and the Tor/Psiphon location set
+  in one save. `PATCH /configs/:id/profile` (PUT alias) applies the
+  shared fields to every member, creates only missing protocol/
+  location twins on unique ports and deletes only removed ones, in
+  one core batch; subscription token, credentials, ports and
+  traffic counters of staying members are preserved. Refresh the
+  subscription in TipPro after changing protocols or locations.
+- `PATCH /configs/:id` now aliases the existing single-config PUT
+  edit (remark, port with unique-port validation, SNI/host fields,
+  expiry/volume, enable/disable via toggle); credentials are never
+  silently rotated.
+
 ## 1.2.33 — 2026-12-20
 
 - **Port numbers are unique panel-wide (TCP/UDP)**: the allocator only
