@@ -479,7 +479,7 @@ function Field({
   children: ReactNode;
 }) {
   return (
-    <label className="block">
+    <label className="field block min-w-0">
       <span className="field-label">{label}</span>
       {children}
       {error && <span className="field-error block">{error}</span>}
@@ -521,6 +521,13 @@ function SniField({
   error,
   presets,
   reality,
+  rotationEnabled,
+  setRotationEnabled,
+  rotationIntervalMin,
+  setRotationIntervalMin,
+  onRotateNow,
+  minRotation,
+  requiredSni = true,
 }: {
   sni: string;
   setSni: (value: string) => void;
@@ -529,13 +536,23 @@ function SniField({
   error?: string;
   presets?: readonly string[];
   reality?: boolean;
+  /** Inbound Reality rotation controls (1.2.38); absent in config form. */
+  rotationEnabled?: boolean;
+  setRotationEnabled?: (value: boolean) => void;
+  rotationIntervalMin?: number;
+  setRotationIntervalMin?: (value: number) => void;
+  onRotateNow?: (ticked: string[]) => Promise<string | null>;
+  minRotation?: number;
+  requiredSni?: boolean;
 }) {
   const { t, toast } = useUi();
   type ScanState = 'queued' | 'testing' | 'done';
   const [scanStates, setScanStates] = useState<Record<string, ScanState>>({});
   const [scanRanks, setScanRanks] = useState<SniRank[] | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string[]>(() => (sniList || []).slice(0, 4));
+  const [rotating, setRotating] = useState(false);
+  const minTicked = minRotation ?? (reality ? 3 : 2);
 
   const browserProbe = async (domain: string): Promise<SniProbe> => {
     const started = performance.now();
@@ -582,7 +599,10 @@ function SniField({
       const [serverResults] = await Promise.all([serverPromise, Promise.all(workers)]);
       const ranks = rankSniCandidates(serverResults, browserResults, reality);
       setScanRanks(ranks);
-      setSelected(ranks.filter((r) => !r.rejected).slice(0, 3).map((r) => r.domain));
+      setSelected((prev) => {
+        const kept = prev.filter((d) => ranks.some((r) => r.domain === d && !r.rejected));
+        return kept.length ? kept.slice(0, 4) : ranks.filter((r) => !r.rejected).slice(0, 3).map((r) => r.domain);
+      });
     } catch (err: any) {
       toast(err?.message || t('sniScanFailed'), 'error');
       setScanStates({});
@@ -595,14 +615,14 @@ function SniField({
 
   return (
     <div>
-      <Field label={t('fieldSniRequired')} error={error}>
+      <Field label={reality ? t('realitySniLabel') : t('fieldSniRequired')} error={error}>
         <input
           className="input mono"
           dir="ltr"
           placeholder={DEFAULT_SNI}
           value={sni}
           onChange={(e) => setSni(e.target.value)}
-          required
+          required={requiredSni}
         />
       </Field>
       <div className="flex flex-wrap items-center gap-1.5 mt-2">
@@ -624,17 +644,39 @@ function SniField({
         </button>
       </div>
       <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
-        {t('sniHint')}
+        {reality ? t('realitySniHint') : t('sniHint')}
       </p>
       {(scanning || scanRanks) && (
-        <div className="mt-3 rounded-2xl border p-3" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+        <div className="sni-scan-box">
           <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
             {reality ? t('realityScanHint') : t('sniScanHint')}
           </p>
           <p className="text-xs leading-relaxed mb-2" style={{ color: 'var(--muted)' }}>
             {t('sniBandLegend')}
           </p>
-          <ul className="space-y-1.5">
+          {scanRanks && setSniList && (
+            <div className="sni-scan-tools">
+              <span className="text-xs font-bold">
+                {selected.length} {t('sniTicked')}
+              </span>
+              <span className="flex-1" />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const all = scanRanks.filter((r) => !r.rejected).slice(0, 4).map((r) => r.domain);
+                  setSelected(all);
+                  if (setRotationEnabled) setSniList(all);
+                }}
+              >
+                {t('selectAll')}
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setSelected([]); if (setRotationEnabled) setSniList([]); }}>
+                {t('deselectAll')}
+              </button>
+            </div>
+          )}
+          <ul className="sni-scan-list">
             {(scanRanks ||
               Object.keys(scanStates).map((domain) => ({
                 domain,
@@ -647,78 +689,77 @@ function SniField({
             ).map((r) => {
               const state = scanStates[r.domain];
               const isWinner = winner?.domain === r.domain;
+              const ticked = selected.includes(r.domain);
               return (
-                <li
-                  key={r.domain}
-                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
-                  style={{ color: isWinner ? 'var(--connected)' : 'var(--text)' }}
-                >
-                  {scanRanks && setSniList && !r.rejected && (
+                <li key={r.domain} className={`sni-scan-row ${ticked ? 'ticked' : ''} ${r.rejected ? 'rejected' : ''}`}>
+                  {scanRanks && setSniList ? (
                     <input
                       type="checkbox"
-                      checked={selected.includes(r.domain)}
-                      onChange={(e) =>
-                        setSelected((prev) =>
-                          e.target.checked
-                            ? [...prev, r.domain].slice(0, 4)
-                            : prev.filter((d) => d !== r.domain),
-                        )
-                      }
-                      aria-label={r.domain}
-                    />
-                  )}
-                  {scanRanks && (
-                    <span
-                      aria-hidden
-                      style={{
-                        width: 10,
-                        height: 10,
-                        borderRadius: 999,
-                        display: 'inline-block',
-                        background:
-                          sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'green'
-                            ? 'var(--connected)'
-                            : sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'yellow'
-                              ? 'var(--connecting)'
-                              : 'var(--error)',
+                      className="sni-tick"
+                      checked={ticked}
+                      disabled={r.rejected}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...selected, r.domain].slice(0, 4)
+                          : selected.filter((d) => d !== r.domain);
+                        setSelected(next);
+                        if (setRotationEnabled) setSniList(next);
                       }}
+                      aria-label={`${r.domain} — ${t('sniTicked')}`}
                     />
+                  ) : (
+                    <span className="sni-tick-spacer" aria-hidden="true" />
                   )}
-                  <span className="mono font-bold" dir="ltr">
-                    {r.domain}
-                  </span>
-                  {isWinner && <span className="badge badge-ok">{t('sniScanWinner')}</span>}
-                  {!scanRanks && (
-                    <span style={{ color: 'var(--muted)' }}>
-                      {state === 'testing' ? t('sniScanTesting') : state === 'done' ? t('sniScanPass') : t('sniScanQueued')}
+                  <span className="sni-scan-main">
+                    <span className="sni-scan-domain">
+                      {scanRanks && (
+                        <span
+                          aria-hidden
+                          className="sni-dot"
+                          style={{
+                            background:
+                              sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'green'
+                                ? 'var(--connected)'
+                                : sniLatencyBand(r.browser?.ms ?? null, Boolean(r.browser?.ok)) === 'yellow'
+                                  ? 'var(--connecting)'
+                                  : 'var(--error)',
+                          }}
+                        />
+                      )}
+                      <span className="mono font-bold" dir="ltr">{r.domain}</span>
+                      {isWinner && <span className="badge badge-ok">{t('sniScanWinner')}</span>}
+                      {scanRanks && (
+                        <span className={r.rejected ? 'badge badge-error' : 'badge badge-ok'}>
+                          {r.rejected ? t('sniScanFail') : t('sniScanPass')}
+                        </span>
+                      )}
                     </span>
-                  )}
-                  {scanRanks && (
-                    <>
-                      <span className={r.rejected ? 'badge badge-error' : 'badge badge-ok'}>
-                        {r.rejected ? t('sniScanFail') : t('sniScanPass')}
+                    {!scanRanks && (
+                      <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                        {state === 'testing' ? t('sniScanTesting') : state === 'done' ? t('sniScanPass') : t('sniScanQueued')}
                       </span>
-                      <span style={{ color: 'var(--muted)' }}>
-                        {t('sniScanBrowser')}:{' '}
-                        <bdi className="mono">{r.browser?.ok ? `${r.browser.ms}ms` : r.browser?.error || '—'}</bdi>
-                        {' · '}
-                        {t('sniScanServer')}:{' '}
-                        <bdi className="mono">{r.server?.ok ? `${r.server.ms}ms` : r.server?.error || '—'}</bdi>
+                    )}
+                    {scanRanks && (
+                      <span className="sni-pings">
+                        <span className="sni-ping">
+                          {t('sniPing')} {t('sniScanServer')}:{' '}
+                          <bdi className="mono font-bold">{r.server?.ok ? `${r.server.ms} ms` : '—'}</bdi>
+                        </span>
+                        <span className="sni-ping">
+                          {t('sniPing')} {t('sniScanBrowser')}:{' '}
+                          <bdi className="mono font-bold">{r.browser?.ok ? `${r.browser.ms} ms` : '—'}</bdi>
+                        </span>
                         {reality && r.server && (
-                          <>
-                            {' · '}
-                            <bdi className="mono">{r.server.tlsVersion || '?'} / {r.server.alpn || 'no ALPN'}</bdi>
-                          </>
+                          <span className="sni-ping mono" dir="ltr">
+                            {r.server.tlsVersion || '?'} / {r.server.alpn || 'no ALPN'}
+                          </span>
                         )}
                         {r.rejected && r.reason && (
-                          <>
-                            {' · '}
-                            <span style={{ color: 'var(--error)' }}>{r.reason}</span>
-                          </>
+                          <span className="text-xs" style={{ color: 'var(--error)' }}>{r.reason}</span>
                         )}
                       </span>
-                    </>
-                  )}
+                    )}
+                  </span>
                 </li>
               );
             })}
@@ -736,7 +777,7 @@ function SniField({
               >
                 {t('sniSelectBest')}: <span className="mono" dir="ltr">{winner.domain}</span>
               </button>
-              {setSniList && selected.length >= (reality ? 3 : 2) && (
+              {setSniList && selected.length >= minTicked && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -755,15 +796,75 @@ function SniField({
               )}
             </div>
           )}
-          {setSniList && (
-            <p className="text-xs leading-relaxed mt-2" style={{ color: 'var(--muted)' }}>
-              {reality ? t('realityRotation') : t('sniRotation')}:{' '}
-              <span className="mono" dir="ltr">
-                {(sniList && sniList.length > 0 ? sniList : [sni]).join(' · ')}
-              </span>
-              <br />
-              {reality ? t('realityRotationHint') : t('sniRotationHint')}
-            </p>
+        </div>
+      )}
+      {setSniList && (
+        <div className="sni-rotation-box">
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+            <strong style={{ color: 'var(--text)' }}>{reality ? t('realityRotation') : t('sniRotation')}:</strong>{' '}
+            <span className="mono" dir="ltr">
+              {(sniList && sniList.length > 0 ? sniList : [sni]).join(' · ')}
+            </span>
+            <br />
+            {setRotationEnabled ? t('sniRotationInboundHint') : reality ? t('realityRotationHint') : t('sniRotationHint')}
+          </p>
+          {setRotationEnabled && setRotationIntervalMin && (
+            <>
+              <Switch
+                checked={Boolean(rotationEnabled)}
+                onChange={setRotationEnabled}
+                label={t('sniRotationAuto')}
+              />
+              <div className="form-grid-2">
+                <Field label={t('sniRotationInterval')}>
+                  <input
+                    className="input mono"
+                    dir="ltr"
+                    inputMode="numeric"
+                    min={5}
+                    max={1440}
+                    value={rotationIntervalMin ?? 60}
+                    onChange={(e) => setRotationIntervalMin(Number(e.target.value) || 60)}
+                  />
+                </Field>
+                {onRotateNow && (
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      className="btn btn-orange w-full"
+                      disabled={rotating || selected.length < 2}
+                      onClick={async () => {
+                        setRotating(true);
+                        try {
+                          const ordered = (scanRanks || [])
+                            .map((r) => r.domain)
+                            .filter((d) => selected.includes(d));
+                          const ticked = ordered.length >= 2 ? ordered : selected;
+                          const rotatedTo = await onRotateNow(ticked);
+                          if (rotatedTo) {
+                            setSni(rotatedTo);
+                            setSniList(ticked);
+                            toast(t('sniRotationNowDone'));
+                          }
+                        } catch (err: any) {
+                          toast(err?.message || t('sniRotationNeedTwo'), 'error');
+                        } finally {
+                          setRotating(false);
+                        }
+                      }}
+                    >
+                      {rotating && <Loader2 size={16} className="spin" />}
+                      {t('sniRotationNow')}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {rotationEnabled && selected.length < 2 && (
+                <p className="text-xs font-semibold" style={{ color: 'var(--error)' }} role="alert">
+                  {t('sniRotationNeedTwo')}
+                </p>
+              )}
+            </>
           )}
         </div>
       )}
@@ -2293,7 +2394,7 @@ function RenewModal({
   return (
     <Modal title={title} onClose={onClose}>
       <form onSubmit={submit} className="flex flex-col gap-4">
-        <div className="grid grid-cols-2 gap-4">
+        <div className="form-grid-2">
           <Field label={t('addDays')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={addDays} onChange={(e) => setAddDays(e.target.value)} />
           </Field>
@@ -4883,6 +4984,9 @@ function InboundFormModal({
   const [outboundId, setOutboundId] = useState(editing?.outboundId ?? 'direct');
   const [outboundOptions, setOutboundOptions] = useState<OutboundEntry[]>([]);
   const [sni, setSni] = useState(editing?.sni ?? '');
+  const [sniList, setSniList] = useState<string[]>(editing?.sniList?.length ? editing.sniList : editing?.sni ? [editing.sni] : []);
+  const [sniRotationEnabled, setSniRotationEnabled] = useState(Boolean(editing?.sniRotationEnabled));
+  const [sniRotationIntervalMin, setSniRotationIntervalMin] = useState(editing?.sniRotationIntervalMin ?? 60);
   const [wsPath, setWsPath] = useState(editing?.wsPath ?? '');
   const [grpcServiceName, setGrpcServiceName] = useState(editing?.grpcServiceName ?? '');
   const [insecure, setInsecure] = useState(editing?.insecure ?? true);
@@ -4919,7 +5023,8 @@ function InboundFormModal({
     try {
       const payload: Record<string, unknown> = {
         name: name.trim(), protocol, port: Number(port) || 0, outboundId,
-        sni: sni.trim(), insecure, enabled, isDefault,
+        sni: sni.trim(), sniList, sniRotationEnabled, sniRotationIntervalMin,
+        insecure, enabled, isDefault,
         wsPath: wsPath.trim() || undefined,
         grpcServiceName: grpcServiceName.trim() || undefined,
         obfsEnabled, portHopping, tlsSource,
@@ -4953,7 +5058,7 @@ function InboundFormModal({
         <Field label={t('inboundName')}>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} required maxLength={64} />
         </Field>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="form-grid-2">
           <Field label={t('fieldProtocol')}>
             <select className="input" value={protocol} onChange={(e) => setProtocol(e.target.value as ConfigProtocol)}>
               {ALL_PROTOCOLS.map((p) => <option key={p} value={p}>{PROTOCOL_LABEL[p]}</option>)}
@@ -4974,9 +5079,31 @@ function InboundFormModal({
             ))}
           </select>
         </Field>
-        <Field label="SNI / Host">
-          <input className="input mono" dir="ltr" value={sni} onChange={(e) => setSni(e.target.value)} />
-        </Field>
+        {protocol === 'vless' || protocol === 'anytls' || protocol === 'shadowtls' ? (
+          <SniField
+            sni={sni}
+            setSni={setSni}
+            sniList={sniList}
+            setSniList={setSniList}
+            reality={protocol === 'vless'}
+            presets={protocol === 'vless' ? REALITY_SNI_PRESETS : SNI_PRESETS}
+            rotationEnabled={sniRotationEnabled}
+            setRotationEnabled={setSniRotationEnabled}
+            rotationIntervalMin={sniRotationIntervalMin}
+            setRotationIntervalMin={setSniRotationIntervalMin}
+            minRotation={2}
+            requiredSni={false}
+            onRotateNow={editing ? async (ticked) => {
+              const res = await api.rotateInboundSni(editing.id, { sniList: ticked });
+              await onSaved();
+              return res.rotatedTo;
+            } : undefined}
+          />
+        ) : (
+          <Field label="SNI / Host">
+            <input className="input mono" dir="ltr" value={sni} onChange={(e) => setSni(e.target.value)} />
+          </Field>
+        )}
         {protocol === 'vless-ws' && (
           <Field label={t('wsPath')}>
             <input className="input mono" dir="ltr" value={wsPath} onChange={(e) => setWsPath(e.target.value)} placeholder="/tip-…" />
@@ -5090,7 +5217,7 @@ function InboundFormModal({
           </label>
         </div>
         {serverError && <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">{serverError}</p>}
-        <div className="flex gap-2">
+        <div className="form-actions flex gap-2">
           <button type="button" className="btn flex-1" onClick={onClose} disabled={busy}>{t('cancel')}</button>
           <button type="submit" className="btn btn-primary flex-1" disabled={busy}>
             {busy && <Loader2 size={16} className="spin" />}
@@ -5342,7 +5469,7 @@ function ProfileEditModal({
         <Field label={t('fieldRemark')}>
           <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} required maxLength={64} />
         </Field>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="form-grid-2">
           <Field label={t('fieldTraffic')}>
             <input className="input mono" dir="ltr" inputMode="decimal" value={trafficGB} onChange={(e) => setTrafficGB(e.target.value)} />
           </Field>

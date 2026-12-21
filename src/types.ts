@@ -533,6 +533,10 @@ export interface InboundView {
   outboundName: string;
   outboundType: string;
   sni: string;
+  sniList?: string[];
+  sniRotationEnabled?: boolean;
+  sniRotationIntervalMin?: number;
+  sniRotatedAt?: string;
   insecure: boolean;
   tlsSource?: TlsSource;
   wsPath?: string;

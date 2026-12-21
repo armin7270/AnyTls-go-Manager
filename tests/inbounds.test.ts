@@ -34,8 +34,8 @@ function cfg(partial: Partial<StoredConfig>): StoredConfig {
   } as StoredConfig;
 }
 
-test('version is 1.2.37', () => {
-  assert.equal(PANEL_VERSION, '1.2.37');
+test('version is 1.2.38', () => {
+  assert.equal(PANEL_VERSION, '1.2.38');
 });
 
 test('migration groups twins into templates, preserving port/cred/token/counters', () => {

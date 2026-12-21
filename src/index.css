@@ -1252,3 +1252,68 @@ body, [data-theme='dark'] body, [data-theme='light'] body { background-attachmen
 [data-theme='light'] .btn-primary { background: linear-gradient(90deg, #1e88e5, #2196f3 55%, #22d3ee); color: #fff; }
 [data-theme='light'] .btn-orange { background: linear-gradient(90deg, #ff8a1e, #ff6a00); color: #fff; }
 [data-theme='light'] .btn-danger { background: rgba(255,51,68,.12); color: #dc2626; }
+
+/* ============================================================
+   TipUI 1.2.38 — phone form layout fix + Reality SNI scan rows.
+   Root cause (Armin screenshot): select.input{width:auto} made
+   selects shrink/offset, and grid-cols-2 stayed two columns on
+   phones so protocol/port overlapped in RTL.
+   ============================================================ */
+select.input { width: 100%; max-width: 100%; }
+.input { max-width: 100%; min-width: 0; }
+.field { min-width: 0; }
+.field-label { line-height: 1.7; overflow-wrap: anywhere; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.form-grid-2 > *, .form-grid > * { min-width: 0; }
+.modal-panel { overflow-x: hidden; }
+.modal-panel form { min-width: 0; }
+.form-actions {
+  position: sticky; bottom: 0; z-index: 2;
+  padding: 12px 0 calc(4px + env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, transparent, var(--surface) 34%);
+}
+[data-theme='light'] .form-actions { background: linear-gradient(180deg, transparent, #e6eef7 34%); }
+
+/* SNI scan: one tidy row per candidate — tick, domain, exact pings */
+.sni-scan-box {
+  margin-top: 12px; border: 1px solid var(--border); border-radius: 20px;
+  padding: 14px; background: var(--surface2); min-width: 0;
+}
+.sni-scan-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.sni-scan-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.sni-scan-row {
+  display: flex; align-items: flex-start; gap: 10px; min-width: 0;
+  padding: 10px 12px; border-radius: 16px;
+  border: 1px solid var(--border); background: var(--glass-fill, transparent);
+}
+.sni-scan-row.ticked { border-color: rgba(33, 150, 243, 0.65); box-shadow: 0 0 0 2px rgba(33, 150, 243, 0.18); }
+.sni-scan-row.rejected { opacity: 0.62; }
+.sni-tick { width: 22px; height: 22px; flex: none; margin-top: 2px; accent-color: var(--accent); cursor: pointer; }
+.sni-tick-spacer { width: 22px; flex: none; }
+.sni-scan-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.sni-scan-domain { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.sni-dot { width: 10px; height: 10px; border-radius: 999px; flex: none; display: inline-block; }
+.sni-pings { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.78rem; color: var(--muted); line-height: 1.8; }
+.sni-ping { white-space: nowrap; }
+.sni-rotation-box {
+  margin-top: 12px; border: 1px dashed rgba(255, 138, 30, 0.55); border-radius: 20px;
+  padding: 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  /* every form stacks full-width on phones, fa RTL and en LTR alike */
+  .form-grid-2 { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .modal-panel { max-height: 100dvh; }
+  .modal-panel form .input, .modal-panel form select.input { width: 100%; }
+  .sni-scan-box, .sni-rotation-box { padding: 12px; }
+  .sni-ping { white-space: normal; }
+}
+.badge-ok { color: #15803d; background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.55); }
+.badge-error { color: #dc2626; background: rgba(255,51,68,.12); border-color: rgba(255,51,68,.5); }
+[data-theme='dark'] .badge-ok { color: #4ade80; }
+[data-theme='dark'] .badge-error { color: #f87171; }
+[data-theme='light'] .tab-btn { color: #33506e; }
+.modal-panel form { padding-bottom: 10px; }
+.form-actions { margin-top: 6px; }
+.switch[aria-checked='true'] { background: linear-gradient(90deg, #16a34a, #22c55e); }

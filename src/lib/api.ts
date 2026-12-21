@@ -268,6 +268,10 @@ export const api = {
     });
   },
 
+  async rotateInboundSni(id: string, payload: { sniList?: string[]; sni?: string }): Promise<{ rotatedTo: string; inbound: InboundView }> {
+    return apiRequest(`/api/inbounds/${id}/sni-rotate`, { method: 'POST', body: JSON.stringify(payload) });
+  },
+
   async sniScan(candidates?: string[]): Promise<{ results: SniProbeResult[]; scannedAt: string }> {
     return apiRequest('/api/sni-scan', {
       method: 'POST',

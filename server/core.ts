@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.37';
+export const PANEL_VERSION = '1.2.38';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -782,7 +782,12 @@ export interface StoredInbound {
   /** Egress outbound id ('direct' or a Tor/Psiphon location id). */
   outboundId: string;
   sni: string;
+  /** Ticked rotating-SNI list (1.2.38); rotation only ever uses these. */
   sniList?: string[];
+  /** Auto-apply rotating SNI on the interval below (1.2.38). */
+  sniRotationEnabled?: boolean;
+  sniRotationIntervalMin?: number;
+  sniRotatedAt?: string;
   insecure: boolean;
   tlsSource?: TlsSource;
   wsPath?: string;
@@ -841,6 +846,42 @@ export function inboundTemplateKey(
   return [p, egress, sni, cfg.tlsSource || ''].join('|');
 }
 
+
+
+/** Clean a ticked rotating-SNI list: hostnames only, deduped, capped. */
+export function normalizeSniRotationList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const d = item.trim().toLowerCase();
+    if (d && isValidHostname(d) && !out.includes(d)) out.push(d);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/** Next SNI in the ticked rotation list after `current` (wraps). */
+export function nextRotatedSni(list: string[], current: string): string | null {
+  const clean = normalizeSniRotationList(list);
+  if (clean.length < 2) return null;
+  const idx = clean.indexOf((current || '').trim().toLowerCase());
+  return clean[(idx + 1) % clean.length];
+}
+
+/** Is an inbound's auto SNI rotation due at `nowMs`? */
+export function sniRotationDue(
+  tpl: Pick<StoredInbound, 'enabled' | 'sniList' | 'sniRotationEnabled' | 'sniRotationIntervalMin' | 'sniRotatedAt' | 'updatedAt'>,
+  nowMs: number,
+): boolean {
+  if (!tpl.enabled || !tpl.sniRotationEnabled) return false;
+  if (normalizeSniRotationList(tpl.sniList).length < 2) return false;
+  const intervalMin = Math.min(1440, Math.max(5, tpl.sniRotationIntervalMin || 60));
+  const last = Date.parse(tpl.sniRotatedAt || tpl.updatedAt || '');
+  if (!Number.isFinite(last)) return true;
+  return nowMs - last >= intervalMin * 60_000;
+}
+
 export function normalizeStoredInbound(raw: unknown): StoredInbound | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
@@ -857,7 +898,10 @@ export function normalizeStoredInbound(raw: unknown): StoredInbound | null {
     enabled: r.enabled !== false,
     outboundId: typeof r.outboundId === 'string' && r.outboundId ? r.outboundId : DIRECT_OUTBOUND_ID,
     sni: typeof r.sni === 'string' ? r.sni.trim().slice(0, 253) : '',
-    sniList: Array.isArray(r.sniList) ? r.sniList.filter((x): x is string => typeof x === 'string').slice(0, 4) : undefined,
+    sniList: normalizeSniRotationList(r.sniList).length ? normalizeSniRotationList(r.sniList) : undefined,
+    sniRotationEnabled: r.sniRotationEnabled === true ? true : undefined,
+    sniRotationIntervalMin: typeof r.sniRotationIntervalMin === 'number' && r.sniRotationIntervalMin >= 5 && r.sniRotationIntervalMin <= 1440 ? Math.round(r.sniRotationIntervalMin) : undefined,
+    sniRotatedAt: typeof r.sniRotatedAt === 'string' && Number.isFinite(Date.parse(r.sniRotatedAt)) ? r.sniRotatedAt : undefined,
     insecure: r.insecure !== false,
     tlsSource: isTlsSourceProtocol(r.protocol) ? normalizeTlsSource(r.tlsSource as TlsSource) : undefined,
     wsPath: typeof r.wsPath === 'string' && /^\/[A-Za-z0-9._~-]{1,64}$/.test(r.wsPath) ? r.wsPath : undefined,

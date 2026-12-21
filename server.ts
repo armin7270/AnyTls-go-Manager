@@ -247,6 +247,9 @@ import {
   stripBackupSecrets,
   type StoredInbound,
   normalizeStoredInbounds,
+  normalizeSniRotationList,
+  nextRotatedSni,
+  sniRotationDue,
   buildInboundTemplatesFromConfigs,
   inboundTemplateMembers,
   inboundTransportOf,
@@ -3926,9 +3929,60 @@ async function expireOverdueConfigs(): Promise<void> {
   if (changed) saveData(appData);
 }
 
+
+/**
+ * Rotating SNI apply (1.2.38): move a template inbound to the next
+ * ticked SNI (or a chosen ticked one), propagate dest/SNI to every
+ * member and restart affected primaries once. Ports, credentials,
+ * subscription tokens and counters are deliberately untouched, so
+ * the subscription simply carries the new dest after refresh.
+ */
+async function rotateInboundSni(
+  tpl: StoredInbound,
+  opts: { to?: string; reason: string },
+): Promise<string | null> {
+  const list = normalizeSniRotationList(tpl.sniList);
+  const wanted = opts.to?.trim().toLowerCase();
+  const next = wanted && list.includes(wanted) ? wanted : nextRotatedSni(list, tpl.sni);
+  if (!next || next === tpl.sni) return null;
+  const members = inboundTemplateMembers(appData.configs, tpl.id);
+  tpl.sni = next;
+  tpl.sniList = list;
+  tpl.sniRotatedAt = new Date().toISOString();
+  tpl.updatedAt = tpl.sniRotatedAt;
+  for (const m of members) {
+    m.sni = next;
+    m.sniList = list;
+  }
+  saveData(appData);
+  const primaries = new Map<string, StoredConfig>();
+  for (const m of members) primaries.set(inboundPrimary(m).id, inboundPrimary(m));
+  beginCoreBatch();
+  try {
+    for (const primary of primaries.values()) {
+      if (tpl.enabled && activeInboundMembers(primary).length > 0) {
+        await nftAddConfigRules(primary.port, normalizeProtocol(primary.protocol), primary.portRangeEnd);
+        await startAnyTlsServer(primary, `sni rotation (${opts.reason})`);
+      }
+    }
+  } finally {
+    await endCoreBatch();
+  }
+  addAudit(appData, 'inbound.sni-rotate', `${tpl.name} -> ${next} (${opts.reason}) clients=${members.length}`);
+  saveData(appData);
+  return next;
+}
+
 function startWatchdog(): void {
   setInterval(async () => {
     try {
+      // Auto-apply rotating SNI (1.2.38): ticked list only, per inbound.
+      for (const tpl of appData.inbounds || []) {
+        if (sniRotationDue(tpl, Date.now())) {
+          await rotateInboundSni(tpl, { reason: 'auto' }).catch((err: any) =>
+            console.error(`[SNI rotation] ${tpl.name}: ${err?.message || err}`));
+        }
+      }
       await expireOverdueConfigs();
       const now = Date.now();
       const handledInbounds = new Set<string>();
@@ -6581,8 +6635,28 @@ async function startServer() {
       );
       if (tplClash) return bad(`Port ${port} is already the fixed port of inbound "${tplClash.name}"`, 'port', 409);
     }
-    const sni = body.sni !== undefined ? String(body.sni).trim() : existing?.sni ?? defaultSniFor(protocol);
+    const sni = body.sni !== undefined ? String(body.sni).trim().toLowerCase() : existing?.sni ?? defaultSniFor(protocol);
     if (sni.length > 253 || /[\s\u0000-\u001f]/.test(sni)) return bad('sni is invalid', 'sni');
+    // Ticked rotating-SNI list (1.2.38): rotation uses only these.
+    const sniList = body.sniList !== undefined
+      ? normalizeSniRotationList(body.sniList)
+      : normalizeSniRotationList(existing?.sniList);
+    if (body.sniList !== undefined && Array.isArray(body.sniList)
+      && body.sniList.some((x: unknown) => typeof x !== 'string' || !isValidHostname(String(x).trim().toLowerCase()))) {
+      return bad('sniList must contain valid hostnames only', 'sniList');
+    }
+    const sniRotationEnabled = body.sniRotationEnabled !== undefined
+      ? body.sniRotationEnabled === true
+      : Boolean(existing?.sniRotationEnabled);
+    if (sniRotationEnabled && sniList.length < 2) {
+      return bad('Tick at least two scanned SNIs to enable rotating SNI', 'sniList');
+    }
+    const sniRotationIntervalMin = body.sniRotationIntervalMin !== undefined
+      ? Number(body.sniRotationIntervalMin)
+      : existing?.sniRotationIntervalMin ?? 60;
+    if (!Number.isFinite(sniRotationIntervalMin) || sniRotationIntervalMin < 5 || sniRotationIntervalMin > 1440) {
+      return bad('sniRotationIntervalMin must be 5..1440', 'sniRotationIntervalMin');
+    }
     const now = new Date().toISOString();
     return {
       ok: true,
@@ -6594,7 +6668,10 @@ async function startServer() {
         enabled: body.enabled !== undefined ? body.enabled === true : existing?.enabled ?? true,
         outboundId,
         sni,
-        sniList: sni ? [sni] : [],
+        sniList: sniList.length ? sniList : sni ? [sni] : [],
+        sniRotationEnabled: sniRotationEnabled ? true : undefined,
+        sniRotationIntervalMin: Math.round(sniRotationIntervalMin),
+        sniRotatedAt: existing?.sniRotatedAt || (sniRotationEnabled ? now : undefined),
         insecure: body.insecure !== undefined ? body.insecure === true : existing?.insecure ?? true,
         tlsSource: isTlsSourceProtocol(protocol)
           ? normalizeTlsSource(body.tlsSource !== undefined ? body.tlsSource : existing?.tlsSource)
@@ -6692,6 +6769,7 @@ async function startServer() {
     if (!result.config) return { error: String(result.payload?.error || 'create failed') };
     const cfg = result.config;
     cfg.inboundTemplateId = tpl.id;
+    cfg.sniList = tpl.sniList?.length ? tpl.sniList : cfg.sniList;
     const outboundDef = normalizeOutboundSettings(appData.outboundSettings).outbounds.find((o) => o.id === tpl.outboundId);
     cfg.locationTwin = outboundDef && isLocationOutboundType(outboundDef.type) ? true : undefined;
     if (userBody.ipLimit) cfg.ipLimit = userBody.ipLimit;
@@ -7076,6 +7154,41 @@ async function startServer() {
     }
     req.body = { ...(req.body || {}), enabled: !existing.enabled };
     await editInboundHandler(req, res);
+  });
+
+  // Manual rotating-SNI apply (1.2.38): rotate now to the next ticked
+  // SNI, or apply one chosen ticked SNI. An unsaved ticked list from
+  // the form may ride along and is persisted first.
+  api.post('/inbounds/:id/sni-rotate', requireAuth, async (req: Request, res: Response) => {
+    ensureInboundTemplates();
+    const existing = (appData.inbounds || []).find((t) => t.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Inbound not found' });
+      return;
+    }
+    if (req.body?.sniList !== undefined) {
+      if (!Array.isArray(req.body.sniList)
+        || req.body.sniList.some((x: unknown) => typeof x !== 'string' || !isValidHostname(String(x).trim().toLowerCase()))) {
+        res.status(400).json({ error: 'sniList must contain valid hostnames only', field: 'sniList' });
+        return;
+      }
+      existing.sniList = normalizeSniRotationList(req.body.sniList);
+    }
+    if (normalizeSniRotationList(existing.sniList).length < 2) {
+      res.status(400).json({ error: 'Tick at least two scanned SNIs to rotate', field: 'sniList' });
+      return;
+    }
+    const to = typeof req.body?.sni === 'string' ? req.body.sni : undefined;
+    if (to && !normalizeSniRotationList(existing.sniList).includes(to.trim().toLowerCase())) {
+      res.status(400).json({ error: 'Chosen SNI is not in the ticked rotation list', field: 'sni' });
+      return;
+    }
+    const rotatedTo = await rotateInboundSni(existing, { to, reason: 'manual' });
+    if (!rotatedTo) {
+      res.status(400).json({ error: 'Already on the chosen SNI', field: 'sni' });
+      return;
+    }
+    res.json({ success: true, rotatedTo, inbound: inboundView(existing, true) });
   });
   api.post('/inbounds/:id/clone', requireAuth, (req: Request, res: Response) => {
     ensureInboundTemplates();
