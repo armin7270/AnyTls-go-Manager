@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.39';
+export const PANEL_VERSION = '1.2.40';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -6572,7 +6572,9 @@ export function generateHysteria2Link(params: LinkParams): string {
   const hopping = params.portRangeEnd && params.portRangeEnd > params.port;
   if (hopping) query.set('mport', `${params.port}-${params.portRangeEnd}`);
   const qs = query.toString();
-  const authorityPort = hopping ? `${params.port}-${params.portRangeEnd}` : String(params.port);
+  // 1.2.40: authority stays a valid single port for strict URL parsers
+  // (router panels); the hop range rides in ?mport= as clients expect.
+  const authorityPort = String(params.port);
   return (
     `hysteria2://${encodeURIComponent(params.password)}@${hostForUrl(params.host)}:${authorityPort}/` +
     (qs ? `?${qs}` : '') +
@@ -7913,12 +7915,23 @@ export function generateClash(params: LinkParams): string {
  *  outbounds join the same PROXY group after our own entries. */
 export function generateClashMulti(
   paramsList: LinkParams[],
-  options: { extraOutbounds?: Array<Record<string, unknown>> } = {},
+  options: { extraOutbounds?: Array<Record<string, unknown>>; router?: boolean } = {},
 ): string {
   const list = expandLinkParamsHosts(paramsList.length ? paramsList : []);
   const params = list[0];
   const name = yamlString(params.remark);
-  const lines = [
+  // 1.2.40 router form: portable Clash subscription (proxies/groups/
+  // rules only). Full Mihomo form keeps TUN/DNS/sniffer anti-leak.
+  const lines = options.router ? [
+    '# TipsTopNetwork — Clash subscription for router panels',
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'log-level: info',
+    'ipv6: false',
+    '',
+    'proxies:',
+  ] : [
     '# TipsTopNetwork AnyTLS — full-tunnel anti-leak config for Mihomo/Clash.Meta',
     'mixed-port: 7890',
     'allow-lan: false',
@@ -7998,7 +8011,13 @@ export function generateClashMulti(
         ? `${item.remark} · ${label} · ${effectiveSni(item.sni || DEFAULT_REALITY_SNI)}`
         : `${item.remark} · ${label}`) + (item.locationLabel && !item.remark.endsWith(item.locationLabel) ? ` · ${item.locationLabel}` : '');
     const names = sniList.map((sni) => (sniList.length === 1 ? baseName : `${baseName} · ${sni}`));
-    for (const n of names) proxyNames.push(proxyNames.includes(n) ? `${n} · ${item.port}` : n);
+    names.forEach((n, i) => {
+      let unique = n;
+      if (proxyNames.includes(unique)) unique = `${n} · ${item.port}`;
+      if (proxyNames.includes(unique)) unique = `${unique} · ${proxyNames.length + 1}`;
+      names[i] = unique;
+      proxyNames.push(unique);
+    });
     if (isHy2) {
       const serverName = effectiveHysteriaServerName(item);
       lines.push(
@@ -8211,6 +8230,85 @@ export function generateClashMulti(
   return lines.join('\n') + '\n';
 }
 
+
+/** 1.2.40: standard share links a router/common client can import.
+ *  AmneziaWG (.conf), MTProto (Telegram-only) and the non-standard
+ *  Dokodemo/TUN placeholders are omitted so one unsupported entry
+ *  cannot poison the whole subscription import. */
+export function subscriptionRawLinks(
+  paramsList: LinkParams[],
+  extraLinks: string[] = [],
+): string[] {
+  const own = expandLinkParamsHosts(paramsList)
+    .filter((x) => !['amneziawg', 'mtproto', 'dokodemo', 'tun'].includes(normalizeProtocol(x.protocol)))
+    .flatMap((x) => directLinksFor(x));
+  const supported = /^(anytls|hysteria2|hy2|vless|vmess|trojan|ss|tuic|ssh|shadowtls|wireguard|http|socks5?):\/\//i;
+  return [...own, ...extraLinks.filter((x) => supported.test(String(x).trim()))];
+}
+
+/** Standard subscription base64: one padded line, UTF-8 links. */
+export function encodeSubscriptionBase64(links: string[]): string {
+  return Buffer.from(links.join('\n') + '\n', 'utf8').toString('base64');
+}
+
+function stripRouterUnsafe(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripRouterUnsafe);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([k]) => !k.startsWith('__') && k !== 'domain_resolver')
+      .map(([k, v]) => [k, stripRouterUnsafe(v)]),
+  );
+}
+
+/** 1.2.40: portable sing-box JSON for router panels — outbounds only
+ *  (plus standard WireGuard endpoints). The full TipPro config keeps
+ *  DNS/TUN/route/selector and the custom AmneziaWG endpoint; strict
+ *  router parsers rejected that whole document as "no valid config".
+ *  Detour helpers (ShadowTLS) are kept and tags are made unique. */
+export function generateSingBoxRouterMulti(
+  paramsList: LinkParams[],
+  options: { extraOutbounds?: Array<Record<string, unknown>> } = {},
+): Record<string, unknown> {
+  const full = generateHiddifySingBoxMulti(paramsList, options) as {
+    outbounds?: Array<Record<string, unknown>>;
+    endpoints?: Array<Record<string, unknown>>;
+  };
+  const raw = [
+    ...(full.outbounds || []).filter((o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(o.type))),
+    ...(full.endpoints || []).filter((o) => o.type === 'wireguard'),
+  ];
+  const seen = new Set<string>();
+  const rename = new Map<string, string>();
+  const outbounds: Array<Record<string, unknown>> = raw.map((o) => {
+    const clean = stripRouterUnsafe(o) as Record<string, unknown>;
+    const base = String(clean.tag || clean.type || 'proxy');
+    let tag = base;
+    let n = 2;
+    while (seen.has(tag)) tag = `${base} · ${n++}`;
+    if (!rename.has(base)) rename.set(base, tag);
+    seen.add(tag);
+    return { ...clean, tag };
+  });
+  for (const o of outbounds) {
+    if (typeof o.detour === 'string' && rename.has(o.detour)) o.detour = rename.get(o.detour);
+  }
+  const endpoints = outbounds.filter((o) => o.type === 'wireguard');
+  const plain = outbounds.filter((o) => o.type !== 'wireguard');
+  return {
+    outbounds: plain,
+    ...(endpoints.length ? { endpoints } : {}),
+  };
+}
+
+/** Portable Clash YAML for router panels (see generateClashMulti). */
+export function generateClashRouterMulti(
+  paramsList: LinkParams[],
+  options: { extraOutbounds?: Array<Record<string, unknown>> } = {},
+): string {
+  return generateClashMulti(paramsList, { ...options, router: true });
+}
+
 // ---------------------------------------------------------------------------
 // External subscription parsing (1.2.4)
 // ---------------------------------------------------------------------------
@@ -8261,6 +8359,8 @@ export function outboundFromLink(link: string): Array<Record<string, unknown>> |
       };
       if (payload.net === 'ws') {
         outbound.transport = { type: 'ws', path: payload.path || '/', headers: payload.host ? { Host: payload.host } : undefined };
+      } else if (payload.net === 'httpupgrade') {
+        outbound.transport = { type: 'httpupgrade', path: payload.path || '/', ...(payload.host ? { host: payload.host } : {}) };
       } else if (payload.net === 'grpc') {
         outbound.transport = { type: 'grpc', service_name: payload.path || '' };
       }
@@ -8325,7 +8425,21 @@ export function outboundFromLink(link: string): Array<Record<string, unknown>> |
     case 'trojan': {
       const password = user || pass;
       if (!password) return null;
-      return [{ type: 'trojan', tag: name, server: host, server_port: port, password, tls: tls() }];
+      const outbound: Record<string, unknown> = { type: 'trojan', tag: name, server: host, server_port: port, password, tls: tls() };
+      const type = (q.get('type') || 'tcp').toLowerCase();
+      if (type === 'ws') outbound.transport = { type: 'ws', path: q.get('path') || '/', headers: q.get('host') ? { Host: q.get('host') } : undefined };
+      else if (type === 'grpc') outbound.transport = { type: 'grpc', service_name: q.get('serviceName') || q.get('service_name') || '' };
+      else if (type === 'httpupgrade') outbound.transport = { type: 'httpupgrade', path: q.get('path') || '/', ...(q.get('host') ? { host: q.get('host') } : {}) };
+      return [outbound];
+    }
+    case 'http': {
+      if (!user || !pass) return null;
+      return [{ type: 'http', tag: name, server: host, server_port: port, username: user, password: pass }];
+    }
+    case 'socks':
+    case 'socks5': {
+      if (!user || !pass) return null;
+      return [{ type: 'socks', tag: name, server: host, server_port: port, version: '5', username: user, password: pass }];
     }
     case 'tuic': {
       if (!isValidUuid(user) || !pass) return null;
@@ -8362,6 +8476,8 @@ export function outboundFromLink(link: string): Array<Record<string, unknown>> |
         outbound.transport = { type: 'ws', path: q.get('path') || '/', headers: q.get('host') ? { Host: q.get('host') } : undefined };
       } else if (type === 'grpc') {
         outbound.transport = { type: 'grpc', service_name: q.get('serviceName') || q.get('service_name') || '' };
+      } else if (type === 'httpupgrade') {
+        outbound.transport = { type: 'httpupgrade', path: q.get('path') || '/', ...(q.get('host') ? { host: q.get('host') } : {}) };
       }
       return [outbound];
     }
@@ -8430,7 +8546,7 @@ export function outboundFromLink(link: string): Array<Record<string, unknown>> |
   }
 }
 
-const EXTERNAL_LINK_SCHEMES = ['anytls', 'hysteria2', 'hy2', 'vless', 'vmess', 'trojan', 'ss', 'tuic', 'ssh', 'shadowtls', 'wireguard'];
+const EXTERNAL_LINK_SCHEMES = ['anytls', 'hysteria2', 'hy2', 'vless', 'vmess', 'trojan', 'ss', 'tuic', 'ssh', 'shadowtls', 'wireguard', 'http', 'socks', 'socks5'];
 
 /** Minimal Clash proxies YAML subset: flat fields + one nested level. */
 export function parseClashProxies(text: string): Array<Record<string, unknown>> {
@@ -9502,7 +9618,7 @@ export interface DiagnosticInput {
   };
   /** Recent warn/error lines, already redacted by the caller. */
   recentErrors: string[];
-  /** 1.2.39 «گزارش تشخیصی برای آنا» extras. All values are masked again
+  /** 1.2.40 «گزارش تشخیصی برای آنا» extras. All values are masked again
    *  by buildDiagnosticReport; callers must still never pass raw secrets. */
   ana?: {
     recentActions: Array<{ t: string; action: string; detail: string }>;

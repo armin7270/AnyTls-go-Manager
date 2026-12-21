@@ -102,6 +102,10 @@ import {
   configGroupKey,
   generateSingBoxFullMulti,
   generateClashMulti,
+  generateSingBoxRouterMulti,
+  generateClashRouterMulti,
+  subscriptionRawLinks,
+  encodeSubscriptionBase64,
   directLinksFor,
   SNI_SCAN_CANDIDATES,
   SNI_SCAN_MAX_CANDIDATES,
@@ -7775,6 +7779,11 @@ async function startServer() {
       singbox: `${origin}/api/sub/${cfg.subToken}/singbox`,
       clash: `${origin}/api/sub/${cfg.subToken}/clash`,
       direct: `${origin}/api/sub/${cfg.subToken}/direct`,
+      raw: `${origin}/api/sub/${cfg.subToken}/raw`,
+      base64: `${origin}/api/sub/${cfg.subToken}/base64`,
+      router: `${origin}/api/sub/${cfg.subToken}/router`,
+      singboxRouter: `${origin}/api/sub/${cfg.subToken}/singbox-router`,
+      clashRouter: `${origin}/api/sub/${cfg.subToken}/clash-router`,
     };
   };
 
@@ -9769,6 +9778,29 @@ async function startServer() {
       res.send([...ownLinks, ...extra].join('\n') + '\n');
       return;
     }
+    // 1.2.40 standard/router subscription formats. `router` is the
+    // base64 link subscription router panels import directly; the
+    // router sing-box/Clash forms are portable outbounds/proxies only.
+    if (['raw', 'links', 'router-raw', 'base64', 'router'].includes(format)) {
+      setSubHeaders();
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      const links = subscriptionRawLinks(paramsList, externalLinks);
+      res.send(format === 'raw' || format === 'links' || format === 'router-raw'
+        ? links.join('\n') + '\n'
+        : encodeSubscriptionBase64(links) + '\n');
+      return;
+    }
+    if (['singbox-router', 'sing-box-router', 'router-singbox'].includes(format)) {
+      setSubHeaders();
+      res.json(generateSingBoxRouterMulti(paramsList, { extraOutbounds: externalOutbounds }));
+      return;
+    }
+    if (['clash-router', 'router-clash', 'yaml'].includes(format)) {
+      setSubHeaders();
+      res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+      res.send(generateClashRouterMulti(paramsList, { extraOutbounds: externalOutbounds }));
+      return;
+    }
     if (format === 'tippro' || format === 'tipclient' || format === 'hiddify' || format === 'singbox') {
       setSubHeaders();
       res.json(
@@ -9783,6 +9815,7 @@ async function startServer() {
       return;
     }
     if (format === 'clash') {
+      setSubHeaders();
       res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
       res.send(generateClashMulti(paramsList, { extraOutbounds: externalOutbounds }));
       return;
@@ -9817,7 +9850,7 @@ async function startServer() {
     }
     if (format !== 'json') {
       res.status(400).json({
-        error: "format must be one of 'json', 'html', 'direct', a protocol name, 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
+        error: "format must be one of 'json', 'html', 'direct', 'raw', 'base64', 'router', 'singbox-router', 'clash-router', a protocol name, 'amneziawg-conf', 'tippro', 'tipclient', 'singbox', 'singbox-outbound', 'clash'",
       });
       return;
     }
@@ -9916,6 +9949,11 @@ async function startServer() {
         direct: `/api/sub/${cfg.subToken}/direct`,
         singbox: `/api/sub/${cfg.subToken}/singbox`,
         clash: `/api/sub/${cfg.subToken}/clash`,
+        raw: `/api/sub/${cfg.subToken}/raw`,
+        base64: `/api/sub/${cfg.subToken}/base64`,
+        router: `/api/sub/${cfg.subToken}/router`,
+        singboxRouter: `/api/sub/${cfg.subToken}/singbox-router`,
+        clashRouter: `/api/sub/${cfg.subToken}/clash-router`,
       },
       antiLeakNote:
         'The TipPro subscription returns a full sing-box JSON config with every protocol of this user side by side (some TipPro builds cannot parse anytls:// links). Apply the panel guide: Service mode VPN, Region Other, Sites in Iran off, App-based routing off, Ads and malware off, IPv6 off, Remote DNS inside the tunnel.',

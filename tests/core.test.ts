@@ -724,7 +724,7 @@ test('rotating SNI: validation, urltest group in sing-box, url-test in Clash', (
 // --- 1.0.4: domain HTTPS, secret base path, anti-error update -------------
 
 test('panel version is 1.1.1 and update command is the unified one-liner', () => {
-  assert.equal(PANEL_VERSION, '1.2.39');
+  assert.equal(PANEL_VERSION, '1.2.40');
   assert.equal(
     UPDATE_COMMAND,
     'rm -rf /tmp/anytls-update && git clone --depth 1 https://github.com/armin7270/AnyTls-go-Manager.git /tmp/anytls-update && bash /tmp/anytls-update/install.sh',
@@ -1429,7 +1429,7 @@ test('1.1.4 salamander + port hopping in every output, anytls stays default', ()
     password: 'x', remark: 'u', sni: 'cloudflare.com',
   };
   const link = generateHysteria2Link(hy);
-  assert.match(link, /@api\.example\.com:46437-46536\//);
+  assert.match(link, /@api\.example\.com:46437\/.*mport=46437-46536/);
   assert.match(link, /obfs=salamander/);
   assert.match(link, /obfs-password=obfs-secret-123/);
   assert.match(link, /mport=46437-46536/);

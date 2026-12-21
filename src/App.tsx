@@ -2453,13 +2453,13 @@ function QrShareModal({
   askConfirm: (state: ConfirmState) => void;
 }) {
   const { t, toast, copyText } = useUi();
-  const [tab, setTab] = useState<'anytls' | 'singbox' | 'clash'>('anytls');
+  const [tab, setTab] = useState<'anytls' | 'raw' | 'base64' | 'singbox-router' | 'clash-router' | 'singbox' | 'clash'>('anytls');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const isAmneziaWg = config.protocol === 'amneziawg';
   const isKernel = isAmneziaWg;
   const [wgConf, setWgConf] = useState('');
   const [wgLink, setWgLink] = useState('');
-  const [wgFormats, setWgFormats] = useState<{ singbox: string; clash: string }>({ singbox: '', clash: '' });
+  const [serverFormats, setServerFormats] = useState<Record<string, string>>({});
   useEffect(() => {
     if (!isKernel) return;
     let alive = true;
@@ -2472,16 +2472,29 @@ function QrShareModal({
       // AmneziaWG has no share-link form: its direct text is the .conf.
       setWgLink(kernel?.conf || '');
     }).catch(() => undefined);
-    api.getSubFormat(config.subToken, 'singbox').then((text) => { if (alive) setWgFormats((f) => ({ ...f, singbox: text })); }).catch(() => undefined);
-    api.getSubFormat(config.subToken, 'clash').then((text) => { if (alive) setWgFormats((f) => ({ ...f, clash: text })); }).catch(() => undefined);
     return () => { alive = false; };
   }, [isKernel, isAmneziaWg, config.subToken]);
+  useEffect(() => {
+    let alive = true;
+    // 1.2.40: subscription formats come from the server so the whole
+    // profile (every protocol) is what raw/base64/router copies carry.
+    for (const format of ['raw', 'base64', 'singbox-router', 'clash-router', 'singbox', 'clash'] as const) {
+      api.getSubFormat(config.subToken, format)
+        .then((text) => { if (alive) setServerFormats((f) => ({ ...f, [format]: text })); })
+        .catch(() => undefined);
+    }
+    return () => { alive = false; };
+  }, [config.subToken]);
   const link = isKernel ? wgLink : generateAnyTlsLink(config, host);
   const qrPayload = isKernel ? wgConf : link;
   const contents: Record<typeof tab, string> = {
     anytls: isKernel ? wgConf : link,
-    singbox: isKernel ? wgFormats.singbox : generateSingBoxJson(config, host),
-    clash: isKernel ? wgFormats.clash : generateClashYaml(config, host),
+    raw: serverFormats.raw || '',
+    base64: serverFormats.base64 || '',
+    'singbox-router': serverFormats['singbox-router'] || '',
+    'clash-router': serverFormats['clash-router'] || '',
+    singbox: serverFormats.singbox || (isKernel ? '' : generateSingBoxJson(config, host)),
+    clash: serverFormats.clash || (isKernel ? '' : generateClashYaml(config, host)),
   };
 
   useEffect(() => {
@@ -2540,10 +2553,14 @@ function QrShareModal({
           </a>
         )}
 
-        <div className="flex gap-2" role="tablist">
+        <div className="flex gap-2 flex-wrap justify-center" role="tablist">
           {(
             [
               ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : config.protocol === 'amneziawg' ? 'AmneziaWG .conf' : 'AnyTLS'],
+              ['raw', 'Raw'],
+              ['base64', 'Base64'],
+              ['singbox-router', 'Router sing-box'],
+              ['clash-router', 'Router Clash'],
               ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
@@ -2647,6 +2664,11 @@ function QrShareModal({
               {t('rotateSub')}
             </button>
           </div>
+          <button type="button" className="btn btn-sm w-full mt-3" onClick={() => copyText(`${subOriginOf(sslDomain)}/api/sub/${config.subToken}/router`)}>
+            <Link2 size={15} />
+            {t('subCopyRouterLink')}
+          </button>
+          <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>{t('subFormatsHint')}</p>
           {subscriptionFetchWarning(window.location.origin) && (
             <p className="text-xs mt-2 leading-relaxed font-semibold" style={{ color: 'var(--connecting)' }} role="alert">
               {t('subHttpsWarning')}
@@ -9351,7 +9373,7 @@ function SubPage({ token }: { token: string }) {
     };
   }, [qrPayload]);
 
-  const copyFormat = async (format: 'singbox' | 'clash') => {
+  const copyFormat = async (format: 'singbox' | 'clash' | 'raw' | 'base64' | 'singbox-router' | 'clash-router') => {
     try {
       const text = await api.getSubFormat(token, format);
       await copyText(text);
@@ -9676,6 +9698,26 @@ function SubPage({ token }: { token: string }) {
             <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
               {t('subTimeoutHint')}
             </p>
+
+            <h2 className="text-base font-bold self-start">{t('subFormatsTitle')}</h2>
+            <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>{t('subFormatsHint')}</p>
+            <div className="w-full grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))' }}>
+              <button type="button" className="btn" onClick={() => copyText(`${window.location.origin}/api/sub/${token}/router`)}>
+                <Link2 size={16} />{t('subCopyRouterLink')}
+              </button>
+              <button type="button" className="btn" onClick={() => void copyFormat('raw')}>
+                <Copy size={16} />{t('subCopyRaw')}
+              </button>
+              <button type="button" className="btn" onClick={() => void copyFormat('base64')}>
+                <Copy size={16} />{t('subCopyBase64')}
+              </button>
+              <button type="button" className="btn" onClick={() => void copyFormat('singbox-router')}>
+                <Copy size={16} />{t('subCopyRouterSingBox')}
+              </button>
+              <button type="button" className="btn" onClick={() => void copyFormat('clash-router')}>
+                <Copy size={16} />{t('subCopyRouterClash')}
+              </button>
+            </div>
 
             <h2 className="text-base font-bold self-start">{t('subAppsTitle')}</h2>
             <div className="w-full grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))' }}>

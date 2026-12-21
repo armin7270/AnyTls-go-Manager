@@ -619,7 +619,7 @@ export const api = {
     return data as unknown as SubInfo;
   },
 
-  async getSubFormat(token: string, format: 'anytls' | 'singbox' | 'clash'): Promise<string> {
+  async getSubFormat(token: string, format: 'anytls' | 'singbox' | 'clash' | 'raw' | 'base64' | 'router' | 'singbox-router' | 'clash-router'): Promise<string> {
     let res: Response;
     try {
       res = await fetch(`/api/sub/${encodeURIComponent(token)}/${format}`);
