@@ -4886,6 +4886,12 @@ async function startServer() {
           : appData.panelPort
         : 3000;
 
+  const BIND_HOST = ['127.0.0.1', '0.0.0.0', '::'].includes(process.env.PANEL_BIND || '')
+    ? (process.env.PANEL_BIND as string)
+    : sslLayoutActive && appData.panelBackendPort && PORT === appData.panelBackendPort
+      ? '127.0.0.1'
+      : '0.0.0.0';
+
   detectServerIp().catch(() => {});
 
   /** x-ui style public panel address (https domain:port/secret when SSL). */
@@ -10297,7 +10303,9 @@ async function startServer() {
     const [egress, coreVersion, panelCheck, processChecks] = await Promise.all([
       fetchEgress(),
       binaryPath ? getAnytlsVersion() : Promise.resolve('unknown'),
-      checkPortListening(appData.panelPort),
+      // 1.2.48: probe the actual bind port (internal backend under
+      // Caddy HTTPS), not settings panelPort.
+      checkPortListening(PORT),
       Promise.all(appData.configs.map((c) => checkPortListening(c.port, normalizeProtocol(c.protocol)))),
     ]);
     const addresses = serverAddresses();
@@ -10357,6 +10365,9 @@ async function startServer() {
       publicHost: appData.publicHost,
       panelPort: appData.panelPort,
       panelListening: panelCheck.isListening,
+      panelListenPort: PORT,
+      panelBindHost: BIND_HOST,
+      panelBackendPort: appData.panelBackendPort ?? null,
       ssl: appData.ssl
         ? {
             domain: appData.ssl.domain,
@@ -10372,7 +10383,7 @@ async function startServer() {
               : null,
           }
         : null,
-      panelPathSet: Boolean(basePath()),
+      secretPathSet: Boolean(basePath()),
       secretPathMasked: maskSecretPath(basePath()),
       panelUrlMasked: maskPanelUrl(panelPublicUrl(), basePath()),
       subscriptionUrl: appData.ssl?.domain ? `https://${appData.ssl.domain}/sub/...` : undefined,
@@ -10488,7 +10499,7 @@ async function startServer() {
         const stuckPoint = failed.length
           ? `${failed.length} config(s) not running: ${failed.slice(0, 5).map((c) => `${c.remark} [${normalizeProtocol(c.protocol)}] :${c.port} status=${processStatusFor(c)}`).join('; ')}`
           : !panelCheck.isListening
-            ? 'panel port not listening'
+            ? `panel listen port ${BIND_HOST}:${PORT} not listening`
             : egress.error
               ? `egress lookup failed: ${egress.error}`
               : '';
@@ -10507,6 +10518,9 @@ async function startServer() {
             firewallAuto: Boolean(appData.settings.firewallAuto),
             trafficAccounting: Boolean(appData.settings.trafficAccounting),
             panelPort: appData.panelPort,
+            panelListenPort: PORT,
+            panelBindHost: BIND_HOST,
+            panelBackendPort: appData.panelBackendPort ?? 'none',
             publicHostSet: Boolean(appData.publicHost),
             panelPathSet: Boolean(basePath()),
             secretPath: '******',
@@ -10517,7 +10531,7 @@ async function startServer() {
             adminPassword: '******',
           },
           selfTest: [
-            { name: 'panel listening', ok: panelCheck.isListening, detail: `port ${appData.panelPort}` },
+            { name: 'panel listening', ok: panelCheck.isListening, detail: `${BIND_HOST}:${PORT}` + (PORT !== appData.panelPort ? ` (internal backend; settings panelPort=${appData.panelPort}` + (appData.ssl?.httpsPort ? `, public HTTPS=${appData.ssl.httpsPort} via Caddy` : '') + ')' : '') },
             { name: 'egress / exit IP', ok: Boolean(egress.ipv4), detail: egress.ipv4 ? `${egress.ipv4} via ${egress.source}` : egress.error || 'unknown' },
             { name: 'network ping', ok: ping.ms !== null, detail: ping.ms !== null ? `${pingTarget} ${ping.ms}ms` : ping.error || 'failed' },
             { name: 'configs running', ok: failed.length === 0, detail: `${appData.configs.length - failed.length}/${appData.configs.length} running` },
@@ -11041,11 +11055,6 @@ async function startServer() {
     if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
   });
 
-  const BIND_HOST = ['127.0.0.1', '0.0.0.0', '::'].includes(process.env.PANEL_BIND || '')
-    ? (process.env.PANEL_BIND as string)
-    : sslLayoutActive && appData.panelBackendPort && PORT === appData.panelBackendPort
-      ? '127.0.0.1'
-      : '0.0.0.0';
   const server = app.listen(PORT, BIND_HOST, async () => {
     console.log(
       `TipsTopNetwork TipUI v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${basePath()}`,

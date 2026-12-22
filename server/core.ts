@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.47';
+export const PANEL_VERSION = '1.2.48';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -9663,6 +9663,13 @@ export interface DiagnosticInput {
   publicHost: string;
   panelPort: number;
   panelListening: boolean;
+  /** Actual bind of this panel process (1.2.48). With domain HTTPS the
+   *  panel listens on the internal backend port on 127.0.0.1 and Caddy
+   *  owns the public httpsPort, so settings panelPort is NOT the listen
+   *  port; diagnostics must probe/report this one. */
+  panelListenPort?: number;
+  panelBindHost?: string;
+  panelBackendPort?: number | null;
   /** Server egress as seen from outside; null fields when lookup failed. */
   egress: {
     ipv4: string | null;
@@ -9919,8 +9926,18 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   lines.push(`${L.os}: ${input.osInfo}`);
   lines.push(`${L.uptime}: ${input.uptimeSeconds}`);
   lines.push(`${L.publicHost}: ${input.publicHost || L.auto}`);
+  const listenPort = input.panelListenPort ?? input.panelPort;
+  const listenAddr = `${input.panelBindHost || '0.0.0.0'}:${listenPort}`;
   lines.push(
-    `${L.panelPort}: ${input.panelPort} (${input.panelListening ? L.listening : L.notListening})`,
+    (fa ? 'پورت گوش‌دادن پنل' : 'Panel listen port') +
+      `: ${listenAddr} (${input.panelListening ? L.listening : L.notListening})` +
+      (listenPort !== input.panelPort
+        ? fa
+          ? ` | پورت تنظیمات=${input.panelPort}` +
+            (input.ssl?.httpsPort ? ` | HTTPS عمومی=${input.ssl.httpsPort} (Caddy پروکسی به بک‌اند داخلی)` : '')
+          : ` | settings panelPort=${input.panelPort}` +
+            (input.ssl?.httpsPort ? ` | public HTTPS=${input.ssl.httpsPort} (Caddy proxies to internal backend)` : '')
+        : ''),
   );
   const ssl = input.ssl;
   if (ssl && ssl.domain) {
@@ -9939,8 +9956,13 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   } else {
     lines.push(`${L.ssl}: ${L.sslNone}`);
   }
+  // 1.2.48: derive from the masked form too, so the line can never say
+  // "not set (root)" while the masked login URL shows /n***.
+  const secretSet =
+    input.secretPathSet ??
+    Boolean(input.secretPathMasked && input.secretPathMasked !== '(none)');
   lines.push(
-    `${L.secretPath}: ${input.secretPathSet ? `${L.secretPathSet} ${input.secretPathMasked || ''}`.trim() : L.secretPathNone}`,
+    `${L.secretPath}: ${secretSet ? `${L.secretPathSet} ${input.secretPathMasked || ''}`.trim() : L.secretPathNone}`,
   );
   if (input.panelUrlMasked) lines.push(`${L.panelUrl}: ${input.panelUrlMasked}`);
   if (input.subscriptionUrl) lines.push(`${L.subscriptionUrl}: ${input.subscriptionUrl}`);
