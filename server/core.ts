@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.46';
+export const PANEL_VERSION = '1.2.47';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -4332,6 +4332,114 @@ export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
   'anytls', 'hysteria2', 'ssh', 'vless', 'vless-ws', 'vless-grpc', 'vmess',
   'trojan', 'ss2022', 'tuic', 'shadowtls', 'amneziawg',
 ];
+
+/** Default inbound templates for a zero panel (1.2.47). A fresh install
+ *  used to start with no inbounds at all, so the user-create dropdown
+ *  was empty and no user could be created from it. Seed one enabled
+ *  Direct template per All protocol (auto port, default SNI) so the
+ *  dropdown is populated from the first login; members get their own
+ *  ports/credentials on creation, exactly like a manual inbound. */
+export function defaultInboundTemplates(
+  makeId: () => string,
+  now: string = new Date().toISOString(),
+): StoredInbound[] {
+  return ALL_CONFIG_PROTOCOLS.map((protocol) => {
+    const sni = protocol === 'anytls'
+      ? DEFAULT_SNI
+      : protocol === 'vless' || protocol === 'shadowtls'
+        ? DEFAULT_REALITY_SNI
+        : '';
+    return {
+      id: makeId(),
+      name: `${protocolLabel(protocol)} · Direct`,
+      protocol,
+      port: 0,
+      enabled: true,
+      outboundId: DIRECT_OUTBOUND_ID,
+      sni,
+      sniList: sni ? [sni] : [],
+      insecure: true,
+      tlsSource: protocol === 'hysteria2' || protocol === 'trojan' || protocol === 'tuic'
+        ? 'auto' as const
+        : undefined,
+      obfsEnabled: protocol === 'hysteria2' ? true : undefined,
+      portHopping: protocol === 'hysteria2' ? true : undefined,
+      hopIntervalSec: protocol === 'hysteria2' ? 30 : undefined,
+      tuicCongestion: protocol === 'tuic' ? 'bbr' as const : undefined,
+      isDefault: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// External tip-ui CLI edits (1.2.47). tip-ui writes admin credentials,
+// panel port/path, settings, SSL state and login-guard directly to
+// data/config.json while the panel process keeps its own in-memory copy.
+// The panel used to overwrite the CLI change on its next save (even the
+// failed-login save), so a username/password reset via SSH silently
+// reverted and login kept saying "wrong password". The panel now
+// fingerprints the CLI-managed fields it last loaded/wrote; when the
+// disk copy differs from that fingerprint (and from memory), it is an
+// external edit and is adopted into memory before login/save instead of
+// being overwritten.
+// ---------------------------------------------------------------------------
+const CLI_MANAGED_FIELDS = [
+  'admin', 'panelPort', 'panelBasePath', 'panelBackendPort',
+  'publicHost', 'settings', 'ssl', 'loginGuard',
+] as const;
+
+export function cliManagedFingerprint(data: any): string {
+  return JSON.stringify(CLI_MANAGED_FIELDS.map((f) => data?.[f] ?? null));
+}
+
+export function adoptExternalCliState(
+  memory: any,
+  disk: any,
+  lastKnownFingerprint: string | null,
+): { adopted: boolean; adminChanged: boolean; fingerprint: string } {
+  const diskFp = cliManagedFingerprint(disk);
+  const memFp = cliManagedFingerprint(memory);
+  if (!disk || typeof disk !== 'object' || diskFp === lastKnownFingerprint || diskFp === memFp) {
+    return { adopted: false, adminChanged: false, fingerprint: diskFp === memFp ? diskFp : (lastKnownFingerprint ?? memFp) };
+  }
+  const adminBefore = JSON.stringify(memory.admin ?? null);
+  // Only adopt a structurally sane admin; a corrupt external write must
+  // never lock the operator out of the running panel.
+  const diskAdmin = disk.admin;
+  const adminSane = diskAdmin && typeof diskAdmin === 'object'
+    && typeof diskAdmin.username === 'string' && diskAdmin.username.trim()
+    && ((typeof diskAdmin.passwordHash === 'string' && diskAdmin.passwordHash)
+      || (typeof diskAdmin.password === 'string' && diskAdmin.password));
+  if (adminSane) memory.admin = diskAdmin;
+  if (Number.isInteger(disk.panelPort) && disk.panelPort >= 1 && disk.panelPort <= 65535) {
+    memory.panelPort = disk.panelPort;
+  }
+  if (typeof disk.panelBasePath === 'string') memory.panelBasePath = disk.panelBasePath;
+  if (disk.panelBackendPort === undefined) delete memory.panelBackendPort;
+  else if (Number.isInteger(disk.panelBackendPort)) memory.panelBackendPort = disk.panelBackendPort;
+  if (typeof disk.publicHost === 'string') memory.publicHost = disk.publicHost;
+  if (disk.settings && typeof disk.settings === 'object') memory.settings = disk.settings;
+  if (disk.ssl && typeof disk.ssl === 'object') memory.ssl = disk.ssl;
+  if (Array.isArray(disk.loginGuard)) memory.loginGuard = disk.loginGuard;
+  // Merge audit entries the CLI appended (e.g. TOTP removal) without
+  // dropping the panel's own recent entries.
+  if (Array.isArray(disk.auditLog) && Array.isArray(memory.auditLog)) {
+    const seen = new Set(memory.auditLog.map((a: any) => `${a?.t}|${a?.action}|${a?.detail}`));
+    for (const entry of disk.auditLog) {
+      const key = `${entry?.t}|${entry?.action}|${entry?.detail}`;
+      if (!seen.has(key)) { memory.auditLog.push(entry); seen.add(key); }
+    }
+    memory.auditLog.sort((a: any, b: any) => String(a?.t || '').localeCompare(String(b?.t || '')));
+    if (memory.auditLog.length > 200) memory.auditLog = memory.auditLog.slice(-200);
+  }
+  return {
+    adopted: true,
+    adminChanged: JSON.stringify(memory.admin ?? null) !== adminBefore,
+    fingerprint: cliManagedFingerprint(memory),
+  };
+}
 /** Protocols that get a Tor/Psiphon location twin (1.2.28).
  *  UDP-native transports (TUIC, Hysteria2) are excluded: the location
  *  sidecars are TCP-only SOCKS, so a twin can never carry the UDP

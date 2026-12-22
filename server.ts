@@ -26,6 +26,9 @@ import * as archiverModule from 'archiver';
 
 import {
   PANEL_VERSION,
+  adoptExternalCliState,
+  cliManagedFingerprint,
+  defaultInboundTemplates,
   AppData,
   StoredConfig,
   validateConfigInput,
@@ -359,6 +362,27 @@ function rotateBackup(force = false): void {
 }
 
 let mergingDiskSsl = false;
+// 1.2.47: fingerprint of the tip-ui-managed fields as last loaded or
+// written by this process; a different disk fingerprint means tip-ui
+// edited data/config.json externally and must be adopted, not reverted.
+let lastKnownCliFingerprint: string | null = null;
+function refreshExternalCliState(): void {
+  const current = appDataRef.current;
+  if (!current) return;
+  try {
+    const disk = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    const result = adoptExternalCliState(current, disk, lastKnownCliFingerprint);
+    if (result.adopted) {
+      lastKnownCliFingerprint = result.fingerprint;
+      console.log('[Panel] Adopted external tip-ui changes from disk (admin/settings).');
+      if (result.adminChanged) {
+        // Credentials changed outside the panel: old sessions must not
+        // survive a username/password reset done over SSH.
+        try { sessions.clear(); } catch {}
+      }
+    }
+  } catch {}
+}
 function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
   // 1.0.8 root fix: tip-ui writes SSL state straight to data/config.json.
   // The panel used to overwrite it with its stale in-memory copy on the
@@ -367,6 +391,7 @@ function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
   // forever. Merge the newer disk SSL identity before every write.
   if (!mergingDiskSsl && data === appDataRef.current) {
     mergingDiskSsl = true;
+    try { refreshExternalCliState(); } catch {}
     try { refreshExternalSslState(); } catch {} finally { mergingDiskSsl = false; }
   }
   ensureDataDirs();
@@ -384,6 +409,9 @@ function saveData(data: AppData, opts: { forceBackup?: boolean } = {}): void {
   try {
     fs.chmodSync(DATA_FILE, 0o600);
   } catch {}
+  if (data === appDataRef.current) {
+    lastKnownCliFingerprint = cliManagedFingerprint(data);
+  }
 }
 
 // 1.2.43: traffic counters change every sync; persisting the whole
@@ -469,10 +497,10 @@ function freshData(): AppData {
     amneziawg: defaultAmneziaWgSettings(),
     plans: seedSalesPlans([]),
     sales: normalizeSalesSettings(undefined),
-    inbounds: [],
+    inbounds: defaultInboundTemplates(() => 'inb-' + crypto.randomBytes(6).toString('hex')),
     loginGuard: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
-    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds'],
+    migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds', '1.2.36-sanaei', '1.2.47-default-inbounds'],
   };
 }
 
@@ -936,6 +964,23 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.inbounds-migrated', `${templates.length} inbound template(s) from existing configs (ports/credentials/tokens unchanged)`);
     }
   }
+  // 1.2.47 default inbounds: a zero panel (fresh install, installer
+  // minimal data, or an existing empty panel) gets one enabled Direct
+  // template per All protocol so the user-create dropdown is populated
+  // from the first login. Runs once (marker); panels with configs or
+  // inbounds are untouched, and deleting them later does not resurrect.
+  if (!d.migrations.includes('1.2.47-default-inbounds')) {
+    d.migrations.push('1.2.47-default-inbounds');
+    changed = true;
+    if ((d.configs as StoredConfig[]).length === 0
+      && normalizeStoredInbounds(d.inbounds).length === 0) {
+      d.inbounds = defaultInboundTemplates(
+        () => 'inb-' + crypto.randomBytes(6).toString('hex'),
+      );
+      console.warn(`[Panel] Migration 1.2.47: seeded ${d.inbounds.length} default inbound template(s) for the empty panel.`);
+      addAudit(data, 'panel.default-inbounds-seeded', `${d.inbounds.length} default Direct inbound template(s) seeded (empty panel)`);
+    }
+  }
   // 1.2.36 Sanaei superset: settings default off/empty; existing
   // users, subscriptions, credentials, ports and counters untouched.
   {
@@ -1015,6 +1060,7 @@ function loadInitialData(): AppData {
 
 let appData: AppData = loadInitialData();
 appDataRef.current = appData;
+lastKnownCliFingerprint = cliManagedFingerprint(appData);
 
 // ---------------------------------------------------------------------------
 // Live log buffer (panel + anytls processes), redacted at ingest.
@@ -5012,6 +5058,9 @@ async function startServer() {
 
   // -------------------------------------------------- Auth
   api.post('/auth/login', (req: Request, res: Response) => {
+    // 1.2.47: a username/password reset via tip-ui (SSH) must take
+    // effect on the running panel, not be reverted by the next save.
+    refreshExternalCliState();
     const ip = normalizeClientIp(clientIp(req));
     const now = new Date();
     appData.loginGuard = appData.loginGuard || [];

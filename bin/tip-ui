@@ -471,7 +471,14 @@ reset_user() {
     read -r -s -p "$(fa_en "تکرار رمز" "Repeat password"): " pass2 || true; echo ""
     if [ "$pass1" != "$pass2" ]; then echo -e "${RED}$(fa_en "رمزها یکی نیستند." "Passwords do not match.")${NC}"; pause; return 0; fi
   fi
-  TIP_NEW_USER="$new_user" TIP_NEW_PASS="$pass1" cfg_node setCredentials || { echo -e "${RED}Failed${NC}"; pause; return 0; }
+  # 1.2.47: stop the panel first; a running panel holding stale
+  # in-memory credentials used to overwrite this reset on its next
+  # save (even the failed-login save), so login kept rejecting the
+  # new username/password. Restart happens right after the edit.
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  if ! TIP_NEW_USER="$new_user" TIP_NEW_PASS="$pass1" cfg_node setCredentials; then
+    echo -e "${RED}Failed${NC}"; restart_service; pause; return 0
+  fi
   echo -e "${GREEN}$(fa_en "نام کاربری و رمز ادمین عوض شد" "Admin username & password changed"): ${BOLD}${new_user}${NC}"
   [ -n "$generated" ] && echo -e "${YELLOW}$(fa_en "رمز ساخته‌شده (فقط همین یک بار نشان داده می‌شود)" "Generated password (shown once)"): ${BOLD}${pass1}${NC}"
   restart_service; pause
@@ -1252,7 +1259,8 @@ remove_totp() {
   echo "$(fa_en "احراز دومرحله‌ای ادمین حذف و همه مسدودی‌های ورود پاک می‌شود. بعدش ورود فقط با رمز است تا دوباره در تنظیمات پنل فعالش کنید." "Admin two-factor will be removed and all login blocks cleared. Sign-in will be password-only until you re-enable it in panel Settings.")"
   confirm || { echo "$(t cancelled)"; pause; return 0; }
   local result=""
-  result="$(cfg_node removeTotp)" || { echo -e "${RED}$(t invalid)${NC}"; pause; return 0; }
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  result="$(cfg_node removeTotp)" || { echo -e "${RED}$(t invalid)${NC}"; restart_service; pause; return 0; }
   if [ "$result" = "removed" ]; then
     echo -e "${GREEN}$(fa_en "احراز دومرحله‌ای حذف و مسدودی‌های ورود پاک شد. پنل ری‌استارت می‌شود." "Two-factor removed and login blocks cleared. Restarting the panel.")${NC}"
   else
