@@ -136,7 +136,7 @@ const fa = {
   warnTrafficItem: '{remark} — {percent}٪ مصرف',
 
   // Toolbar
-  newConfig: 'کانفیگ جدید',
+  newConfig: 'افزودن کاربر جدید',
   bulkCreate: 'ساخت گروهی',
   sharedInbound: 'inbound مشترک',
   sharedInboundUsers: '{count} کاربر روی یک پورت',
@@ -469,7 +469,7 @@ const fa = {
   emptySearch: 'برای این جستجو/فیلتر چیزی پیدا نشد.',
 
   // Create / edit modal
-  createTitle: 'ساخت کانفیگ جدید',
+  createTitle: 'افزودن کاربر جدید',
   editTitle: 'ویرایش کانفیگ',
   template30: '۳۰ روز / ۵۰ گیگ',
   template90: '۹۰ روز / ۱۵۰ گیگ',
@@ -1071,7 +1071,7 @@ const en: Record<I18nKey, string> = {
   warnExpiringItem: '{remark} — {days} days left',
   warnTrafficItem: '{remark} — {percent}% used',
 
-  newConfig: 'New config',
+  newConfig: 'Add new user',
   bulkCreate: 'Bulk create',
   sharedInbound: 'Shared inbound',
   sharedInboundUsers: '{count} users on one port',
@@ -1402,7 +1402,7 @@ const en: Record<I18nKey, string> = {
   emptyText: 'Create your first user to get their connection link.',
   emptySearch: 'Nothing matches this search/filter.',
 
-  createTitle: 'Create new config',
+  createTitle: 'Add new user',
   editTitle: 'Edit config',
   template30: '30 days / 50 GB',
   template90: '90 days / 150 GB',
@@ -1889,7 +1889,7 @@ const ru: Partial<Record<I18nKey, string>> = {
   navRouting: 'Маршрутизация и балансир', navTemplate: 'Шаблон подписки', navBotPwa: 'Бот, PWA и язык',
   navNodes: 'Серверы / узлы', navPlans: 'Планы и CSV', configsTitle: 'Конфиги и пользователи',
   statUsers: 'Активные / всего', statTraffic: 'Общий трафик', statCpu: 'Процессор', statRam: 'Память',
-  statDisk: 'Диск', onlineUsers: 'пользователей онлайн', newConfig: 'Новый конфиг', selectAll: 'Выбрать все',
+  statDisk: 'Диск', onlineUsers: 'пользователей онлайн', newConfig: 'Добавить пользователя', selectAll: 'Выбрать все',
   deselectAll: 'Снять все', themeLight: 'Светлая', themeDark: 'Тёмная', language: 'Язык', savedOk: 'Сохранено',
   genericError: 'Что-то пошло не так',
 };
@@ -1902,7 +1902,7 @@ const zh: Partial<Record<I18nKey, string>> = {
   navRouting: '路由与负载均衡', navTemplate: '订阅模板', navBotPwa: '机器人、PWA 与语言',
   navNodes: '服务器 / 节点', navPlans: '套餐与 CSV', configsTitle: '配置与用户',
   statUsers: '活跃 / 总计', statTraffic: '总流量', statCpu: 'CPU', statRam: '内存',
-  statDisk: '磁盘', onlineUsers: '在线用户', newConfig: '新建配置', selectAll: '全选',
+  statDisk: '磁盘', onlineUsers: '在线用户', newConfig: '添加新用户', selectAll: '全选',
   deselectAll: '取消全选', themeLight: '浅色', themeDark: '深色', language: '语言', savedOk: '已保存',
   genericError: '出现错误',
 };
@@ -1915,7 +1915,7 @@ const ar: Partial<Record<I18nKey, string>> = {
   navRouting: 'التوجيه والموازنة', navTemplate: 'قالب الاشتراك', navBotPwa: 'البوت وPWA واللغة',
   navNodes: 'الخوادم / العقد', navPlans: 'الخطط وCSV', configsTitle: 'الإعدادات والمستخدمون',
   statUsers: 'النشطون / الكل', statTraffic: 'إجمالي الترافيك', statCpu: 'المعالج', statRam: 'الذاكرة',
-  statDisk: 'القرص', onlineUsers: 'مستخدم متصل', newConfig: 'إعداد جديد', selectAll: 'تحديد الكل',
+  statDisk: 'القرص', onlineUsers: 'مستخدم متصل', newConfig: 'إضافة مستخدم جديد', selectAll: 'تحديد الكل',
   deselectAll: 'إلغاء التحديد', themeLight: 'فاتح', themeDark: 'داكن', language: 'اللغة', savedOk: 'تم الحفظ',
   genericError: 'حدث خطأ ما',
 };
@@ -1928,7 +1928,7 @@ const tr: Partial<Record<I18nKey, string>> = {
   navRouting: 'Yönlendirme ve dengeleyici', navTemplate: 'Abonelik şablonu', navBotPwa: 'Bot, PWA ve dil',
   navNodes: 'Sunucular / düğümler', navPlans: 'Planlar ve CSV', configsTitle: 'Yapılandırmalar ve kullanıcılar',
   statUsers: 'Aktif / toplam', statTraffic: 'Toplam trafik', statCpu: 'İşlemci', statRam: 'Bellek',
-  statDisk: 'Disk', onlineUsers: 'çevrimiçi kullanıcı', newConfig: 'Yeni yapılandırma', selectAll: 'Tümünü seç',
+  statDisk: 'Disk', onlineUsers: 'çevrimiçi kullanıcı', newConfig: 'Yeni kullanıcı ekle', selectAll: 'Tümünü seç',
   deselectAll: 'Seçimi kaldır', themeLight: 'Açık', themeDark: 'Koyu', language: 'Dil', savedOk: 'Kaydedildi',
   genericError: 'Bir şeyler ters gitti',
 };
@@ -1941,7 +1941,7 @@ const es: Partial<Record<I18nKey, string>> = {
   navRouting: 'Enrutamiento y balanceador', navTemplate: 'Plantilla de suscripción', navBotPwa: 'Bot, PWA e idioma',
   navNodes: 'Servidores / nodos', navPlans: 'Planes y CSV', configsTitle: 'Configuraciones y usuarios',
   statUsers: 'Activos / total', statTraffic: 'Tráfico total', statCpu: 'CPU', statRam: 'Memoria',
-  statDisk: 'Disco', onlineUsers: 'usuarios en línea', newConfig: 'Nueva configuración', selectAll: 'Seleccionar todo',
+  statDisk: 'Disco', onlineUsers: 'usuarios en línea', newConfig: 'Añadir usuario nuevo', selectAll: 'Seleccionar todo',
   deselectAll: 'Deseleccionar todo', themeLight: 'Claro', themeDark: 'Oscuro', language: 'Idioma', savedOk: 'Guardado',
   genericError: 'Algo salió mal',
 };

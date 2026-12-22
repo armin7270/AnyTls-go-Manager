@@ -1,4 +1,4 @@
-// 1.2.48 regressions from Armin's 2026-12-22 diagnostic on 1.2.47:
+// 1.2.49 regressions from Armin's 2026-12-22 diagnostic on 1.2.47:
 // self-test FAIL "panel listening port 3000" while the panel served the
 // diagnostic via Caddy HTTPS 2053, and hidden-path lines contradicted
 // (panelPathSet=true + masked /n*** vs "not set (root)").
@@ -29,7 +29,7 @@ function report(over: Record<string, unknown> = {}) {
   } as any, 'fa');
 }
 
-test('version is 1.2.48', () => assert.equal(PANEL_VERSION, '1.2.48'));
+test('version is 1.2.49', () => assert.equal(PANEL_VERSION, '1.2.49'));
 
 test('report shows actual backend listen port, settings and public HTTPS separately', () => {
   const fa = report();

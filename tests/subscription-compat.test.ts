@@ -7,7 +7,7 @@ import { PANEL_VERSION } from '../server/core';
 const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.48');
+  assert.equal(PANEL_VERSION, '1.2.49');
 });
 
 test('subscription handler is registered on root app and admin router', () => {

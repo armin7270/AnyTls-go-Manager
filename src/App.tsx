@@ -116,6 +116,7 @@ import {
   generateAnyTlsLink,
   generateClashYaml,
   generateRandomPassword,
+  generateUuid,
   hiddifySubscriptionImportLink,
   subscriptionFetchWarning,
   generateSingBoxJson,
@@ -1535,7 +1536,7 @@ function TuicOptionsField({
         <Field label={t('tuicUuid')}>
           <span className="flex gap-2 min-w-0">
             <input className="input mono min-w-0" dir="ltr" value={uuid || ''} onChange={(e) => setUuid(e.target.value)} />
-            <button type="button" className="btn btn-sm shrink-0" onClick={() => setUuid(crypto.randomUUID())}>
+            <button type="button" className="btn btn-sm shrink-0" onClick={() => setUuid(generateUuid())}>
               <Dices size={15} />
               {t('generatePassword')}
             </button>
@@ -1611,7 +1612,7 @@ function ConfigFormModal({
   const [selfSignedName, setSelfSignedName] = useState(
     editing?.tlsSource === 'self-signed' && editing?.sni ? editing.sni : '',
   );
-  const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? crypto.randomUUID());
+  const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? generateUuid());
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
   const [awgAddress, setAwgAddress] = useState(editing?.awgAddress ?? '');
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
@@ -1787,14 +1788,14 @@ function ConfigFormModal({
             // AnyTLS camouflage SNI is never a Hysteria2 server_name: clear
             // it on switch (also when editing) so the domain cert is used.
             if ((p === 'hysteria2' || p === 'tuic') && !['hysteria2', 'tuic'].includes(editing?.protocol ?? 'anytls')) setSni('');
-            if (p === 'tuic' && !/^[0-9a-fA-F-]{36}$/.test(tuicUuid)) setTuicUuid(crypto.randomUUID());
+            if (p === 'tuic' && !/^[0-9a-fA-F-]{36}$/.test(tuicUuid)) setTuicUuid(generateUuid());
             if (p === 'anytls' && !sni) setSni(DEFAULT_SNI);
             if (p === 'vless') {
               if (!sni || sni === DEFAULT_SNI) setSni(DEFAULT_REALITY_SNI);
               setSniList([DEFAULT_REALITY_SNI]);
             }
             if (p === 'vless' || p === 'vless-ws' || p === 'vless-grpc' || p === 'vmess') {
-              if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
+              if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(generateUuid());
             }
             if (p === 'ss2022') {
               const bytes = new Uint8Array(16);
@@ -1822,7 +1823,7 @@ function ConfigFormModal({
                 if (target) {
                   setProtocol(target.protocol ?? 'anytls');
                   setPort(String(target.port));
-                  if (['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(target.protocol ?? '') && !/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(crypto.randomUUID());
+                  if (['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(target.protocol ?? '') && !/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(generateUuid());
                   if (target.protocol === 'ss2022') setPassword(btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))));
                 }
               }}
@@ -1907,7 +1908,7 @@ function ConfigFormModal({
               <input className="input mono" dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} />
               <button type="button" className="btn btn-sm" onClick={() => setPassword(
                   ['vless', 'vless-ws', 'vless-grpc', 'vmess'].includes(protocol)
-                    ? crypto.randomUUID()
+                    ? generateUuid()
                     : protocol === 'ss2022'
                       ? btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
                       : generateRandomPassword(),

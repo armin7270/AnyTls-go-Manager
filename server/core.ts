@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.48';
+export const PANEL_VERSION = '1.2.49';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -9663,7 +9663,7 @@ export interface DiagnosticInput {
   publicHost: string;
   panelPort: number;
   panelListening: boolean;
-  /** Actual bind of this panel process (1.2.48). With domain HTTPS the
+  /** Actual bind of this panel process (1.2.49). With domain HTTPS the
    *  panel listens on the internal backend port on 127.0.0.1 and Caddy
    *  owns the public httpsPort, so settings panelPort is NOT the listen
    *  port; diagnostics must probe/report this one. */
@@ -9956,7 +9956,7 @@ export function buildDiagnosticReport(input: DiagnosticInput, lang: 'fa' | 'en' 
   } else {
     lines.push(`${L.ssl}: ${L.sslNone}`);
   }
-  // 1.2.48: derive from the masked form too, so the line can never say
+  // 1.2.49: derive from the masked form too, so the line can never say
   // "not set (root)" while the masked login URL shows /n***.
   const secretSet =
     input.secretPathSet ??

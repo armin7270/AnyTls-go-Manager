@@ -10303,7 +10303,7 @@ async function startServer() {
     const [egress, coreVersion, panelCheck, processChecks] = await Promise.all([
       fetchEgress(),
       binaryPath ? getAnytlsVersion() : Promise.resolve('unknown'),
-      // 1.2.48: probe the actual bind port (internal backend under
+      // 1.2.49: probe the actual bind port (internal backend under
       // Caddy HTTPS), not settings panelPort.
       checkPortListening(PORT),
       Promise.all(appData.configs.map((c) => checkPortListening(c.port, normalizeProtocol(c.protocol)))),
