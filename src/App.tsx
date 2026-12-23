@@ -134,6 +134,7 @@ import {
   effectiveSni,
 } from './lib/formatters';
 import { LANGS, langDir, makeT, type Lang, type TFunction } from './lib/i18n';
+import { copyTextToClipboard } from './lib/clipboard';
 import { ALL_PROTOCOLS, filterProfiles, groupProfiles, protocolOf, sortProfiles, type Profile } from './lib/profiles';
 
 /* ------------------------------------------------------------------ */
@@ -200,23 +201,11 @@ function UiProvider({ children }: { children: ReactNode }) {
   const copyText = useCallback(
     async (text: string) => {
       try {
-        await navigator.clipboard.writeText(text);
+        // 1.2.50: works on plain HTTP too (textarea fallback inside).
+        await copyTextToClipboard(text);
         toast(t('copied'));
       } catch {
-        // Fallback for non-secure contexts (plain HTTP panel).
-        try {
-          const ta = document.createElement('textarea');
-          ta.value = text;
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-          toast(t('copied'));
-        } catch {
-          toast(t('copyFailed'), 'error');
-        }
+        toast(t('copyFailed'), 'error');
       }
     },
     [t, toast],
@@ -7061,12 +7050,7 @@ function LiveLogsSection() {
       if (mode === 'copy') {
         await copyText(res.report);
       } else if (mode === 'save') {
-        const url = URL.createObjectURL(new Blob([res.report], { type: 'text/plain;charset=utf-8' }));
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `tipui-diagnostic-for-ana-${stamp}.txt`;
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadTextFile(res.report, `tipui-diagnostic-for-ana-${stamp}.txt`);
       } else if (mode === 'share') {
         const shared = await shareOrDownload(t('diagnosticTitle'), res.report, `tipui-diagnostic-for-ana-${stamp}.txt`);
         if (!shared) toast(t('shareFailed'), 'info');
@@ -8708,6 +8692,8 @@ function Dashboard({
               <button type="button" className="card hub-item" onClick={() => goSection('nodes')}><Server size={20} /><span>{t('navNodes')}</span></button>
               <button type="button" className="card hub-item" onClick={() => goSection('amneziawg')}><KernelIcon /><span>{t('navAmneziawg')}</span></button>
               <button type="button" className="card hub-item" onClick={() => goSection('plans')}><ClipboardList size={20} /><span>{t('navPlans')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('logs')}><ScrollText size={20} /><span>{t('navLogs')}</span></button>
+              <button type="button" className="card hub-item" onClick={() => goSection('logs')}><ShieldCheck size={20} /><span>{t('diagnosticTitle')}</span></button>
               <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'create' })}><Plus size={20} /><span>{t('newConfig')}</span></button>
               {!isStandalone && <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'install' })}><Download size={20} /><span>{t('installGuide')}</span></button>}
               <button type="button" className="card hub-item" onClick={onLogout}><LogOut size={20} /><span>{t('logout')}</span></button>
@@ -9055,6 +9041,7 @@ function Dashboard({
           ['inbounds', t('navInbounds'), <Download key="i" size={19} />],
           ['configs', t('navUsers'), <Users key="i" size={19} />],
           ['outbounds', t('navLocations'), <Globe key="i" size={19} />],
+          ['logs', t('navLogsShort'), <ScrollText key="i" size={19} />],
           ['settings', t('settings'), <Settings key="i" size={19} />],
         ] as const).map(([id, label, icon]) => (
           <button

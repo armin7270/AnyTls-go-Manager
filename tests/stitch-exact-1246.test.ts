@@ -16,7 +16,7 @@ test('attached sidebar sticky blurred header flat surfaces',()=>{
  assert.ok(css.includes('position:sticky'));
  assert.ok(css.includes("'Source Code Pro'"));
 });
-test('phone bottom nav has no logs item',()=>{
+test('phone bottom nav logs item (1.2.50: Armin asked logs reachable on phone, supersedes 5-item Stitch nav)',()=>{
  const bottom=app.slice(app.indexOf('className="bottom-nav"'));
- assert.ok(!bottom.slice(0,900).includes("['logs'"));
+ assert.ok(bottom.slice(0,900).includes("['logs'"));
 });

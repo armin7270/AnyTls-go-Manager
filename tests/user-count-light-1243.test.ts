@@ -12,7 +12,7 @@ function cfg(id: string, groupId: string, extra: Record<string, unknown> = {}) {
   } as never;
 }
 
-test('version 1.2.43', () => assert.equal(PANEL_VERSION, '1.2.49'));
+test('version 1.2.43', () => assert.equal(PANEL_VERSION, '1.2.50'));
 
 test('180 configs of 5 profiles count as 5 users, not 180', () => {
   const configs: never[] = [];

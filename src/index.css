@@ -1689,3 +1689,11 @@ body,.wordmark,.btn,.input,.side-nav-item{font-family:'Vazirmatn',system-ui,sans
   .app-shell{max-width:none;padding:0;grid-template-columns:288px minmax(0,1fr)}
   .sidebar{top:0;height:100dvh;max-height:100dvh}
 }
+
+/* TipUI 1.2.50: six-item phone bottom nav (logs added) — keep every
+   label on one line at 360px without changing the Stitch family. */
+@media (max-width:640px){
+  .bottom-nav{gap:2px;padding-inline:6px}
+  .bottom-nav-item{flex:1 1 0;min-width:0;padding-inline:0}
+  .bottom-nav-item span{font-size:.58rem;white-space:nowrap;letter-spacing:0}
+}

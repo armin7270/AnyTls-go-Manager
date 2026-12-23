@@ -761,6 +761,7 @@ const fa = {
 
   // Live logs + diagnostics
   navLogs: 'لاگ زنده',
+  navLogsShort: 'لاگ‌ها',
   liveLogsTitle: 'لاگ زنده TipUI و پروسس‌ها',
   liveLogsSubtitle: 'رمزها و توکن‌ها خودکار ماسک می‌شوند؛ با خیال راحت کپی و اشتراک بگذارید',
   logLevelAll: 'همه سطح‌ها',
@@ -1687,6 +1688,7 @@ const en: Record<I18nKey, string> = {
 
   // Live logs + diagnostics
   navLogs: 'Live logs',
+  navLogsShort: 'Logs',
   liveLogsTitle: 'Live panel & process logs',
   liveLogsSubtitle: 'Passwords and tokens are masked automatically; safe to copy and share',
   logLevelAll: 'All levels',

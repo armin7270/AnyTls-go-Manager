@@ -878,7 +878,7 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${NODE_BIN} --max-old-space-size=128 ${INSTALL_DIR}/dist/server.cjs
+ExecStart=${NODE_BIN} --max-old-space-size=128 --max-semi-space-size=2 ${INSTALL_DIR}/dist/server.cjs
 Restart=always
 RestartSec=3
 LimitNOFILE=65535

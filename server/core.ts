@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.49';
+export const PANEL_VERSION = '1.2.50';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -9509,6 +9509,28 @@ export interface LogFilter {
 
 export const MAX_LOG_ENTRIES = 1000;
 export const MAX_LOG_MESSAGE_CHARS = 2000;
+
+/**
+ * 1.2.50: the panel's own health probe TCP-connects to every config
+ * port from 127.0.0.1 and immediately closes, so TLS/SSH cores log
+ * EOF / connection-reset lines for it. That is probe noise, not a
+ * user-facing error: it must never become the diagnostic report's
+ * "last error" / stuck point or crowd recent errors. Real failures
+ * that merely mention loopback (bind errors, listen failures) are
+ * NOT filtered — only connection-teardown wording from loopback.
+ */
+export function isProbeNoiseLog(message: string): boolean {
+  const m = String(message ?? '');
+  if (!/(127\.0\.0\.1|\[::1\]|::1\b|localhost)/i.test(m)) return false;
+  return /(\beof\b|connection reset|reset by peer|broken pipe|connection closed|closed by peer|handshake (error|failure|failed|timeout)|tls.*(eof|reset|closed)|ssh.*(reset|closed|disconnect)|read tcp|write tcp|connection aborted|forcibly closed)/i.test(m);
+}
+
+/** Warn/error entries for diagnostics, probe noise removed. */
+export function diagnosticErrorEntries(entries: LogEntry[], limit = 20): LogEntry[] {
+  return entries
+    .filter((e) => (e.level === 'warn' || e.level === 'error') && !isProbeNoiseLog(e.message))
+    .slice(-limit);
+}
 
 export function filterLogEntries(entries: LogEntry[], filter: LogFilter = {}): LogEntry[] {
   const limit = Math.min(Math.max(filter.limit ?? 300, 1), MAX_LOG_ENTRIES);

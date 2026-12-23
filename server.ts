@@ -77,6 +77,7 @@ import {
   isValidHost,
   redactLogText,
   filterLogEntries,
+  diagnosticErrorEntries,
   buildDiagnosticReport,
   effectiveHysteriaServerName,
   normalizeTlsSource,
@@ -1115,7 +1116,7 @@ function pushLog(level: LogLevel, source: string, sourceLabel: string, message: 
     sourceLabel,
     message: clean,
   });
-  if (liveLogs.length > MAX_LOG_ENTRIES) liveLogs.splice(0, liveLogs.length - MAX_LOG_ENTRIES);
+  if (liveLogs.length > MAX_LOG_ENTRIES + 100) liveLogs.splice(0, liveLogs.length - MAX_LOG_ENTRIES);
 }
 
 // Mirror panel console output into the live buffer so the admin sees the
@@ -10344,10 +10345,10 @@ async function startServer() {
           rxBytes: peerGet(c, kind, 'LastRxBytes') ?? null,
           txBytes: peerGet(c, kind, 'LastTxBytes') ?? null,
         }));
-    const recentErrors = liveLogs
-      .filter((e) => e.level === 'warn' || e.level === 'error')
-      .slice(-20)
-      .map((e) => `[${e.t}] [${e.level}] [${e.sourceLabel}] ${e.message}`);
+    // 1.2.50: own-probe EOF/reset noise is not a diagnostic error.
+    const recentErrors = diagnosticErrorEntries(liveLogs, 20).map(
+      (e) => `[${e.t}] [${e.level}] [${e.sourceLabel}] ${e.message}`,
+    );
     const input = {
       generatedAt: new Date().toISOString(),
       panelVersion: PANEL_VERSION,
@@ -10406,8 +10407,7 @@ async function startServer() {
         syncError: kernelSyncState.amneziawg.error || null,
         port: amneziaWgSettings().port,
         subnet: amneziaWgSettings().subnet,
-        peerCount: buildAmneziaWgView(appData.amneziawg, appData.configs).peerCount,
-        activePeerCount: buildAmneziaWgView(appData.amneziawg, appData.configs).activePeerCount,
+        ...(() => { const v = buildAmneziaWgView(appData.amneziawg, appData.configs); return { peerCount: v.peerCount, activePeerCount: v.activePeerCount }; })(),
         hasObfuscation: Boolean(amneziaWgSettings().obfuscation),
         peers: kernelPeers('amneziawg'),
       },
@@ -10495,7 +10495,7 @@ async function startServer() {
         }
         const profileKeys = new Set(appData.configs.map((c) => configGroupKey(c)));
         const failed = appData.configs.filter((c) => processStatusFor(c) !== 'running' && c.status !== 'disabled');
-        const lastErrLog = [...liveLogs].reverse().find((e) => e.level === 'error' || e.level === 'warn');
+        const lastErrLog = diagnosticErrorEntries(liveLogs, 1)[0];
         const stuckPoint = failed.length
           ? `${failed.length} config(s) not running: ${failed.slice(0, 5).map((c) => `${c.remark} [${normalizeProtocol(c.protocol)}] :${c.port} status=${processStatusFor(c)}`).join('; ')}`
           : !panelCheck.isListening
