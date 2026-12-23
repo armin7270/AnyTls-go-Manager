@@ -11,10 +11,10 @@ import { copyTextToClipboard } from '../src/lib/clipboard.ts';
 const read = (f: string) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 
 test('version 1.2.50 everywhere', () => {
-  assert.equal(PANEL_VERSION, '1.2.56');
-  assert.equal(JSON.parse(read('package.json')).version, '1.2.56');
-  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.56'));
-  assert.ok(read('index.html').includes('sw.js?v=1.2.56'));
+  assert.equal(PANEL_VERSION, '1.2.57');
+  assert.equal(JSON.parse(read('package.json')).version, '1.2.57');
+  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.57'));
+  assert.ok(read('index.html').includes('sw.js?v=1.2.57'));
 });
 
 test('phone bottom nav includes logs; settings hub links logs + diagnostic', () => {

@@ -8320,7 +8320,7 @@ function StitchDashboard({ configs, status, onGo }: {
         <div className="card stitch-panel">
           <h3>{t('locationsStatus')}</h3>
           <div className="loc-chips">
-            {lite ? <p className="stitch-empty">Direct · VLESS Reality</p> : locations.length ? locations.map((l) => (
+            {lite ? <><p className="stitch-empty">Direct · VLESS Reality</p>{locations.map((l) => (<span key={l.name} className="loc-chip"><span className={`dot ${l.ready ? 'dot-green' : 'dot-red'}`} aria-hidden="true" /><span dir="ltr">{l.name}</span> · {l.ready ? t('readyLabel') : t('notReadyLabel')}</span>))}</> : locations.length ? locations.map((l) => (
               <button type="button" key={l.name} className="loc-chip" onClick={() => onGo('outbounds')}>
                 <span className={`dot ${l.ready ? 'dot-green' : 'dot-red'}`} aria-hidden="true" />
                 <span dir="ltr">{l.name}</span> · {l.ready ? t('readyLabel') : t('notReadyLabel')}
@@ -8677,7 +8677,7 @@ function Dashboard({
         ) : navSection === 'tls' && !lite ? (
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
         ) : navSection === 'outbounds' ? (
-          lite ? <section className="card p-4"><h2 className="section-title">{t('navLocations')}</h2><p className="stitch-empty">Direct · VLESS Reality</p></section> : <OutboundsSection />
+          lite ? <section className="card p-4"><h2 className="section-title">{t('navLocations')}</h2><p className="stitch-empty">Direct · VLESS Reality</p><p className="stitch-empty" dir="ltr">Psiphon US · AI</p></section> : <OutboundsSection />
         ) : navSection === 'amneziawg' && !lite ? (
           <AmneziaWgSection onChanged={onReload} />
         ) : navSection === 'routing' && !lite ? (

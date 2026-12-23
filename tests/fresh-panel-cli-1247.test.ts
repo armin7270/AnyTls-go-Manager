@@ -25,7 +25,7 @@ const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 const tipUi = fs.readFileSync(path.join(process.cwd(), 'bin/tip-ui'), 'utf8');
 
 test('version is 1.2.47', () => {
-  assert.equal(PANEL_VERSION, '1.2.56');
+  assert.equal(PANEL_VERSION, '1.2.57');
 });
 
 test('CLI credential reset is adopted by the running panel, not reverted', () => {

@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.56';
+export const PANEL_VERSION = '1.2.57';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -4393,6 +4393,49 @@ export function applyLiteLinkAddress<T extends { host: string; port: number; pro
   if (!isRailwayLite(env) || !isLiteAllowedProtocol(params.protocol)) return params;
   const proxy = railwayProxyAddress(env);
   return proxy ? { ...params, host: proxy.host, port: proxy.port } : params;
+}
+
+/** 1.2.57: AI services reject Railway datacenter IPs, so in lite mode
+ * their domains egress via a Psiphon US sidecar; everything else stays
+ * direct on Railway for speed. Fail-closed: if Psiphon is down AI
+ * traffic does not leak to the rejected datacenter IP. */
+export const LITE_PSIPHON_US_ID = 'lite-psiphon-us';
+export const LITE_PSIPHON_US_PORT = 19001;
+export const AI_ROUTE_DOMAINS: string[] = [
+  'openai.com','chatgpt.com','oaistatic.com','oaiusercontent.com',
+  'anthropic.com','claude.ai','claude.com',
+  'gemini.google.com','aistudio.google.com','generativelanguage.googleapis.com','ai.google.dev','notebooklm.google.com','labs.google',
+  'meta.ai',
+  'perplexity.ai','pplx.ai',
+  'x.ai','grok.com',
+  'deepseek.com','mistral.ai','cohere.com','cohere.ai','huggingface.co','hf.co',
+  'copilot.microsoft.com',
+  'poe.com','character.ai','you.com','phind.com','kagi.com',
+  'runwayml.com','midjourney.com','stability.ai','replicate.com','together.ai','groq.com','openrouter.ai',
+  'cursor.com','cursor.sh','windsurf.com','codeium.com','replit.com','v0.dev','lovable.dev','bolt.new',
+  'elevenlabs.io','suno.com','udio.com','leonardo.ai','ideogram.ai','firefly.adobe.com',
+  'notion.so','grammarly.com','quillbot.com','jasper.ai','copy.ai','writesonic.com',
+  'gamma.app','tome.app','descript.com','otter.ai','fireflies.ai','fathom.video',
+  'genspark.ai','manus.im','devin.ai','cognition.ai','aider.chat','continue.dev','tabnine.com','sourcegraph.com',
+  'qwen.ai','moonshot.cn','kimi.com','zhipuai.cn','bigmodel.cn','minimax.io','hailuoai.video','klingai.com','luma.ai','pika.art','heygen.com','synthesia.io',
+];
+export function litePsiphonOutboundSettings(): OutboundSettings {
+  const rules: RoutingRule[] = [];
+  for (let i = 0; i < AI_ROUTE_DOMAINS.length; i += 32) {
+    rules.push({
+      id: `lite-ai-psiphon-${i / 32 + 1}`, name: 'AI via Psiphon US', enabled: true,
+      outboundId: LITE_PSIPHON_US_ID, domains: AI_ROUTE_DOMAINS.slice(i, i + 32),
+      ips: [], protocols: [], network: 'tcp',
+    });
+  }
+  return {
+    outbounds: [
+      { id: DIRECT_OUTBOUND_ID, name: 'Direct', type: 'direct', enabled: true },
+      { id: LITE_PSIPHON_US_ID, name: 'Psiphon US · AI', type: 'psiphon', enabled: true, country: 'US', localPort: LITE_PSIPHON_US_PORT },
+    ],
+    defaultOutboundId: DIRECT_OUTBOUND_ID,
+    rules,
+  };
 }
 
 export function defaultInboundTemplates(

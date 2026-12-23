@@ -100,3 +100,23 @@ test('1.2.56 lite settings/create copy clean + cgroup RAM', () => {
   const server = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
   assert.ok(server.includes('/sys/fs/cgroup/memory.max'));
 });
+
+test('1.2.57 lite AI domains route via Psiphon US, rest direct', async () => {
+  const core = await import('../server/core');
+  const s = core.litePsiphonOutboundSettings();
+  assert.equal(s.defaultOutboundId, 'direct');
+  const psi = s.outbounds.find((o: any) => o.type === 'psiphon');
+  assert.ok(psi); assert.equal(psi.country, 'US'); assert.equal(psi.localPort, 19001);
+  const domains = s.rules.flatMap((r: any) => r.domains);
+  for (const d of ['chatgpt.com','openai.com','claude.ai','anthropic.com','gemini.google.com','meta.ai','perplexity.ai'])
+    assert.ok(domains.includes(d), d);
+  assert.ok(s.rules.every((r: any) => r.outboundId === psi.id && r.network === 'tcp'));
+  const parts = core.buildXrayOutboundParts(s);
+  const socks = parts.outbounds.find((o: any) => o.protocol === 'socks');
+  assert.ok(socks); assert.equal((socks.settings as any).servers[0].port, 19001);
+  const routing = JSON.stringify(parts.routing);
+  assert.match(routing, /domain:chatgpt\.com/);
+  const docker = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+  assert.match(docker, /psiphon-tunnel-core/);
+  assert.match(docker, /1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb/);
+});

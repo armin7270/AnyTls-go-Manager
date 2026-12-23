@@ -1,4 +1,4 @@
-# TipUI lite for Railway: panel (prebuilt dist) + Xray only.
+# TipUI lite for Railway: panel (prebuilt dist) + Xray + Psiphon US (AI routing).
 # UDP and other cores are intentionally absent; no npm build.
 FROM node:22-bookworm-slim AS xray
 ARG TARGETARCH=amd64
@@ -13,6 +13,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && echo "${SHA}  /tmp/xray.zip" | sha256sum -c - \
  && unzip -q /tmp/xray.zip -d /opt/xray && chmod +x /opt/xray/xray
 
+FROM node:22-bookworm-slim AS psiphon
+ARG TARGETARCH=amd64
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && case "$TARGETARCH" in amd64) ;; *) echo "Psiphon lite binary pinned for amd64 only (Railway)" >&2; exit 1 ;; esac \
+ && curl -fsSL -o /usr/local/bin/psiphon-tunnel-core "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/5ef8dc79dc7cb19b0db998bbe6c595e856f49439/linux/psiphon-tunnel-core-x86_64" \
+ && echo "1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb  /usr/local/bin/psiphon-tunnel-core" | sha256sum -c - \
+ && chmod +x /usr/local/bin/psiphon-tunnel-core
+
 FROM node:22-bookworm-slim
 ENV NODE_ENV=production \
     TIPUI_LITE=railway \
@@ -23,6 +32,7 @@ ENV NODE_ENV=production \
     XRAY_LOCATION_ASSET=/opt/xray
 WORKDIR /app
 COPY --from=xray /opt/xray /opt/xray
+COPY --from=psiphon /usr/local/bin/psiphon-tunnel-core /usr/local/bin/psiphon-tunnel-core
 COPY dist ./dist
 COPY package.json ./package.json
 RUN mkdir -p /data

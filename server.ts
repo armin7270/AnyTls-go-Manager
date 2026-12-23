@@ -35,6 +35,7 @@ import {
   isLiteAllowedProtocol,
   liteDefaultInboundTemplates,
   liteAutoUsersToCreate,
+  litePsiphonOutboundSettings,
   applyLiteLinkAddress,
   AppData,
   StoredConfig,
@@ -548,7 +549,7 @@ function freshData(): AppData {
     settings: { firewallAuto: false, trafficAccounting: !LITE_RAILWAY },
     configs: [],
     tlsCenter: defaultTlsCenter(),
-    outboundSettings: defaultOutboundSettings(),
+    outboundSettings: LITE_RAILWAY ? litePsiphonOutboundSettings() : defaultOutboundSettings(),
     apiTokens: [],
     amneziawg: defaultAmneziaWgSettings(),
     plans: seedSalesPlans([]),
@@ -1052,6 +1053,11 @@ function normalizeData(data: AppData): boolean {
       changed = true;
     }
     if (seedLiteAutoUsers(data)) changed = true;
+    // 1.2.57: AI domains via Psiphon US, rest direct (lite only).
+    const liteOut = litePsiphonOutboundSettings();
+    if (JSON.stringify(d.outboundSettings || null) !== JSON.stringify(liteOut)) {
+      d.outboundSettings = liteOut; changed = true;
+    }
   }
   // 1.2.36 Sanaei superset: settings default off/empty; existing
   // users, subscriptions, credentials, ports and counters untouched.
@@ -1429,7 +1435,7 @@ const locationSidecars = new LocationSidecars({
  *  used instances run: global default, enabled rule targets, and
  *  outbound picks of active primaries on engines that apply egress. */
 function reconcileLocationSidecars(): void {
-  if (LITE_RAILWAY) return; // Tor/Psiphon locations removed in lite
+  // 1.2.57: lite runs only its Psiphon US sidecar (AI routing).
   const settings = normalizeOutboundSettings(appData.outboundSettings);
   const primaries = new Map<string, StoredConfig>();
   for (const cfg of appData.configs) {
