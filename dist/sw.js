@@ -3,7 +3,7 @@
  * traffic is never cached: panel data, credentials and subscription
  * links must always come from the network, never from a stale cache.
  */
-const CACHE = 'tipui-shell-1.2.58';
+const CACHE = 'tipui-shell-1.2.59';
 const SHELL = [
   './',
   './manifest.webmanifest',

@@ -16,10 +16,10 @@ import {
 const read = (f: string) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 
 test('version 1.2.56 everywhere', () => {
-  assert.equal(PANEL_VERSION, '1.2.58');
-  assert.equal(JSON.parse(read('package.json')).version, '1.2.58');
-  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.58'));
-  assert.ok(read('index.html').includes('sw.js?v=1.2.58'));
+  assert.equal(PANEL_VERSION, '1.2.59');
+  assert.equal(JSON.parse(read('package.json')).version, '1.2.59');
+  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.59'));
+  assert.ok(read('index.html').includes('sw.js?v=1.2.59'));
 });
 
 test('exact kex probe form from Armin log is noise, real external errors stay', () => {

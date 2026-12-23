@@ -101,7 +101,7 @@ test('1.2.56 lite settings/create copy clean + cgroup RAM', () => {
   assert.ok(server.includes('/sys/fs/cgroup/memory.max'));
 });
 
-test('1.2.58 lite AI+Meta domains route via Psiphon US, rest direct', async () => {
+test('1.2.59 lite AI+Meta domains route via Psiphon US, rest direct', async () => {
   const core = await import('../server/core');
   const s = core.litePsiphonOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
@@ -110,12 +110,21 @@ test('1.2.58 lite AI+Meta domains route via Psiphon US, rest direct', async () =
   const domains = s.rules.flatMap((r: any) => r.domains);
   for (const d of ['chatgpt.com','openai.com','claude.ai','anthropic.com','gemini.google.com','meta.ai','meta.com','facebook.com','fbcdn.net','fb.com','messenger.com','instagram.com','cdninstagram.com','whatsapp.net','whatsapp.com','oculus.com','threads.net','googleapis.com','perplexity.ai'])
     assert.ok(domains.includes(d), d);
-  assert.ok(s.rules.every((r: any) => r.outboundId === psi.id && r.network === 'tcp'));
+  const tcp = s.rules.filter((r: any) => r.network === 'tcp');
+  const udpBlock = s.rules.filter((r: any) => r.network === 'udp');
+  assert.ok(tcp.every((r: any) => r.outboundId === psi.id && !r.block));
+  assert.ok(udpBlock.length > 0 && udpBlock.every((r: any) => r.block === true));
+  assert.deepEqual(udpBlock.flatMap((r: any) => r.domains), tcp.flatMap((r: any) => r.domains));
+  assert.ok(s.rules.indexOf(udpBlock[0]) < s.rules.indexOf(tcp[0]));
   const parts = core.buildXrayOutboundParts(s);
   const socks = parts.outbounds.find((o: any) => o.protocol === 'socks');
   assert.ok(socks); assert.equal((socks.settings as any).servers[0].port, 19001);
   const routing = JSON.stringify(parts.routing);
   assert.match(routing, /domain:chatgpt\.com/);
+  const xrules = (parts.routing as any).rules;
+  const blockRule = xrules.find((r: any) => r.outboundTag === 'block' && r.network === 'udp');
+  assert.ok(blockRule); assert.ok(blockRule.domain.includes('domain:facebook.com'));
+  assert.ok(!xrules.some((r: any) => r.network === 'udp' && !r.domain));
   const docker = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
   assert.match(docker, /psiphon-tunnel-core/);
   assert.match(docker, /1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb/);

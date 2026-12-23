@@ -19,7 +19,7 @@ import {
 } from '../server/core';
 
 test('version is 1.2.40', () => {
-  assert.equal(PANEL_VERSION, '1.2.58');
+  assert.equal(PANEL_VERSION, '1.2.59');
 });
 
 test('psiphon never self-halts on establish timeout', () => {

@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.58';
+export const PANEL_VERSION = '1.2.59';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2952,6 +2952,8 @@ export interface RoutingRule {
   network: 'any' | 'tcp' | 'udp';
   /** 1.2.36: target a load balancer instead of a single outbound. */
   balancerId?: string;
+  /** 1.2.59: drop matching traffic (lite QUIC block for AI domains). */
+  block?: boolean;
 }
 
 export interface OutboundSettings {
@@ -3383,6 +3385,7 @@ function sanitizeRoutingRule(raw: unknown, knownIds: Set<string>): RoutingRule |
     enabled: raw.enabled !== false,
     outboundId, domains, ips, protocols, network,
     ...(balancerId ? { balancerId } : {}),
+    ...(raw.block === true ? { block: true } : {}),
   };
 }
 
@@ -4422,6 +4425,17 @@ export const AI_ROUTE_DOMAINS: string[] = [
 ];
 export function litePsiphonOutboundSettings(): OutboundSettings {
   const rules: RoutingRule[] = [];
+  // 1.2.59: Meta/AI apps prefer QUIC (UDP 443); Psiphon SOCKS is
+  // TCP-only, so UDP to AI domains leaked direct from the rejected
+  // Railway IP and Muse showed Connection error. Block UDP to AI
+  // domains first, forcing TCP fallback via Psiphon. Other UDP direct.
+  for (let i = 0; i < AI_ROUTE_DOMAINS.length; i += 32) {
+    rules.push({
+      id: `lite-ai-block-udp-${i / 32 + 1}`, name: 'Block AI QUIC/UDP', enabled: true,
+      outboundId: LITE_PSIPHON_US_ID, domains: AI_ROUTE_DOMAINS.slice(i, i + 32),
+      ips: [], protocols: [], network: 'udp', block: true,
+    });
+  }
   for (let i = 0; i < AI_ROUTE_DOMAINS.length; i += 32) {
     rules.push({
       id: `lite-ai-psiphon-${i / 32 + 1}`, name: 'AI via Psiphon US', enabled: true,
@@ -4803,13 +4817,14 @@ export function buildSingBoxOutboundParts(
   }
   for (const rule of eff.rules) {
     const tag = rule.balancerId ? balancerTag(rule.balancerId) : outboundTag(rule.outboundId);
+    const dest = rule.block ? { action: 'reject' } : { outbound: tag };
     const network = rule.network !== 'any' ? { network: rule.network } : {};
     // OR semantics: one core rule per condition group.
-    if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, outbound: tag });
-    if (rule.ips.length) routeRules.push({ ip_cidr: rule.ips, ...network, outbound: tag });
-    if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, outbound: tag });
+    if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, ...dest });
+    if (rule.ips.length) routeRules.push({ ip_cidr: rule.ips, ...network, ...dest });
+    if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, ...dest });
     if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
-      routeRules.push({ network: rule.network, outbound: tag });
+      routeRules.push({ network: rule.network, ...dest });
     }
   }
   // Tailnet addresses (100.64.0.0/10) are "private" to the reject rule
@@ -4897,9 +4912,11 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
   ];
   const rules: Array<Record<string, unknown>> = [];
   for (const rule of eff.rules) {
-    const target = rule.balancerId
-      ? { balancerTag: balancerTag(rule.balancerId) }
-      : { outboundTag: outboundTag(rule.outboundId) };
+    const target = rule.block
+      ? { outboundTag: 'block' }
+      : rule.balancerId
+        ? { balancerTag: balancerTag(rule.balancerId) }
+        : { outboundTag: outboundTag(rule.outboundId) };
     const network = rule.network !== 'any' ? { network: rule.network } : {};
     if (rule.domains.length) {
       rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, ...target });

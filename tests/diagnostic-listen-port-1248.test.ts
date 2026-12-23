@@ -29,7 +29,7 @@ function report(over: Record<string, unknown> = {}) {
   } as any, 'fa');
 }
 
-test('version is 1.2.49', () => assert.equal(PANEL_VERSION, '1.2.58'));
+test('version is 1.2.49', () => assert.equal(PANEL_VERSION, '1.2.59'));
 
 test('report shows actual backend listen port, settings and public HTTPS separately', () => {
   const fa = report();

@@ -1,3 +1,6 @@
+## 1.2.59 — 2026-12-23
+- Railway lite: block UDP/QUIC to AI+Meta domains before direct, forcing TCP via Psiphon US (Muse app Connection error fix); other UDP stays direct.
+
 ## 1.2.58 — 2026-12-23
 
 - **دامنه‌های زیرساخت Meta در مسیر Psiphon نسخه سبک Railway:** اپ Muse فقط روی `meta.ai` نیست و ترافیک اصلی‌اش از دامنه‌های Meta/Facebook/Instagram/WhatsApp رد می‌شود؛ این دامنه‌ها (و `googleapis.com` برای Gemini) به مسیر Psiphon US اضافه شدند تا دیگر از IP دیتاسنتری Railway نروند. بقیه ترافیک مستقیم و سریع می‌ماند و پنل کامل بدون تغییر است.
