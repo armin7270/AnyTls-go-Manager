@@ -822,6 +822,8 @@ export interface UpdateCheckResponse {
 export interface SystemInfo {
   isStandalone: boolean;
   panelVersion: string;
+  lite?: string | null;
+  litePort?: number | null;
 }
 
 export interface SubInfo {

@@ -33,7 +33,7 @@ const params = [
   { ...base, protocol: 'tun', port: 21500 },
 ] as LinkParams[];
 
-test('version is 1.2.40', () => assert.equal(PANEL_VERSION, '1.2.53'));
+test('version is 1.2.40', () => assert.equal(PANEL_VERSION, '1.2.54'));
 
 test('raw links: one standard link per router config, all parse back', () => {
   const links = subscriptionRawLinks(params);

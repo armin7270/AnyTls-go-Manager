@@ -1,9 +1,9 @@
-/* TipUI 1.2.53 PWA service worker.
+/* TipUI 1.2.54 PWA service worker.
  * Cache-first for the static app shell only. API and subscription
  * traffic is never cached: panel data, credentials and subscription
  * links must always come from the network, never from a stale cache.
  */
-const CACHE = 'tipui-shell-1.2.53';
+const CACHE = 'tipui-shell-1.2.54';
 const SHELL = [
   './',
   './manifest.webmanifest',

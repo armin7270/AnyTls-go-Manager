@@ -68,3 +68,11 @@ test('deploy link uses Default not Desc; install page zero-input', () => {
   assert.doesNotMatch(html, /Desc=/);
   assert.match(html, /armin/); assert.match(html, /maman/);
 });
+
+test('1.2.54 lite UI hides non-VLESS protocols', () => {
+  const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes("i.lite === 'railway'"));
+  assert.ok(app.includes("lite ? (['vless'] as ConfigProtocol[]) : ALL_PROTOCOLS"));
+  assert.ok(app.includes("!lite && profile.missingProtocols.length > 0"));
+  assert.ok(app.includes("lite ? [] : [['singbox-router'"));
+});

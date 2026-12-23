@@ -469,12 +469,12 @@ function randomPassword(length = 16): string {
 }
 
 
-/** 1.2.53 zero-input Railway: auto-create armin+maman once on shared lite inbound. */
+/** 1.2.54 zero-input Railway: auto-create armin+maman once on shared lite inbound. */
 function seedLiteAutoUsers(data: AppData): boolean {
   if (!LITE_RAILWAY) return false;
   const d: any = data as any;
   if (!Array.isArray(d.migrations)) d.migrations = [];
-  const marker = '1.2.53-lite-auto-users';
+  const marker = '1.2.54-lite-auto-users';
   const toCreate = liteAutoUsersToCreate(
     (d.configs as StoredConfig[]).map((c) => c.remark),
     d.migrations.includes(marker),

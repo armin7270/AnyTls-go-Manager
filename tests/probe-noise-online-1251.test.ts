@@ -1,4 +1,4 @@
-// 1.2.53: Armin's 1.2.50 Germany diagnostic (2026-12-23T01:29:54Z)
+// 1.2.54: Armin's 1.2.50 Germany diagnostic (2026-12-23T01:29:54Z)
 // still showed internal SSH probe noise as "آخرین خطا"
 // (kex_exchange_identification reset for every SSH config, no peer
 // address in the line) and online users inflated to 5 because probe
@@ -15,11 +15,11 @@ import {
 
 const read = (f: string) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 
-test('version 1.2.53 everywhere', () => {
-  assert.equal(PANEL_VERSION, '1.2.53');
-  assert.equal(JSON.parse(read('package.json')).version, '1.2.53');
-  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.53'));
-  assert.ok(read('index.html').includes('sw.js?v=1.2.53'));
+test('version 1.2.54 everywhere', () => {
+  assert.equal(PANEL_VERSION, '1.2.54');
+  assert.equal(JSON.parse(read('package.json')).version, '1.2.54');
+  assert.ok(read('public/sw.js').includes('tipui-shell-1.2.54'));
+  assert.ok(read('index.html').includes('sw.js?v=1.2.54'));
 });
 
 test('exact kex probe form from Armin log is noise, real external errors stay', () => {

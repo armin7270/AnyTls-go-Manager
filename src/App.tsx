@@ -150,6 +150,7 @@ interface ToastItem {
 }
 
 interface UiContextValue {
+  lite: boolean;
   lang: Lang;
   t: TFunction;
   theme: Theme;
@@ -176,6 +177,8 @@ function initialTheme(): Theme {
 }
 
 function UiProvider({ children }: { children: ReactNode }) {
+  const [lite, setLite] = useState(false);
+  useEffect(() => { void api.getSystemInfo().then((i) => setLite(i.lite === 'railway')).catch(() => {}); }, []);
   const [lang, setLangState] = useState<Lang>(initialLang);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -212,6 +215,7 @@ function UiProvider({ children }: { children: ReactNode }) {
   );
 
   const value: UiContextValue = {
+    lite,
     lang,
     t,
     theme,
@@ -1211,7 +1215,12 @@ function ProtocolField({
   setProtocol: (p: ConfigProtocol | 'all') => void;
   allowAll?: boolean;
 }) {
-  const { t } = useUi();
+  const { t, lite } = useUi();
+  if (lite) return (
+    <Field label={t('fieldProtocol')}>
+      <button type="button" role="radio" aria-checked className="tab-btn active w-full" onClick={() => setProtocol('vless')}>{t('protocolVless')}</button>
+    </Field>
+  );
   return (
     <div className="flex flex-col gap-2">
       <Field label={t('fieldProtocol')}>
@@ -2388,7 +2397,7 @@ function QrShareModal({
   onRotated: () => Promise<void>;
   askConfirm: (state: ConfirmState) => void;
 }) {
-  const { t, toast, copyText } = useUi();
+  const { t, toast, copyText, lite } = useUi();
   const [tab, setTab] = useState<'anytls' | 'raw' | 'base64' | 'singbox-router' | 'clash-router' | 'singbox' | 'clash'>('anytls');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const isAmneziaWg = config.protocol === 'amneziawg';
@@ -2495,9 +2504,8 @@ function QrShareModal({
               ['anytls', config.protocol === 'hysteria2' ? 'Hysteria2' : config.protocol === 'ssh' ? 'SSH' : config.protocol === 'vless' ? 'VLESS Reality' : config.protocol === 'vless-ws' ? 'VLESS WebSocket' : config.protocol === 'vless-grpc' ? 'VLESS gRPC' : config.protocol === 'vmess' ? 'VMess' : config.protocol === 'tuic' ? 'TUIC' : config.protocol === 'shadowtls' ? 'ShadowTLS' : config.protocol === 'trojan' ? 'Trojan' : config.protocol === 'ss2022' ? 'Shadowsocks 2022' : config.protocol === 'amneziawg' ? 'AmneziaWG .conf' : 'AnyTLS'],
               ['raw', 'Raw'],
               ['base64', 'Base64'],
-              ['singbox-router', 'Router sing-box'],
+              ...(lite ? [] : [['singbox-router', 'Router sing-box'], ['singbox', 'sing-box ★']] as const),
               ['clash-router', 'Router Clash'],
-              ['singbox', `sing-box ★`],
               ['clash', 'Clash'],
             ] as const
           ).map(([key, label]) => (
@@ -2547,7 +2555,7 @@ function QrShareModal({
         <AntiLeakGuide />
 
         <div className="w-full">
-          {sslStatus && sslStatus !== 'active' && sslStatus !== 'none' && (
+          {!lite && sslStatus && sslStatus !== 'active' && sslStatus !== 'none' && (
             <>
               <p className="text-sm leading-7 font-semibold mb-2" style={{ color: 'var(--connecting)' }} role="alert">
                 {t('sslPendingShareWarning')}
@@ -4943,7 +4951,7 @@ function InboundFormModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { t, lang } = useUi();
+  const { t, lang, lite } = useUi();
   const [name, setName] = useState(editing?.name ?? '');
   const [protocol, setProtocol] = useState<ConfigProtocol>(editing?.protocol ?? 'vless');
   const [port, setPort] = useState(String(editing?.port ?? 0));
@@ -5027,7 +5035,7 @@ function InboundFormModal({
         <div className="form-grid-2">
           <Field label={t('fieldProtocol')}>
             <select className="input" value={protocol} onChange={(e) => setProtocol(e.target.value as ConfigProtocol)}>
-              {ALL_PROTOCOLS.map((p) => <option key={p} value={p}>{PROTOCOL_LABEL[p]}</option>)}
+              {(lite ? (['vless'] as ConfigProtocol[]) : ALL_PROTOCOLS).map((p) => <option key={p} value={p}>{PROTOCOL_LABEL[p]}</option>)}
             </select>
           </Field>
           <Field label={t('inboundPortAuto')}>
@@ -5035,7 +5043,7 @@ function InboundFormModal({
           </Field>
         </div>
         <span className="block text-xs leading-6" style={{ color: 'var(--muted)' }}>{t('inboundPortHint')}</span>
-        <Field label={t('inboundOutbound')}>
+        {!lite && (<Field label={t('inboundOutbound')}>
           <select className="input" value={outboundId} onChange={(e) => setOutboundId(e.target.value)}>
             <option value="direct">{t('inboundDirect')}</option>
             {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => (
@@ -5044,7 +5052,7 @@ function InboundFormModal({
               </option>
             ))}
           </select>
-        </Field>
+        </Field>)}
         {protocol === 'vless' || protocol === 'anytls' || protocol === 'shadowtls' ? (
           <SniField
             sni={sni}
@@ -5101,7 +5109,7 @@ function InboundFormModal({
             </label>
           </div>
         )}
-        {['vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(protocol) && (
+        {!lite && ['vless', 'vless-ws', 'vless-grpc', 'vmess', 'trojan', 'ss2022'].includes(protocol) && (
           <div className="form-grid">
             <Field label={t('transport')}>
               <select className="input" value={transport} onChange={(e) => setTransport(e.target.value)}>
@@ -5281,7 +5289,7 @@ function InboundsSection({ onReload }: { onReload: () => Promise<void> }) {
               <Pencil size={14} /> {t('editInbound')}
             </button>
             <button type="button" className="btn btn-sm" onClick={() => void act(() => api.toggleInbound(ib.id))}>
-              <Power size={14} /> {ib.enabled ? '✕' : '✓'} {t('inboundEnabled')}
+              <Power size={14} /> {ib.enabled ? t('disable') : t('enable')}
             </button>
             <button type="button" className="btn btn-sm" onClick={() => void act(() => api.cloneInbound(ib.id))}>
               <Copy size={14} /> {t('inboundClone')}
@@ -5348,7 +5356,7 @@ function ProfileEditModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { t, lang } = useUi();
+  const { t, lang, lite } = useUi();
   const primary = profile.primary;
   const [remark, setRemark] = useState(profile.remark);
   const [trafficGB, setTrafficGB] = useState(String(primary.trafficLimitGB ?? 0));
@@ -5489,7 +5497,7 @@ function ProfileEditModal({
         {inboundOptions.length === 0 && (
         <Field label={t('editProfileProtocols')}>
           <div className="flex flex-wrap gap-1.5">
-            {ALL_PROTOCOLS.map((proto) => {
+            {(lite ? (['vless'] as ConfigProtocol[]) : ALL_PROTOCOLS).map((proto) => {
               const checked = protocols.includes(proto);
               return (
                 <label key={proto} className={chip(checked)} style={chipStyle}>
@@ -5554,7 +5562,7 @@ function ProfileCard({
   onSelectProfile: (profile: Profile, checked: boolean) => void;
   actions: ConfigActions;
 }) {
-  const { t, lang } = useUi();
+  const { t, lang, lite } = useUi();
   const primary = profile.primary;
   const [expanded, setExpanded] = useState(false);
   return (
@@ -5643,7 +5651,7 @@ function ProfileCard({
       </div>
       )}
 
-      {profile.members.filter((m) => protocolOf(m) === 'vless').length < 3 && (
+      {!lite && profile.members.filter((m) => protocolOf(m) === 'vless').length < 3 && (
         <button
           type="button"
           className="btn btn-sm w-full"
@@ -5653,7 +5661,7 @@ function ProfileCard({
           {t('addRealityRotation')}
         </button>
       )}
-      {profile.missingProtocols.length > 0 && (
+      {!lite && profile.missingProtocols.length > 0 && (
         <div>
           <p className="text-xs font-semibold mb-1.5" style={{ color: 'var(--muted)' }}>
             {t('addProtocolToProfile')}
@@ -8225,7 +8233,7 @@ function StitchDashboard({ configs, status, onGo }: {
   configs: AnyTlsConfig[]; status: ServerStatus | null;
   onGo: (id: 'inbounds' | 'configs' | 'outbounds' | 'logs') => void;
 }) {
-  const { t, lang } = useUi();
+  const { t, lang, lite } = useUi();
   const [inboundCount, setInboundCount] = useState<number | null>(null);
   const [locations, setLocations] = useState<Array<{ name: string; ready: boolean }>>([]);
   const [activity, setActivity] = useState<AuditEntry[]>([]);
@@ -8310,7 +8318,7 @@ function StitchDashboard({ configs, status, onGo }: {
         <div className="card stitch-panel">
           <h3>{t('locationsStatus')}</h3>
           <div className="loc-chips">
-            {locations.length ? locations.map((l) => (
+            {lite ? <p className="stitch-empty">Direct · VLESS Reality</p> : locations.length ? locations.map((l) => (
               <button type="button" key={l.name} className="loc-chip" onClick={() => onGo('outbounds')}>
                 <span className={`dot ${l.ready ? 'dot-green' : 'dot-red'}`} aria-hidden="true" />
                 <span dir="ltr">{l.name}</span> · {l.ready ? t('readyLabel') : t('notReadyLabel')}
@@ -9282,7 +9290,7 @@ function PanelApp() {
 /* ------------------------------------------------------------------ */
 
 function SubPage({ token }: { token: string }) {
-  const { t, lang, toast, copyText } = useUi();
+  const { t, lang, toast, copyText, lite } = useUi();
   const [info, setInfo] = useState<SubInfo | null>(null);
   const [error, setError] = useState<'invalid' | 'network' | ''>('');
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -9355,13 +9363,13 @@ function SubPage({ token }: { token: string }) {
           copyLabel: t('copyDirectLink'),
           onCopy: () => void copyText(info.link),
         },
-        {
+        ...(lite ? [] : [{
           name: 'sing-box',
-          stepsKey: 'appSingBoxSteps',
+          stepsKey: 'appSingBoxSteps' as const,
           download: 'https://github.com/SagerNet/sing-box/releases',
           copyLabel: t('subCopySingBox'),
           onCopy: () => void copyFormat('singbox'),
-        },
+        }]),
         {
           name: 'NekoBox',
           stepsKey: 'appNekoBoxSteps',
@@ -9655,9 +9663,9 @@ function SubPage({ token }: { token: string }) {
               <button type="button" className="btn" onClick={() => void copyFormat('base64')}>
                 <Copy size={16} />{t('subCopyBase64')}
               </button>
-              <button type="button" className="btn" onClick={() => void copyFormat('singbox-router')}>
+              {!lite && (<button type="button" className="btn" onClick={() => void copyFormat('singbox-router')}>
                 <Copy size={16} />{t('subCopyRouterSingBox')}
-              </button>
+              </button>)}
               <button type="button" className="btn" onClick={() => void copyFormat('clash-router')}>
                 <Copy size={16} />{t('subCopyRouterClash')}
               </button>
