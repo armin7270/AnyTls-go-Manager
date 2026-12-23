@@ -25,7 +25,7 @@ const serverTs = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 const tipUi = fs.readFileSync(path.join(process.cwd(), 'bin/tip-ui'), 'utf8');
 
 test('version is 1.2.47', () => {
-  assert.equal(PANEL_VERSION, '1.2.51');
+  assert.equal(PANEL_VERSION, '1.2.52');
 });
 
 test('CLI credential reset is adopted by the running panel, not reverted', () => {
@@ -113,7 +113,7 @@ test('default inbound templates cover every All protocol, enabled Direct', () =>
 
 test('zero panel seeds default inbounds once; existing panels untouched', () => {
   assert.ok(serverTs.includes("'1.2.47-default-inbounds'"));
-  assert.ok(serverTs.includes('inbounds: defaultInboundTemplates('));
+  assert.ok(serverTs.includes('defaultInboundTemplates(')); // full mode; lite seeds liteDefaultInboundTemplates
   const seed = serverTs.slice(serverTs.indexOf('1.2.47 default inbounds'));
   assert.ok(seed.includes('(d.configs as StoredConfig[]).length === 0'));
   assert.ok(seed.includes('normalizeStoredInbounds(d.inbounds).length === 0'));

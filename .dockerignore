@@ -1,0 +1,15 @@
+.git
+node_modules
+tests
+src
+server
+server.ts
+docs
+*.md
+install.sh
+bin
+public
+index.html
+vite.config.ts
+tsconfig.json
+package-lock.json

@@ -1,0 +1,58 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  isRailwayLite, railwayLitePort, railwayProxyAddress, isLiteAllowedProtocol,
+  liteDefaultInboundTemplates, applyLiteLinkAddress, generateVlessRealityLink,
+} from '../server/core';
+
+test('lite env detection and port', () => {
+  assert.equal(isRailwayLite({ TIPUI_LITE: 'railway' }), true);
+  assert.equal(isRailwayLite({}), false);
+  assert.equal(railwayLitePort({}), 8443);
+  assert.equal(railwayLitePort({ TIPUI_LITE_PORT: '9443' }), 9443);
+  assert.equal(railwayLitePort({ TIPUI_LITE_PORT: '99999' }), 8443);
+});
+test('railway proxy address validation', () => {
+  assert.deepEqual(
+    railwayProxyAddress({ RAILWAY_TCP_PROXY_DOMAIN: 'shuttle.proxy.rlwy.net', RAILWAY_TCP_PROXY_PORT: '15140' }),
+    { host: 'shuttle.proxy.rlwy.net', port: 15140 });
+  assert.equal(railwayProxyAddress({ RAILWAY_TCP_PROXY_DOMAIN: 'x;rm', RAILWAY_TCP_PROXY_PORT: '1' }), null);
+  assert.equal(railwayProxyAddress({}), null);
+});
+test('lite allows only vless; UDP/sing-box disabled', () => {
+  assert.equal(isLiteAllowedProtocol('vless'), true);
+  for (const p of ['anytls','shadowtls','ss2022','tuic','hysteria2','amneziawg','ssh','trojan','vmess','vless-ws'])
+    assert.equal(isLiteAllowedProtocol(p), false, p);
+});
+test('lite seeds one shared fixed-port Reality inbound', () => {
+  const [tpl] = liteDefaultInboundTemplates(() => 'inb-test', 8443);
+  assert.equal(tpl.protocol, 'vless'); assert.equal(tpl.port, 8443);
+  assert.equal(tpl.enabled, true); assert.ok(tpl.sni);
+});
+test('lite subscription link uses proxy domain/port, full mode untouched', () => {
+  const env = { TIPUI_LITE: 'railway', RAILWAY_TCP_PROXY_DOMAIN: 'shuttle.proxy.rlwy.net', RAILWAY_TCP_PROXY_PORT: '15140' };
+  const params = applyLiteLinkAddress({ host: '127.0.0.1', port: 8443, protocol: 'vless' as const }, env);
+  assert.equal(params.host, 'shuttle.proxy.rlwy.net'); assert.equal(params.port, 15140);
+  const full = applyLiteLinkAddress({ host: 'a.example', port: 8443, protocol: 'vless' as const }, {});
+  assert.equal(full.host, 'a.example');
+  const link = generateVlessRealityLink({
+    host: params.host, port: params.port, protocol: 'vless',
+    password: '11111111-2222-3333-4444-555555555555', remark: 'armin',
+    sni: 'www.microsoft.com', realityPublicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    realityShortId: 'abcd',
+  } as any);
+  assert.match(link, /^vless:\/\/[^@]+@shuttle\.proxy\.rlwy\.net:15140\?/);
+  assert.match(link, /security=reality/);
+});
+test('Dockerfile/railway.json: Xray-only, SHA pinned, /data, healthcheck', () => {
+  const docker = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+  assert.match(docker, /TIPUI_LITE=railway/);
+  assert.match(docker, /DATA_DIR=\/data/);
+  assert.match(docker, /b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82/);
+  assert.doesNotMatch(docker, /sing-box|hysteria|anytls_/i);
+  assert.match(docker, /HEALTHCHECK/);
+  const railway = JSON.parse(fs.readFileSync(new URL('../railway.json', import.meta.url), 'utf8'));
+  assert.equal(railway.build.builder, 'DOCKERFILE');
+  assert.equal(railway.deploy.healthcheckPath, '/api/system-info');
+});

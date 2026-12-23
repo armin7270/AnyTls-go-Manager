@@ -29,6 +29,12 @@ import {
   adoptExternalCliState,
   cliManagedFingerprint,
   defaultInboundTemplates,
+  isRailwayLite,
+  railwayLitePort,
+  railwayProxyAddress,
+  isLiteAllowedProtocol,
+  liteDefaultInboundTemplates,
+  applyLiteLinkAddress,
   AppData,
   StoredConfig,
   validateConfigInput,
@@ -311,6 +317,8 @@ const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.join(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'config.json');
+const LITE_RAILWAY = isRailwayLite();
+const LITE_PORT = railwayLitePort();
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 
 // ---------------------------------------------------------------------------
@@ -493,7 +501,7 @@ function freshData(): AppData {
     publicHost: '',
     panelBasePath: '',
     ssl: { ...EMPTY_SSL },
-    settings: { firewallAuto: false, trafficAccounting: true },
+    settings: { firewallAuto: false, trafficAccounting: !LITE_RAILWAY },
     configs: [],
     tlsCenter: defaultTlsCenter(),
     outboundSettings: defaultOutboundSettings(),
@@ -501,7 +509,7 @@ function freshData(): AppData {
     amneziawg: defaultAmneziaWgSettings(),
     plans: seedSalesPlans([]),
     sales: normalizeSalesSettings(undefined),
-    inbounds: defaultInboundTemplates(() => 'inb-' + crypto.randomBytes(6).toString('hex')),
+    inbounds: LITE_RAILWAY ? liteDefaultInboundTemplates(() => 'inb-' + crypto.randomBytes(6).toString('hex'), LITE_PORT) : defaultInboundTemplates(() => 'inb-' + crypto.randomBytes(6).toString('hex')),
     loginGuard: [],
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
     migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds', '1.2.36-sanaei', '1.2.47-default-inbounds'],
@@ -985,6 +993,19 @@ function normalizeData(data: AppData): boolean {
       addAudit(data, 'panel.default-inbounds-seeded', `${d.inbounds.length} default Direct inbound template(s) seeded (empty panel)`);
     }
   }
+  if (LITE_RAILWAY) {
+    // Railway: no nft/NET_ADMIN, no firewall; accounting honestly off.
+    if (d.settings && (d.settings.trafficAccounting || d.settings.firewallAuto)) {
+      d.settings = { ...d.settings, trafficAccounting: false, firewallAuto: false };
+      changed = true;
+    }
+    if ((d.configs as StoredConfig[]).length === 0
+      && normalizeStoredInbounds(d.inbounds).every((i: any) => !isLiteAllowedProtocol(i.protocol) || i.port !== LITE_PORT)) {
+      d.inbounds = liteDefaultInboundTemplates(
+        () => 'inb-' + crypto.randomBytes(6).toString('hex'), LITE_PORT);
+      changed = true;
+    }
+  }
   // 1.2.36 Sanaei superset: settings default off/empty; existing
   // users, subscriptions, credentials, ports and counters untouched.
   {
@@ -1189,6 +1210,10 @@ async function detectServerIp(): Promise<void> {
 }
 
 function effectiveHost(): string {
+  if (LITE_RAILWAY) {
+    const proxy = railwayProxyAddress();
+    if (proxy) return proxy.host;
+  }
   return appData.publicHost || cachedServerIp || appData.serverIp || '127.0.0.1';
 }
 
@@ -1357,6 +1382,7 @@ const locationSidecars = new LocationSidecars({
  *  used instances run: global default, enabled rule targets, and
  *  outbound picks of active primaries on engines that apply egress. */
 function reconcileLocationSidecars(): void {
+  if (LITE_RAILWAY) return; // Tor/Psiphon locations removed in lite
   const settings = normalizeOutboundSettings(appData.outboundSettings);
   const primaries = new Map<string, StoredConfig>();
   for (const cfg of appData.configs) {
@@ -3817,6 +3843,7 @@ async function nftExistingCounterKeys(): Promise<Set<string>> {
 const nftCounterPrefix = (protocol: ConfigProtocol) => (protocol === 'hysteria2' ? 'hy2' : protocol === 'vless-ws' ? 'vws' : protocol === 'vless-grpc' ? 'vgrpc' : protocol === 'shadowtls' ? 'stls' : protocol);
 
 async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytls', portRangeEnd?: number): Promise<void> {
+  if (LITE_RAILWAY) return;
   if (isKernelProtocol(protocol)) return; // per-peer kernel counting instead
   const hopping = protocol === 'hysteria2' && portRangeEnd && portRangeEnd > port;
   if (!appData.settings.trafficAccounting && !hopping) return;
@@ -3914,6 +3941,7 @@ async function nftTeardown(): Promise<void> {
 }
 
 async function syncTrafficCounters(): Promise<void> {
+  if (LITE_RAILWAY) { await expireOverdueConfigs().catch(() => {}); return; }
   // AmneziaWG counts exactly per peer from the kernel,
   // independent of the nftables accounting toggle/availability;
   // cap/expiry then applies per user even when nft is switched off.
@@ -6924,6 +6952,7 @@ async function startServer() {
       const tpl = (appData.inbounds || []).find((t) => t.id === id);
       if (!tpl) return { status: 400, payload: { error: `Inbound not found: ${id}`, field: 'inboundIds' } };
       if (!tpl.enabled) return { status: 400, payload: { error: `Inbound "${tpl.name}" is disabled`, field: 'inboundIds' } };
+      if (LITE_RAILWAY && !isLiteAllowedProtocol(tpl.protocol)) return { status: 400, payload: { error: 'Railway lite: only VLESS Reality inbound is available', field: 'inboundIds' } };
       templates.push(tpl);
     }
     if (typeof body.remark !== 'string' || !body.remark.trim()) {
@@ -6969,6 +6998,22 @@ async function startServer() {
     actorLabel: string,
   ): Promise<{ status: number; payload: any; config?: StoredConfig; siblings?: StoredConfig[] }> => {
     const body = rawBody || {};
+    if (LITE_RAILWAY && !Array.isArray(body.inboundIds)) {
+      // Lite: one shared VLESS Reality inbound only. 'all' becomes the
+      // single lite config; anything else is honestly rejected.
+      if (body.protocol && body.protocol !== 'vless' && body.protocol !== 'all') {
+        return { status: 400, payload: { error: 'Railway lite: only VLESS Reality (Xray TCP) is available; UDP/sing-box protocols are disabled', field: 'protocol' } };
+      }
+      body.protocol = 'vless';
+      body.locationRotationOutboundIds = undefined;
+      body.locationRotation = undefined;
+      body.outboundId = DIRECT_OUTBOUND_ID;
+      if (!body.sharedInboundId) {
+        const existing = appData.configs.find((c) => isLiteAllowedProtocol(c.protocol));
+        if (existing) body.sharedInboundId = existing.id;
+        else { body.port = LITE_PORT; if (!body.sni) { body.sni = defaultSniFor('vless'); body.sniList = [body.sni]; } }
+      }
+    }
     // Inbounds dropdown (1.2.35): user = memberships of selected inbounds.
     if (Array.isArray(body.inboundIds)) {
       return createUserFromInbounds(body, actorLabel);
@@ -7176,6 +7221,10 @@ async function startServer() {
     });
   });
   api.post('/inbounds', requireAuth, (req: Request, res: Response) => {
+    if (LITE_RAILWAY && !isLiteAllowedProtocol((req.body || {}).protocol)) {
+      res.status(400).json({ error: 'Railway lite: only VLESS Reality inbound is available', field: 'protocol' });
+      return;
+    }
     ensureInboundTemplates();
     const validated = validateInboundBody(req.body || {});
     if (validated.ok === false) {
@@ -9794,7 +9843,7 @@ async function startServer() {
         : hasTwinSibling && !m.locationTwin
           ? 'Direct'
           : undefined;
-      return {
+      return applyLiteLinkAddress({
       locationLabel,
       host,
       extraHosts: m.extraHosts,
@@ -9837,7 +9886,7 @@ async function startServer() {
       proxyUsername: inboundUsernameOf(m),
       dokodemoAddress: primary.dokodemoAddress, dokodemoPort: primary.dokodemoPort,
       dokodemoNetwork: primary.dokodemoNetwork,
-      };
+      });
     };
     // External subscriptions of the whole profile, refreshed when
     // stale; on fetch failure the last good cache is served.
@@ -10209,7 +10258,7 @@ async function startServer() {
 
   // Public, minimal system info (no IP, no config data).
   const systemInfoHandler = (_req: Request, res: Response) => {
-    res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION });
+    res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION, lite: LITE_RAILWAY ? 'railway' : null, litePort: LITE_RAILWAY ? LITE_PORT : null });
   };
   app.get('/api/system-info', systemInfoHandler);
   api.get('/system-info', systemInfoHandler);

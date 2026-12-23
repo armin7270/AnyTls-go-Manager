@@ -20,7 +20,7 @@
       // worker never caches /api or /sub (see public/sw.js).
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', function () {
-          navigator.serviceWorker.register('sw.js?v=1.2.51').then(function(r){return r.update();}).catch(function () {});
+          navigator.serviceWorker.register('sw.js?v=1.2.52').then(function(r){return r.update();}).catch(function () {});
         });
       }
     </script>

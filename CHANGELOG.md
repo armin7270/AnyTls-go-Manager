@@ -1,3 +1,8 @@
+## 1.2.52 — 2026-12-23
+
+- **نسخه سبک Railway:** با `TIPUI_LITE=railway` پنل فقط Xray و یک اینباند مشترک ثابت VLESS Reality دارد (پورت داخلی 8443، شناسه جدا برای هر کاربر) و اشتراک از `RAILWAY_TCP_PROXY_DOMAIN/PORT` ساخته می‌شود؛ UDP و sing-box و پروتکل‌های وابسته به آن، SSH، AmneziaWG، لوکیشن Tor/Psiphon و شمارش nft در حالت سبک غیرفعال‌اند. بدون این متغیر، پنل کامل مثل قبل است.
+- **Dockerfile و صفحه نصب Railway:** `Dockerfile` (Node 22، dist پیش‌ساخته، فقط Xray با SHA256 پین‌شده، `DATA_DIR=/data`)، `railway.json`، راهنمای `docs/RAILWAY-LITE-FA.md` و صفحه نصب `docs/railway-install.html` اضافه شد.
+
 ## 1.2.51 — 2026-12-23
 
 - **نویز پروب SSH از «آخرین خطا» و خطاهای اخیر گزارش تشخیصی حذف شد:** خط `kex_exchange_identification: read: Connection reset by peer` آدرس همتا ندارد و فیلتر 1.2.50 آن را نمی‌گرفت؛ حالا این فرم و banner/preauth داخلی حذف می‌شوند، ولی خطای واقعی بیرونی (دست‌دادن TLS تروجان از IP عمومی، خطای احراز ShadowTLS، رمز اشتباه SSH) همچنان دیده می‌شود.

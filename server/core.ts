@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.51';
+export const PANEL_VERSION = '1.2.52';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -4339,6 +4339,55 @@ export const ALL_CONFIG_PROTOCOLS: ConfigProtocol[] = [
  *  Direct template per All protocol (auto port, default SNI) so the
  *  dropdown is populated from the first login; members get their own
  *  ports/credentials on creation, exactly like a manual inbound. */
+
+// --- Railway lite edition (TIPUI_LITE=railway) -------------------------
+// Railway gives one HTTPS domain + ONE TCP proxy and no inbound UDP,
+// no NET_ADMIN/TUN/kernel modules. Lite therefore keeps exactly one
+// shared fixed-port VLESS Reality inbound on Xray; every UDP and
+// sing-box protocol is disabled. Full panel is unchanged without env.
+export const RAILWAY_LITE_PROTOCOL: ConfigProtocol = 'vless';
+export const RAILWAY_LITE_DEFAULT_PORT = 8443;
+export function isRailwayLite(env: Record<string, string | undefined> = process.env): boolean {
+  return String(env.TIPUI_LITE || '').trim().toLowerCase() === 'railway';
+}
+export function railwayLitePort(env: Record<string, string | undefined> = process.env): number {
+  const p = Number(env.TIPUI_LITE_PORT);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : RAILWAY_LITE_DEFAULT_PORT;
+}
+/** External address clients dial: Railway TCP proxy domain+random port. */
+export function railwayProxyAddress(
+  env: Record<string, string | undefined> = process.env,
+): { host: string; port: number } | null {
+  const host = String(env.RAILWAY_TCP_PROXY_DOMAIN || '').trim();
+  const port = Number(env.RAILWAY_TCP_PROXY_PORT);
+  if (!host || !/^[A-Za-z0-9._-]+$/.test(host)) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+export function isLiteAllowedProtocol(p: unknown): boolean {
+  return normalizeProtocol(p) === RAILWAY_LITE_PROTOCOL;
+}
+export function liteDefaultInboundTemplates(
+  makeId: () => string,
+  port: number = RAILWAY_LITE_DEFAULT_PORT,
+  now: string = new Date().toISOString(),
+): StoredInbound[] {
+  return [{
+    id: makeId(), name: 'VLESS Reality · Railway', protocol: 'vless',
+    port, enabled: true, outboundId: DIRECT_OUTBOUND_ID,
+    sni: DEFAULT_REALITY_SNI, sniList: [DEFAULT_REALITY_SNI],
+    insecure: true, isDefault: true, createdAt: now, updatedAt: now,
+  }];
+}
+/** Override link host/port with the Railway proxy address in lite mode. */
+export function applyLiteLinkAddress<T extends { host: string; port: number; protocol?: unknown }>(
+  params: T, env: Record<string, string | undefined> = process.env,
+): T {
+  if (!isRailwayLite(env) || !isLiteAllowedProtocol(params.protocol)) return params;
+  const proxy = railwayProxyAddress(env);
+  return proxy ? { ...params, host: proxy.host, port: proxy.port } : params;
+}
+
 export function defaultInboundTemplates(
   makeId: () => string,
   now: string = new Date().toISOString(),

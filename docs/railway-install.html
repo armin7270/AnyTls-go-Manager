@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>نصب TipUI سبک روی Railway — TipsTopNetwork</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Tahoma,Arial,sans-serif;background:radial-gradient(900px 500px at 85% -10%,#bcd7ff,transparent),linear-gradient(160deg,#ecf2fa,#dbe7f5);color:#10233f;min-height:100vh}
+.wrap{max-width:980px;margin:auto;padding:28px 18px 48px}
+.brand{display:flex;align-items:center;gap:14px}.disc{width:58px;height:58px;border-radius:50%;background:linear-gradient(145deg,#071a38,#0057c0);color:#fff;display:grid;place-items:center;font-weight:900;box-shadow:0 14px 30px #0057c055,inset 0 2px 3px #fff8}
+h1{margin:0;font-size:30px}.sub{color:#4b6484;margin-top:4px}
+.card{background:#f7faffdd;border:1px solid #c9d9ee;border-radius:22px;padding:22px;margin-top:20px;box-shadow:0 18px 42px #24476f22,inset 0 1px 0 #fff}
+.deploy{display:inline-block;background:linear-gradient(180deg,#1d6fe8,#0057c0);color:#fff;text-decoration:none;font-weight:800;padding:15px 26px;border-radius:999px;box-shadow:0 12px 26px #0057c055,inset 0 2px 2px #fff7}
+.deploy[aria-disabled=true]{opacity:.55;pointer-events:none}
+ol{line-height:2.05;padding-right:24px}code{direction:ltr;unicode-bidi:embed;background:#e3edfb;padding:2px 8px;border-radius:8px;font-family:Consolas,monospace}
+.warn{background:#fff4e5;border:1px solid #f3c98a;border-radius:16px;padding:14px 18px;line-height:1.9}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}.mini{background:#fff;border:1px solid #d5e3f3;border-radius:18px;padding:16px;line-height:1.9}
+small{color:#5a718f;line-height:1.9}
+</style>
+</head>
+<body><main class="wrap">
+<header class="brand"><div class="disc">TT</div><div><h1>TipUI سبک روی Railway</h1><div class="sub">TipsTopNetwork • نسخه شخصی، فقط Xray و VLESS Reality</div></div></header>
+
+<section class="card">
+<h2>نصب خودکار</h2>
+<p id="status">دکمه نصب، ریپوی GitHub همین پنل را مستقیم در Railway باز می‌کند.</p>
+<a id="deploy" class="deploy" href="https://railway.com/new/template?template=https%3A%2F%2Fgithub.com%2Farmin7270%2FAnyTls-go-Manager&envs=TIPUI_LITE,DATA_DIR,PANEL_BIND&TIPUI_LITEDesc=railway&DATA_DIRDesc=/data&PANEL_BINDDesc=0.0.0.0">Deploy on Railway — نصب روی Railway</a>
+<p><small>اگر دکمه کار نکرد: در Railway ‏New Project ← Deploy from GitHub repo و ریپوی <code>armin7270/AnyTls-go-Manager</code> را انتخاب کن.</small></p>
+</section>
+
+<section class="card"><h2>قدم‌ها</h2><ol>
+<li>در Railway پلن <b>Hobby</b> را فعال کن؛ پلن رایگان بعد از بی‌ترافیکی می‌خوابد.</li>
+<li>روی دکمه نصب بزن؛ یا در Railway ‏New Project ← Deploy from GitHub repo و ریپوی <code>armin7270/AnyTls-go-Manager</code> را Deploy کن.</li>
+<li>برای سرویس، Volume با مسیر <code>/data</code> بساز تا کاربران و تنظیمات بعد از ری‌استارت بمانند.</li>
+<li>متغیرها را بررسی کن: <code>TIPUI_LITE=railway</code> ، <code>DATA_DIR=/data</code> ، <code>PANEL_BIND=0.0.0.0</code>. متغیر <code>PORT</code> را Railway خودش می‌دهد؛ دستی تغییرش نده.</li>
+<li>برای پنل، Generate Domain بزن تا نشانی HTTPS بگیری.</li>
+<li>فقط یک TCP Proxy برای پورت داخلی <code>8443</code> اینباند Xray بساز؛ Railway دامنه و پورت عمومی تصادفی می‌دهد و اشتراک باید همان‌ها را نشان دهد.</li>
+<li>با رمز اولیه‌ای که در لاگ Railway چاپ می‌شود وارد شو و همان لحظه رمزش را عوض کن.</li>
+<li>دو کاربر جدا برای خودت و مامان بساز؛ هر دو روی همان اینباند مشترک VLESS Reality، با شناسه جدا.</li>
+<li>اشتراک هر کاربر را در TipPro تازه کن و با یک سایت واقعی تست بگیر.</li>
+</ol></section>
+
+<section class="grid">
+<div class="mini"><b>تست مجازی انجام شد</b><br>دو کاربر روی یک اینباند مشترک، اشتراک با دامنه/پورت پروکسی و ترافیک واقعی VLESS Reality در loopback ثابت شد.</div>
+<div class="mini"><b>چه چیزی می‌ماند؟</b><br>پنل، اشتراک HTTPS و VLESS Reality روی TCP با هسته Xray.</div>
+<div class="mini"><b>چه چیزی حذف است؟</b><br>UDP، sing-box، AnyTLS، ShadowTLS، SS2022، TUIC، Hysteria2، AmneziaWG، SSH و لوکیشن Tor/Psiphon.</div>
+<div class="mini"><b>محدودیت مهم</b><br>Railway فقط یک پورت TCP عمومی برای هر سرویس می‌دهد و UDP ورودی ندارد.</div>
+</section>
+
+<section class="card warn"><b>قبل از نصب بدان:</b> این نسخه برای استفاده شخصی است، نه فروش. شمارش دقیق ترافیک و آنلاین مثل سرور اصلی نیست. اگر دامنه HTTPS پنل و TCP Proxy روی یک سرویس با هم کار نکردند، پنل و Xray باید دو سرویس جدا شوند؛ این مورد فقط در اکانت واقعی Railway ثابت می‌شود.</section>
+</main>
+
+</body></html>
