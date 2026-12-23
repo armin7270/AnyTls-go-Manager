@@ -1053,7 +1053,7 @@ function normalizeData(data: AppData): boolean {
       changed = true;
     }
     if (seedLiteAutoUsers(data)) changed = true;
-    // 1.2.57: AI domains via Psiphon US, rest direct (lite only).
+    // 1.2.58: AI domains via Psiphon US, rest direct (lite only).
     const liteOut = litePsiphonOutboundSettings();
     if (JSON.stringify(d.outboundSettings || null) !== JSON.stringify(liteOut)) {
       d.outboundSettings = liteOut; changed = true;
@@ -1435,7 +1435,7 @@ const locationSidecars = new LocationSidecars({
  *  used instances run: global default, enabled rule targets, and
  *  outbound picks of active primaries on engines that apply egress. */
 function reconcileLocationSidecars(): void {
-  // 1.2.57: lite runs only its Psiphon US sidecar (AI routing).
+  // 1.2.58: lite runs only its Psiphon US sidecar (AI routing).
   const settings = normalizeOutboundSettings(appData.outboundSettings);
   const primaries = new Map<string, StoredConfig>();
   for (const cfg of appData.configs) {

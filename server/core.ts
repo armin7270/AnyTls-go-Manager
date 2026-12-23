@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.57';
+export const PANEL_VERSION = '1.2.58';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -4405,7 +4405,8 @@ export const AI_ROUTE_DOMAINS: string[] = [
   'openai.com','chatgpt.com','oaistatic.com','oaiusercontent.com',
   'anthropic.com','claude.ai','claude.com',
   'gemini.google.com','aistudio.google.com','generativelanguage.googleapis.com','ai.google.dev','notebooklm.google.com','labs.google',
-  'meta.ai',
+  'meta.ai','meta.com','facebook.com','fbcdn.net','fb.com','messenger.com','instagram.com','cdninstagram.com','whatsapp.net','whatsapp.com','oculus.com','threads.net',
+  'googleapis.com','gstatic.com','googleusercontent.com',
   'perplexity.ai','pplx.ai',
   'x.ai','grok.com',
   'deepseek.com','mistral.ai','cohere.com','cohere.ai','huggingface.co','hf.co',

@@ -101,14 +101,14 @@ test('1.2.56 lite settings/create copy clean + cgroup RAM', () => {
   assert.ok(server.includes('/sys/fs/cgroup/memory.max'));
 });
 
-test('1.2.57 lite AI domains route via Psiphon US, rest direct', async () => {
+test('1.2.58 lite AI+Meta domains route via Psiphon US, rest direct', async () => {
   const core = await import('../server/core');
   const s = core.litePsiphonOutboundSettings();
   assert.equal(s.defaultOutboundId, 'direct');
   const psi = s.outbounds.find((o: any) => o.type === 'psiphon');
   assert.ok(psi); assert.equal(psi.country, 'US'); assert.equal(psi.localPort, 19001);
   const domains = s.rules.flatMap((r: any) => r.domains);
-  for (const d of ['chatgpt.com','openai.com','claude.ai','anthropic.com','gemini.google.com','meta.ai','perplexity.ai'])
+  for (const d of ['chatgpt.com','openai.com','claude.ai','anthropic.com','gemini.google.com','meta.ai','meta.com','facebook.com','fbcdn.net','fb.com','messenger.com','instagram.com','cdninstagram.com','whatsapp.net','whatsapp.com','oculus.com','threads.net','googleapis.com','perplexity.ai'])
     assert.ok(domains.includes(d), d);
   assert.ok(s.rules.every((r: any) => r.outboundId === psi.id && r.network === 'tcp'));
   const parts = core.buildXrayOutboundParts(s);
