@@ -69,7 +69,7 @@ test('deploy link uses Default not Desc; install page zero-input', () => {
   assert.match(html, /armin/); assert.match(html, /maman/);
 });
 
-test('1.2.55 lite UI hides non-VLESS protocols', () => {
+test('1.2.56 lite UI hides non-VLESS protocols', () => {
   const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.ok(app.includes("i.lite === 'railway'"));
   assert.ok(app.includes("lite ? (['vless'] as ConfigProtocol[]) : ALL_PROTOCOLS"));
@@ -77,7 +77,7 @@ test('1.2.55 lite UI hides non-VLESS protocols', () => {
   assert.ok(app.includes("lite ? [] : [['singbox-router'"));
 });
 
-test('1.2.55 lite copy has no AnyTLS/sing-box mentions', () => {
+test('1.2.56 lite copy has no AnyTLS/sing-box mentions', () => {
   const i18n = fs.readFileSync(new URL('../src/lib/i18n.ts', import.meta.url), 'utf8');
   const liteLines = i18n.split('\n').filter((l) => /Lite:/.test(l));
   assert.ok(liteLines.length >= 20);
@@ -85,4 +85,18 @@ test('1.2.55 lite copy has no AnyTLS/sing-box mentions', () => {
   const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   for (const k of ['copyDirectLinkLite','directAddHintLite','subTimeoutHintLite','subFormatsHintLite','appTipProStepsLite','appNekoBoxStepsLite','antiLeakNoteLite','tipClientStep1Lite','statCoreLite'])
     assert.ok(app.includes(k), k);
+});
+
+test('1.2.56 lite settings/create copy clean + cgroup RAM', () => {
+  const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes("deviceLimitHintLite"));
+  assert.ok(app.includes("{!lite && (<>{sectionTitle(<RefreshCw"));
+  assert.ok(app.includes("goSection('amneziawg')"));
+  assert.ok(app.includes("!lite && !editing && joinOptions.length"));
+  assert.ok(app.includes("lite ? <section"));
+  const i18n = fs.readFileSync(new URL('../src/lib/i18n.ts', import.meta.url), 'utf8');
+  assert.ok(app.includes("{!lite && (<button"));
+  for (const l of i18n.split('\n').filter((x) => /Lite:/.test(x))) assert.doesNotMatch(l, /AnyTLS|sing-box|AmneziaWG|WireGuard|Hysteria|TUIC|ShadowTLS/i);
+  const server = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  assert.ok(server.includes('/sys/fs/cgroup/memory.max'));
 });

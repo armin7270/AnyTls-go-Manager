@@ -26,7 +26,7 @@ import {
 } from '../server/core.ts';
 
 test('1.2.29: plain wireguard is not a creatable protocol anywhere', () => {
-  assert.equal(PANEL_VERSION, '1.2.55');
+  assert.equal(PANEL_VERSION, '1.2.56');
   assert.equal((ALL_CONFIG_PROTOCOLS as string[]).includes('wireguard'), false);
   assert.equal((ALL_CONFIG_PROTOCOLS as string[]).includes('amneziawg'), true);
   const checked = validateConfigInput({

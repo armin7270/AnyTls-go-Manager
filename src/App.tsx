@@ -1613,6 +1613,7 @@ function ConfigFormModal({
   const [tuicUuid, setTuicUuid] = useState(editing?.tuicUuid ?? generateUuid());
   const [tuicCongestion, setTuicCongestion] = useState<TuicCongestion>(editing?.tuicCongestion ?? 'bbr');
   const [awgAddress, setAwgAddress] = useState(editing?.awgAddress ?? '');
+  useEffect(() => { if (lite && !editing) { setProtocol('vless'); setSni(DEFAULT_REALITY_SNI); setSniList([DEFAULT_REALITY_SNI]); if (!/^[0-9a-fA-F-]{36}$/.test(password)) setPassword(generateUuid()); } }, [lite]);
   const converting = Boolean(editing) && protocol !== (editing?.protocol ?? 'anytls');
   const [sharedJoinId, setSharedJoinId] = useState('');
   const [extraHostsText, setExtraHostsText] = useState((editing?.extraHosts ?? []).join('\n'));
@@ -1810,7 +1811,7 @@ function ConfigFormModal({
         {!editing && protocol === 'all' && inboundOptions.length > 0 && (
           <InboundMultiSelect inbounds={inboundOptions} selected={inboundIds} onChange={setInboundIds} />
         )}
-        {!editing && joinOptions.length > 0 && (
+        {!lite && !editing && joinOptions.length > 0 && (
           <Field label={t('sharedJoin')}>
             <select
               className="input"
@@ -1967,7 +1968,7 @@ function ConfigFormModal({
           </Field>
           <Field label={t('fieldDeviceLimit')}>
             <input className="input mono" dir="ltr" inputMode="numeric" value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} />
-            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('deviceLimitHint')}</span>
+            <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t(lite ? 'deviceLimitHintLite' : 'deviceLimitHint')}</span>
             {editing && (
               <span className={editing.overDeviceLimit ? 'badge badge-red' : 'badge'} title={t('deviceSeenIps')}>
                 <Smartphone size={12} className="inline ms-1" />
@@ -2024,7 +2025,7 @@ function ConfigFormModal({
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('externalSubsNote')}</span>
           </Field>
         </div>
-        <Field label={t('cfgOutbound')}>
+        {!lite && (<Field label={t('cfgOutbound')}>
           <select
             className="input"
             value={joinTarget ? joinTarget.outboundId || '' : outboundId}
@@ -2047,8 +2048,8 @@ function ConfigFormModal({
             ))}
           </select>
           <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('cfgOutboundHint')}</span>
-        </Field>
-        {!editing && outboundOptions.some((o) => o.type === 'tor' || o.type === 'psiphon') && (
+        </Field>)}
+        {!lite && !editing && outboundOptions.some((o) => o.type === 'tor' || o.type === 'psiphon') && (
           <Field label={t('locationRotation')}>
             <div className="flex flex-wrap gap-1.5">
               {outboundOptions.filter((o) => o.type === 'tor' || o.type === 'psiphon').map((o) => {
@@ -2070,7 +2071,7 @@ function ConfigFormModal({
             <span className="block text-xs leading-6 mt-1" style={{ color: 'var(--muted)' }}>{t('locationRotationHint')}</span>
           </Field>
         )}
-        {protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
+        {!lite && protocol !== 'amneziawg' && <InsecureField insecure={insecure} setInsecure={setInsecure} />}
 
         {serverError && (
           <p className="text-sm font-semibold" style={{ color: 'var(--error)' }} role="alert">
@@ -2102,7 +2103,7 @@ function BulkCreateModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { t, toast, lang } = useUi();
+  const { t, toast, lang, lite } = useUi();
   const [count, setCount] = useState('10');
   const [protocol, setProtocol] = useState<ConfigProtocol>('anytls');
   const [prefix, setPrefix] = useState('user');
@@ -2203,7 +2204,7 @@ function BulkCreateModal({
           <span className="text-sm font-semibold leading-7">
             {t('sharedBulk')}
             <span className="block text-xs font-normal" style={{ color: 'var(--muted)' }}>
-              {protocol === 'amneziawg' ? t('protocolAmneziawgNote') : t('sharedBulkNote')}{protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
+              {lite ? t('groupSubNoteLite') : protocol === 'amneziawg' ? t('protocolAmneziawgNote') : t('sharedBulkNote')}{!lite && protocol === 'anytls' ? ` ${t('sharedAnytlsNote')}` : ''}
             </span>
           </span>
         </label>
@@ -3391,7 +3392,7 @@ function SettingsModal({
   onSaved: () => Promise<void>;
   askConfirm: (state: ConfirmState) => void;
 }) {
-  const { t, toast, lang, copyText } = useUi();
+  const { t, toast, lang, copyText, lite } = useUi();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -3849,7 +3850,7 @@ function SettingsModal({
         />
       </div>
 
-      {sectionTitle(<RefreshCw size={18} />, t('secUpdate'))}
+      {!lite && (<>{sectionTitle(<RefreshCw size={18} />, t('secUpdate'))}
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="badge badge-blue">
           {t('panelVersion')}: <span className="mono" dir="ltr">{status?.panelVersion || update?.panelVersion || '—'}</span>
@@ -3935,6 +3936,7 @@ function SettingsModal({
         <span className="mono" dir="ltr">tip-ui</span>
       </p>
 
+      </>)}
       {sectionTitle(<Lock size={18} />, t('secHttps'))}
       <p className="text-sm leading-7" style={{ color: 'var(--muted)' }}>
         {t('httpsGuide')}
@@ -4399,9 +4401,9 @@ function InstallGuideModal({ onClose }: { onClose: () => void }) {
 /* Dashboard: stats, toolbar, config list                              */
 /* ------------------------------------------------------------------ */
 
-function coreBadge(status: ServerStatus, t: TFunction): { label: string; cls: string } {
+function coreBadge(status: ServerStatus, t: TFunction, lite = false): { label: string; cls: string } {
   const raw = (status.coreStatus || '').toLowerCase();
-  if (!status.anytlsInstalled || raw.includes('not-installed') || raw.includes('not_installed'))
+  if ((!lite && !status.anytlsInstalled) || raw.includes('not-installed') || raw.includes('not_installed'))
     return { label: t('coreNotInstalled'), cls: 'badge-red' };
   if (raw.includes('running')) return { label: t('coreRunning'), cls: 'badge-green' };
   if (raw.includes('partial')) return { label: t('corePartial'), cls: 'badge-amber' };
@@ -4458,7 +4460,7 @@ function StatsSection({
 }) {
   const { t, lang, lite } = useUi();
   const totalTraffic = configs.reduce((sum, c) => sum + (c.trafficUsedBytes || 0), 0);
-  const core = status ? coreBadge(status, t) : null;
+  const core = status ? coreBadge(status, t, lite) : null;
   const accounting = status?.trafficAccounting;
 
   return (
@@ -4540,12 +4542,12 @@ function StatsSection({
             <span className={`badge ${core.cls}`}>
               <span className="dot" />
               {core.label}
-              {status?.anytlsVersion ? (
+              {!lite && status?.anytlsVersion ? (
                 <span className="mono" dir="ltr">AnyTLS {status.anytlsVersion}</span>
               ) : null}
             </span>
           )}
-          {status?.hysteriaVersion && status.hysteriaVersion !== 'unknown' && (
+          {!lite && status?.hysteriaVersion && status.hysteriaVersion !== 'unknown' && (
             <span className="badge badge-blue">
               <span className="dot" />
               {t('hysteriaCore')}{' '}
@@ -8366,7 +8368,7 @@ function Dashboard({
   onReload: () => Promise<void>;
   onLogout: () => void;
 }) {
-  const { t, lang, toast, copyText } = useUi();
+  const { t, lang, toast, copyText, lite } = useUi();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | AnyTlsConfig['status']>('all');
   const [sort, setSort] = useState<SortKey>('newest');
@@ -8672,38 +8674,38 @@ function Dashboard({
           <InboundsSection onReload={onReload} />
         ) : navSection === 'logs' ? (
           <LiveLogsSection />
-        ) : navSection === 'tls' ? (
+        ) : navSection === 'tls' && !lite ? (
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
         ) : navSection === 'outbounds' ? (
-          <OutboundsSection />
-        ) : navSection === 'amneziawg' ? (
+          lite ? <section className="card p-4"><h2 className="section-title">{t('navLocations')}</h2><p className="stitch-empty">Direct · VLESS Reality</p></section> : <OutboundsSection />
+        ) : navSection === 'amneziawg' && !lite ? (
           <AmneziaWgSection onChanged={onReload} />
-        ) : navSection === 'routing' ? (
+        ) : navSection === 'routing' && !lite ? (
           <RoutingExtrasSection />
-        ) : navSection === 'template' ? (
+        ) : navSection === 'template' && !lite ? (
           <TemplateSection />
-        ) : navSection === 'botpwa' ? (
+        ) : navSection === 'botpwa' && !lite ? (
           <BotPwaSection />
-        ) : navSection === 'nodes' ? (
+        ) : navSection === 'nodes' && !lite ? (
           <NodesSection />
-        ) : navSection === 'plans' ? (
+        ) : navSection === 'plans' && !lite ? (
           <PlansSection configs={configs} onReload={onReload} askConfirm={setConfirm} />
-        ) : navSection === 'settings' ? (
+        ) : navSection === 'settings' || (lite && ['tls','routing','template','botpwa','nodes','amneziawg','plans'].includes(navSection)) ? (
           <section className="flex flex-col gap-4">
             <SectionHead title={t('settings')} sub={t('settingsHubSub')} />
             <div className="settings-hub">
               <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'settings' })}><Settings size={20} /><span>{t('settings')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('tls')}><ShieldCheck size={20} /><span>{t('navTls')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('routing')}><Scale size={20} /><span>{t('navRouting')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('template')}><ClipboardList size={20} /><span>{t('navTemplate')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('botpwa')}><Send size={20} /><span>{t('navBotPwa')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('nodes')}><Server size={20} /><span>{t('navNodes')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('amneziawg')}><KernelIcon /><span>{t('navAmneziawg')}</span></button>
-              <button type="button" className="card hub-item" onClick={() => goSection('plans')}><ClipboardList size={20} /><span>{t('navPlans')}</span></button>
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('tls')}><ShieldCheck size={20} /><span>{t('navTls')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('routing')}><Scale size={20} /><span>{t('navRouting')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('template')}><ClipboardList size={20} /><span>{t('navTemplate')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('botpwa')}><Send size={20} /><span>{t('navBotPwa')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('nodes')}><Server size={20} /><span>{t('navNodes')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('amneziawg')}><KernelIcon /><span>{t('navAmneziawg')}</span></button>)}
+              {!lite && (<button type="button" className="card hub-item" onClick={() => goSection('plans')}><ClipboardList size={20} /><span>{t('navPlans')}</span></button>)}
               <button type="button" className="card hub-item" onClick={() => goSection('logs')}><ScrollText size={20} /><span>{t('navLogs')}</span></button>
               <button type="button" className="card hub-item" onClick={() => goSection('logs')}><ShieldCheck size={20} /><span>{t('diagnosticTitle')}</span></button>
               <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'create' })}><Plus size={20} /><span>{t('newConfig')}</span></button>
-              {!isStandalone && <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'install' })}><Download size={20} /><span>{t('installGuide')}</span></button>}
+              {!lite && !isStandalone && <button type="button" className="card hub-item" onClick={() => setModal({ kind: 'install' })}><Download size={20} /><span>{t('installGuide')}</span></button>}
               <button type="button" className="card hub-item" onClick={onLogout}><LogOut size={20} /><span>{t('logout')}</span></button>
             </div>
           </section>

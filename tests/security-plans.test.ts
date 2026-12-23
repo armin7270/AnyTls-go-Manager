@@ -55,7 +55,7 @@ function cfg(p: Partial<StoredConfig>): StoredConfig {
 const RFC_SECRET = base32Encode(Buffer.from('12345678901234567890', 'ascii'));
 
 test('1.2.15 version', () => {
-  assert.equal(PANEL_VERSION, '1.2.55');
+  assert.equal(PANEL_VERSION, '1.2.56');
 });
 
 test('TOTP matches RFC 6238 known vectors (SHA-1, 8 and 6 digits)', () => {

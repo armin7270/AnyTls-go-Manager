@@ -469,7 +469,7 @@ function randomPassword(length = 16): string {
 }
 
 
-/** 1.2.55 zero-input Railway: auto-create armin+maman once on shared lite inbound. */
+/** 1.2.56 zero-input Railway: auto-create armin+maman once on shared lite inbound. */
 function seedLiteAutoUsers(data: AppData): boolean {
   if (!LITE_RAILWAY) return false;
   const d: any = data as any;
@@ -10195,10 +10195,17 @@ async function startServer() {
   api.get('/server/status', requireAuth, async (_req: Request, res: Response) => {
     const { cpuUsage, cpuReady } = sampleCpuUsage();
     const { netRxBps, netTxBps } = sampleNetRates();
-    const totalMem = os.totalmem();
+    let totalMem = os.totalmem();
+    let cgroupUsedMem: number | null = null;
+    try {
+      const maxRaw = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim();
+      const curRaw = fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim();
+      const max = Number(maxRaw); const cur = Number(curRaw);
+      if (Number.isFinite(max) && max > 0 && max < totalMem && Number.isFinite(cur) && cur >= 0) { totalMem = max; cgroupUsedMem = Math.min(cur, max); }
+    } catch { /* host memory */ }
     // MemAvailable, not total-freemem: page cache is reclaimable and
     // counting it as used made a healthy 1GB box look 90% full.
-    const usedMem = totalMem - memAvailableMB() * 1024 * 1024;
+    const usedMem = cgroupUsedMem ?? Math.max(0, totalMem - memAvailableMB() * 1024 * 1024);
 
     let diskUsedGB: number | null = null;
     let diskTotalGB: number | null = null;
