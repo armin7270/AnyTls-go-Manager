@@ -26,7 +26,6 @@ COPY --from=xray /opt/xray /opt/xray
 COPY dist ./dist
 COPY package.json ./package.json
 RUN mkdir -p /data
-VOLUME ["/data"]
 # Railway injects PORT for the panel HTTPS domain. The single TCP proxy
 # must target TIPUI_LITE_PORT (8443); its external domain/port arrive as
 # RAILWAY_TCP_PROXY_DOMAIN / RAILWAY_TCP_PROXY_PORT for subscriptions.
