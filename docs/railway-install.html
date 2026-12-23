@@ -24,7 +24,7 @@ small{color:#5a718f;line-height:1.9}
 <section class="card">
 <h2>نصب خودکار</h2>
 <p id="status">دکمه نصب، ریپوی GitHub همین پنل را مستقیم در Railway باز می‌کند.</p>
-<a id="deploy" class="deploy" href="https://railway.com/new/template?template=https%3A%2F%2Fgithub.com%2Farmin7270%2FAnyTls-go-Manager&envs=TIPUI_LITE,DATA_DIR,PANEL_BIND&TIPUI_LITEDesc=railway&DATA_DIRDesc=/data&PANEL_BINDDesc=0.0.0.0">Deploy on Railway — نصب روی Railway</a>
+<a id="deploy" class="deploy" href="https://railway.com/new/template?template=https%3A%2F%2Fgithub.com%2Farmin7270%2FAnyTls-go-Manager&envs=TIPUI_LITE,DATA_DIR,PANEL_BIND&TIPUI_LITEDefault=railway&DATA_DIRDefault=/data&PANEL_BINDDefault=0.0.0.0">Deploy on Railway — نصب روی Railway</a>
 <p><small>اگر دکمه کار نکرد: در Railway ‏New Project ← Deploy from GitHub repo و ریپوی <code>armin7270/AnyTls-go-Manager</code> را انتخاب کن.</small></p>
 </section>
 
@@ -32,11 +32,11 @@ small{color:#5a718f;line-height:1.9}
 <li>در Railway پلن <b>Hobby</b> را فعال کن؛ پلن رایگان بعد از بی‌ترافیکی می‌خوابد.</li>
 <li>روی دکمه نصب بزن؛ یا در Railway ‏New Project ← Deploy from GitHub repo و ریپوی <code>armin7270/AnyTls-go-Manager</code> را Deploy کن.</li>
 <li>برای سرویس، Volume با مسیر <code>/data</code> بساز تا کاربران و تنظیمات بعد از ری‌استارت بمانند.</li>
-<li>متغیرها را بررسی کن: <code>TIPUI_LITE=railway</code> ، <code>DATA_DIR=/data</code> ، <code>PANEL_BIND=0.0.0.0</code>. متغیر <code>PORT</code> را Railway خودش می‌دهد؛ دستی تغییرش نده.</li>
+<li>هیچ متغیری لازم نیست وارد کنی؛ همه پیش‌فرض‌اند (<code>TIPUI_LITE=railway</code> ، <code>DATA_DIR=/data</code> ، <code>PANEL_BIND=0.0.0.0</code> و <code>PORT</code> را Railway خودش می‌دهد).</li>
 <li>برای پنل، Generate Domain بزن تا نشانی HTTPS بگیری.</li>
 <li>فقط یک TCP Proxy برای پورت داخلی <code>8443</code> اینباند Xray بساز؛ Railway دامنه و پورت عمومی تصادفی می‌دهد و اشتراک باید همان‌ها را نشان دهد.</li>
-<li>با رمز اولیه‌ای که در لاگ Railway چاپ می‌شود وارد شو و همان لحظه رمزش را عوض کن.</li>
-<li>دو کاربر جدا برای خودت و مامان بساز؛ هر دو روی همان اینباند مشترک VLESS Reality، با شناسه جدا.</li>
+<li>نام کاربری ادمین <code>armin</code> است؛ رمز امن اولیه فقط یک بار در لاگ Railway چاپ می‌شود، با همان وارد شو و همان لحظه رمزش را عوض کن.</li>
+<li>کاربرهای <code>armin</code> و <code>maman</code> خودکار ساخته می‌شوند؛ هر دو روی همان اینباند مشترک VLESS Reality، با شناسه جدا. لازم نیست کاربری بسازی.</li>
 <li>اشتراک هر کاربر را در TipPro تازه کن و با یک سایت واقعی تست بگیر.</li>
 </ol></section>
 

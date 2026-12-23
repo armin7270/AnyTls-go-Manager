@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.52';
+export const PANEL_VERSION = '1.2.53';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -4363,6 +4363,13 @@ export function railwayProxyAddress(
   if (!host || !/^[A-Za-z0-9._-]+$/.test(host)) return null;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };
+}
+export const RAILWAY_LITE_AUTO_USERS = ['armin', 'maman'] as const;
+/** Zero-input lite: which auto users still need creating (marker gates re-creation). */
+export function liteAutoUsersToCreate(existingRemarks: string[], markerDone: boolean): string[] {
+  if (markerDone) return [];
+  const have = new Set(existingRemarks.map((r) => String(r || '').trim().toLowerCase()));
+  return RAILWAY_LITE_AUTO_USERS.filter((u) => !have.has(u));
 }
 export function isLiteAllowedProtocol(p: unknown): boolean {
   return normalizeProtocol(p) === RAILWAY_LITE_PROTOCOL;

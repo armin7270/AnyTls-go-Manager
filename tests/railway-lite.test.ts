@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   isRailwayLite, railwayLitePort, railwayProxyAddress, isLiteAllowedProtocol,
-  liteDefaultInboundTemplates, applyLiteLinkAddress, generateVlessRealityLink,
+  liteDefaultInboundTemplates, applyLiteLinkAddress, generateVlessRealityLink, liteAutoUsersToCreate,
 } from '../server/core';
 
 test('lite env detection and port', () => {
@@ -55,4 +55,16 @@ test('Dockerfile/railway.json: Xray-only, SHA pinned, /data, healthcheck', () =>
   const railway = JSON.parse(fs.readFileSync(new URL('../railway.json', import.meta.url), 'utf8'));
   assert.equal(railway.build.builder, 'DOCKERFILE');
   assert.equal(railway.deploy.healthcheckPath, '/api/system-info');
+});
+
+test('zero-input auto users armin+maman once, marker prevents recreation', () => {
+  assert.deepEqual(liteAutoUsersToCreate([], false), ['armin', 'maman']);
+  assert.deepEqual(liteAutoUsersToCreate(['armin'], false), ['maman']);
+  assert.deepEqual(liteAutoUsersToCreate([], true), []);
+});
+test('deploy link uses Default not Desc; install page zero-input', () => {
+  const html = fs.readFileSync(new URL('../docs/railway-install.html', import.meta.url), 'utf8');
+  assert.match(html, /TIPUI_LITEDefault=railway&DATA_DIRDefault=\/data&PANEL_BINDDefault=0\.0\.0\.0/);
+  assert.doesNotMatch(html, /Desc=/);
+  assert.match(html, /armin/); assert.match(html, /maman/);
 });

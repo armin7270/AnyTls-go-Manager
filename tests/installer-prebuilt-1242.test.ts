@@ -7,7 +7,7 @@ import { PANEL_VERSION } from '../server/core';
 const root = path.resolve(import.meta.dirname, '..');
 const read = (f: string) => fs.readFileSync(path.join(root, f), 'utf8');
 
-test('version is 1.2.43', () => assert.equal(PANEL_VERSION, '1.2.52'));
+test('version is 1.2.43', () => assert.equal(PANEL_VERSION, '1.2.53'));
 
 test('installer never runs npm/build on server', () => {
   const sh = read('install.sh');

@@ -34,6 +34,7 @@ import {
   railwayProxyAddress,
   isLiteAllowedProtocol,
   liteDefaultInboundTemplates,
+  liteAutoUsersToCreate,
   applyLiteLinkAddress,
   AppData,
   StoredConfig,
@@ -467,8 +468,51 @@ function randomPassword(length = 16): string {
   return out;
 }
 
+
+/** 1.2.53 zero-input Railway: auto-create armin+maman once on shared lite inbound. */
+function seedLiteAutoUsers(data: AppData): boolean {
+  if (!LITE_RAILWAY) return false;
+  const d: any = data as any;
+  if (!Array.isArray(d.migrations)) d.migrations = [];
+  const marker = '1.2.53-lite-auto-users';
+  const toCreate = liteAutoUsersToCreate(
+    (d.configs as StoredConfig[]).map((c) => c.remark),
+    d.migrations.includes(marker),
+  );
+  if (d.migrations.includes(marker)) return false;
+  d.migrations.push(marker);
+  if (!toCreate.length) return true;
+  const tpl = normalizeStoredInbounds(d.inbounds).find((i: any) => isLiteAllowedProtocol(i.protocol));
+  let primary: StoredConfig | undefined = (d.configs as StoredConfig[]).find((c) => isLiteAllowedProtocol(c.protocol));
+  for (const name of toCreate) {
+    const validated = validateConfigInput({
+      remark: name, protocol: 'vless', port: primary ? primary.port : LITE_PORT,
+      password: crypto.randomUUID(), sni: primary?.sni || tpl?.sni || DEFAULT_REALITY_SNI,
+      sniList: [primary?.sni || tpl?.sni || DEFAULT_REALITY_SNI],
+      trafficLimitGB: 0, expireDays: 0, notes: '', tags: [], insecure: true,
+      outboundId: DIRECT_OUTBOUND_ID,
+    });
+    if (!validated.ok) continue;
+    const cfg = createStoredConfig(validated, 'grp-' + crypto.randomBytes(6).toString('hex'));
+    if (tpl) cfg.inboundTemplateId = tpl.id;
+    if (primary) {
+      const joinId = primary.inboundId || primary.id;
+      primary.inboundId = joinId;
+      cfg.inboundId = joinId;
+      cfg.inboundUsername = inboundUsernameOf(cfg);
+      copyInboundServerSettings(primary, cfg);
+    } else {
+      primary = cfg;
+    }
+    d.configs.unshift(cfg);
+  }
+  addAudit(data, 'panel.lite-auto-users', `Railway lite auto users created: ${toCreate.join(', ')}`);
+  console.log(`[Panel] Railway lite: auto users ready (${toCreate.join(', ')}) on shared VLESS Reality port ${LITE_PORT}.`);
+  return true;
+}
+
 function freshData(): AppData {
-  const username = (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin';
+  const username = (process.env.ADMIN_USERNAME || (LITE_RAILWAY ? 'armin' : 'admin')).trim() || (LITE_RAILWAY ? 'armin' : 'admin');
   const envPassword = process.env.ADMIN_PASSWORD;
   let password: string;
   if (envPassword) {
@@ -487,7 +531,7 @@ function freshData(): AppData {
   }
   const hashed = hashPasswordScrypt(password);
   const envPort = Number(process.env.PORT);
-  return {
+  const data: AppData = {
     admin: {
       username,
       passwordHash: hashed.passwordHash,
@@ -514,6 +558,8 @@ function freshData(): AppData {
     auditLog: [{ t: new Date().toISOString(), action: 'panel.first-run', detail: 'Initial data created' }],
     migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds', '1.2.36-sanaei', '1.2.47-default-inbounds'],
   };
+  seedLiteAutoUsers(data);
+  return data;
 }
 
 /** Fills defaults for data written by older versions. Returns true if changed. */
@@ -1005,6 +1051,7 @@ function normalizeData(data: AppData): boolean {
         () => 'inb-' + crypto.randomBytes(6).toString('hex'), LITE_PORT);
       changed = true;
     }
+    if (seedLiteAutoUsers(data)) changed = true;
   }
   // 1.2.36 Sanaei superset: settings default off/empty; existing
   // users, subscriptions, credentials, ports and counters untouched.
@@ -7011,7 +7058,7 @@ async function startServer() {
       if (!body.sharedInboundId) {
         const existing = appData.configs.find((c) => isLiteAllowedProtocol(c.protocol));
         if (existing) body.sharedInboundId = existing.id;
-        else { body.port = LITE_PORT; if (!body.sni) { body.sni = defaultSniFor('vless'); body.sniList = [body.sni]; } }
+        else { body.port = LITE_PORT; if (!body.sni) { body.sni = DEFAULT_REALITY_SNI; body.sniList = [body.sni]; } }
       }
     }
     // Inbounds dropdown (1.2.35): user = memberships of selected inbounds.
