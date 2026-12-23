@@ -99,6 +99,9 @@ import {
   subscriptionSummary,
   subscriptionGroupSummary,
   markTrafficUse,
+  isRealTrafficDelta,
+  parseNftCounterRuleLine,
+  nftCounterRuleArgs,
   applyTrafficResetIfDue,
   isRecentlyOnline,
   protocolTrafficStats,
@@ -3713,12 +3716,34 @@ async function nftExec(args: string[]): Promise<string> {
 // 44-config profile meant ~14k nft execs. Caches are invalidated on
 // teardown, on counter-read failure, and updated on add/remove.
 let nftSetupCacheAt = 0;
+let nftLoopbackRepairDone = false;
 let nftCounterKeysCache: { at: number; keys: Set<string> } | null = null;
 const nftHopCache = new Set<number>(); // 1.2.43: no chain list per sync
 function invalidateNftCaches(): void {
   nftSetupCacheAt = 0;
   nftCounterKeysCache = null;
   nftHopCache.clear();
+}
+
+/**
+ * 1.2.51: old per-config counter rules matched every packet on the
+ * port, including the panel's loopback health probe, so probe bytes
+ * were counted as user traffic on all configs. Swap each such rule
+ * for an iifname/oifname != "lo" version; the named counter (and its
+ * accumulated bytes) is preserved, only the rule is replaced.
+ */
+async function repairNftCounterRulesExcludeLoopback(): Promise<void> {
+  for (const chain of ['input', 'output'] as const) {
+    const out = await nftExec(['-a', 'list', 'chain', 'inet', 'anytls_panel', chain]).catch(() => '');
+    if (!out) continue;
+    for (const line of out.split('\n')) {
+      const rule = parseNftCounterRuleLine(line, chain);
+      if (!rule || rule.excludesLoopback) continue;
+      await nftExec(['delete', 'rule', 'inet', 'anytls_panel', chain, 'handle', String(rule.handle)])
+        .then(() => nftExec(nftCounterRuleArgs(chain, rule.l4, rule.port, rule.counter)))
+        .catch(() => {});
+    }
+  }
 }
 
 async function ensureNftSetup(): Promise<boolean> {
@@ -3761,6 +3786,14 @@ async function ensureNftSetup(): Promise<boolean> {
     trafficState.error = null;
     trafficState.loggedError = '';
     nftSetupCacheAt = Date.now();
+    // 1.2.51: replace pre-existing counter rules that also counted
+    // the panel's own loopback health probe. Best effort and once
+    // per process; the sync delta threshold protects online/usage
+    // even if this repair cannot run.
+    if (!nftLoopbackRepairDone) {
+      nftLoopbackRepairDone = true;
+      await repairNftCounterRulesExcludeLoopback().catch(() => {});
+    }
     return true;
   } catch (err: any) {
     const detail = String(err.stderr || err.message || 'unknown error').trim().split('\n')[0];
@@ -3820,17 +3853,13 @@ async function nftAddConfigRules(port: number, protocol: ConfigProtocol = 'anytl
     if (!existing.has(`${protocol}:${port}`)) {
       await nftExec(['add', 'counter', 'inet', 'anytls_panel', `${prefix}_in_${port}`]);
       await nftExec(['add', 'counter', 'inet', 'anytls_panel', `${prefix}_out_${port}`]);
-      await nftExec([
-        'add', 'rule', 'inet', 'anytls_panel', 'input',
-        l4, 'dport', String(port), 'counter', 'name', `${prefix}_in_${port}`,
-      ]);
-      await nftExec([
-        'add', 'rule', 'inet', 'anytls_panel', 'output',
-        l4, 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`,
-      ]);
+      // 1.2.51: exclude loopback so the panel's own health probe
+      // never counts as user traffic.
+      await nftExec(nftCounterRuleArgs('input', l4 as 'tcp' | 'udp', port, `${prefix}_in_${port}`));
+      await nftExec(nftCounterRuleArgs('output', l4 as 'tcp' | 'udp', port, `${prefix}_out_${port}`));
       if (protocol === 'ss2022') {
-        await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'input', 'udp', 'dport', String(port), 'counter', 'name', `${prefix}_in_${port}`]);
-        await nftExec(['add', 'rule', 'inet', 'anytls_panel', 'output', 'udp', 'sport', String(port), 'counter', 'name', `${prefix}_out_${port}`]);
+        await nftExec(nftCounterRuleArgs('input', 'udp', port, `${prefix}_in_${port}`));
+        await nftExec(nftCounterRuleArgs('output', 'udp', port, `${prefix}_out_${port}`));
       }
       existing.add(`${protocol}:${port}`);
     }
@@ -3939,7 +3968,10 @@ async function syncTrafficCounters(): Promise<void> {
     const current = counters[`${normalizeProtocol(primary.protocol)}:${primary.port}`];
     if (current === undefined) continue;
     const delta = counterDelta(current, primary.lastCounterBytes);
-    if (delta > 0) {
+    // 1.2.51: probe/scan-sized deltas advance the baseline below
+    // but are not user traffic: no usage, no history (traffic1h),
+    // no online/first-use mark.
+    if (isRealTrafficDelta(delta)) {
       if (sharedInbound(primary)) {
         // Honest shared counting (1.2.4): nftables sees the shared
         // port only. The delta lands on the inbound total; per-user
@@ -10345,7 +10377,7 @@ async function startServer() {
           rxBytes: peerGet(c, kind, 'LastRxBytes') ?? null,
           txBytes: peerGet(c, kind, 'LastTxBytes') ?? null,
         }));
-    // 1.2.50: own-probe EOF/reset noise is not a diagnostic error.
+    // 1.2.50/1.2.51: own-probe EOF/reset/kex noise is not a diagnostic error.
     const recentErrors = diagnosticErrorEntries(liveLogs, 20).map(
       (e) => `[${e.t}] [${e.level}] [${e.sourceLabel}] ${e.message}`,
     );

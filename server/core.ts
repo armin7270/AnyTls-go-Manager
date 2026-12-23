@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.50';
+export const PANEL_VERSION = '1.2.51';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -6388,6 +6388,22 @@ export function daysRemaining(expireAt: string | null | undefined, now: Date = n
   return days === 0 ? 0 : days;
 }
 
+/**
+ * 1.2.51: one health-probe round (panel TCP-connects to every config
+ * port from loopback and drops) moves each nft counter by only a few
+ * hundred bytes (328–1150B seen on Armin's server, SSH banner the
+ * largest), and an external port scan is the same order. Counting
+ * that as user traffic marked every profile "online" and filled
+ * traffic1h on all 180 configs. A sync delta at or below this size
+ * is probe/scan noise: the counter baseline still advances, but it
+ * does not add usage, history (traffic1h) or online/first-use marks.
+ * Real browsing in one 60s sync interval is far above this.
+ */
+export const PROBE_TRAFFIC_MAX_DELTA_BYTES = 4096;
+export function isRealTrafficDelta(deltaBytes: number): boolean {
+  return Number.isFinite(deltaBytes) && deltaBytes > PROBE_TRAFFIC_MAX_DELTA_BYTES;
+}
+
 /** First real traffic starts a first-use expiry clock (1.2.3). */
 export function markTrafficUse(cfg: StoredConfig, deltaBytes: number, now: Date = new Date()): boolean {
   if (!(deltaBytes > 0)) return false;
@@ -8991,6 +9007,54 @@ export function counterDelta(current: number, last: number | null | undefined): 
   return current;
 }
 
+export interface NftCounterRule {
+  handle: number;
+  chain: 'input' | 'output';
+  l4: 'tcp' | 'udp';
+  port: number;
+  counter: string;
+  /** Rule already excludes loopback (iifname/oifname != "lo"). */
+  excludesLoopback: boolean;
+}
+
+/**
+ * 1.2.51: parse one line of `nft -a list chain inet anytls_panel
+ * input|output` that is one of our per-config counter rules, so old
+ * rules (which also counted the panel's own loopback health probe)
+ * can be replaced with loopback-excluding ones. Anything else
+ * (hop redirects, foreign rules) returns null and is never touched.
+ */
+export function parseNftCounterRuleLine(line: string, chain: 'input' | 'output'): NftCounterRule | null {
+  const m = new RegExp(
+    '\\b(tcp|udp)\\s+' + (chain === 'input' ? 'dport' : 'sport') +
+    '\\s+(\\d{1,5})\\s+counter\\s+name\\s+"?((?:anytls|hy2|ssh|vless|vws|vgrpc|vmess|trojan|ss2022|tuic|stls)_' +
+    (chain === 'input' ? 'in' : 'out') + '_\\d{1,5})"?\\s+# handle (\\d+)',
+  ).exec(String(line ?? ''));
+  if (!m) return null;
+  const port = Number(m[2]);
+  if (!port || port > 65535 || !m[3].endsWith(`_${port}`)) return null;
+  return {
+    handle: Number(m[4]),
+    chain,
+    l4: m[1] as 'tcp' | 'udp',
+    port,
+    counter: m[3],
+    excludesLoopback: new RegExp((chain === 'input' ? 'iifname' : 'oifname') + '\\s*!=\\s*"?lo"?').test(line),
+  };
+}
+
+/** nft argv (after the binary) for a loopback-excluding counter rule. */
+export function nftCounterRuleArgs(
+  chain: 'input' | 'output', l4: 'tcp' | 'udp', port: number, counter: string,
+): string[] {
+  return [
+    'add', 'rule', 'inet', 'anytls_panel', chain,
+    chain === 'input' ? 'iifname' : 'oifname', '!=', 'lo',
+    l4, chain === 'input' ? 'dport' : 'sport', String(port),
+    'counter', 'name', counter,
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // Backup validation / normalization
 // ---------------------------------------------------------------------------
@@ -9518,9 +9582,27 @@ export const MAX_LOG_MESSAGE_CHARS = 2000;
  * "last error" / stuck point or crowd recent errors. Real failures
  * that merely mention loopback (bind errors, listen failures) are
  * NOT filtered — only connection-teardown wording from loopback.
+ * 1.2.51: sshd kex/banner pre-auth teardown has no peer address in
+ * the line, so that exact wording is filtered without loopback too;
+ * real external errors (Trojan TLS handshake from a public IP,
+ * ShadowTLS auth failure, SSH Failed password) still show.
  */
 export function isProbeNoiseLog(message: string): boolean {
   const m = String(message ?? '');
+  // 1.2.51: sshd pre-auth teardown lines carry NO peer address at all
+  // (Armin's 1.2.50 diagnostic: `kex_exchange_identification: read:
+  // Connection reset by peer` for every SSH config at diagnostic time,
+  // because the panel probe connects and drops before the banner).
+  // These wordings only ever mean "peer hung up before auth" — a real
+  // SSH failure says Failed password / Invalid user / maximum
+  // authentication attempts, which stay visible.
+  if (/kex_exchange_identification/i.test(m) &&
+      /(reset|closed|eof|broken pipe|connection aborted)/i.test(m)) return true;
+  if (/banner exchange/i.test(m) &&
+      /(reset|closed|eof|broken pipe|connection aborted)/i.test(m)) return true;
+  if (/did not receive identification string/i.test(m)) return true;
+  if (/connection (closed|reset) by .*\[preauth\]/i.test(m) &&
+      /(127\.0\.0\.1|\[::1\]|::1\b|localhost)/i.test(m)) return true;
   if (!/(127\.0\.0\.1|\[::1\]|::1\b|localhost)/i.test(m)) return false;
   return /(\beof\b|connection reset|reset by peer|broken pipe|connection closed|closed by peer|handshake (error|failure|failed|timeout)|tls.*(eof|reset|closed)|ssh.*(reset|closed|disconnect)|read tcp|write tcp|connection aborted|forcibly closed)/i.test(m);
 }
