@@ -13,6 +13,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import { spawn, ChildProcess } from 'child_process';
+import zlib from 'zlib';
 
 import {
   OutboundDef,
@@ -48,6 +49,7 @@ interface SidecarState {
   restartTimer?: NodeJS.Timeout;
   checkTimer?: NodeJS.Timeout;
   checking: boolean;
+  seeding?: boolean;
   stopping: boolean;
   transient: boolean;
   bootstrapPercent: number | null;
@@ -231,7 +233,7 @@ export class LocationSidecars {
       if (!st) {
         st = {
           def, signature: sig, status: { state: 'down' }, logs: [],
-          attempts: 0, checking: false, stopping: false, transient: false, nextRestartAt: 0,
+          attempts: 0, checking: false, seeding: false, stopping: false, transient: false, nextRestartAt: 0,
           bootstrapPercent: null, connectedRegion: null, availableRegions: [],
           probeFailures: 0, lastNotice: '', candidateCount: null,
         };
@@ -325,6 +327,34 @@ export class LocationSidecars {
     st.connectedRegion = null;
   }
 
+
+  /** 1.2.57: Psiphon core's own remote-list fetch fails on some
+   * egresses (Railway: TLS handshake error, zero candidates), so the
+   * panel downloads the signed list itself, extracts the embedded
+   * server entries and passes them via -serverList. Cached 6h. */
+  private async seedPsiphonServerList(dir: string): Promise<string | null> {
+    const file = path.join(dir, 'server-list.txt');
+    try {
+      const st = fs.statSync(file);
+      if (Date.now() - st.mtimeMs < 6 * 3600e3 && st.size > 10000) return file;
+    } catch { /* download below */ }
+    try {
+      const res = await fetch('https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed', {
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const parsed = JSON.parse(zlib.inflateSync(buf).toString('utf8')) as { data?: string };
+      if (!parsed.data || parsed.data.length < 10000) throw new Error('empty server list');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, parsed.data, { mode: 0o600 });
+      return file;
+    } catch {
+      try { if (fs.statSync(file).size > 10000) return file; } catch { /* none */ }
+      return null;
+    }
+  }
+
   private start(st: SidecarState): void {
     const def = st.def;
     const settings = this.settings as OutboundSettings;
@@ -412,6 +442,18 @@ export class LocationSidecars {
         fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
         try { fs.chmodSync(cfgPath, 0o600); } catch { /* best effort */ }
         args = ['-config', cfgPath];
+        const listFile = path.join(dir, 'server-list.txt');
+        let listFresh = false;
+        try { const ls = fs.statSync(listFile); listFresh = Date.now() - ls.mtimeMs < 6 * 3600e3 && ls.size > 10000; } catch { /* seed */ }
+        if (listFresh) args.push('-serverList', listFile);
+        else if (!st.seeding) {
+          st.seeding = true;
+          void this.seedPsiphonServerList(dir).then((f) => {
+            st.seeding = false;
+            if (f && st.child) { this.stop(st, 'server list seeded'); setTimeout(() => { if (!st.child) this.start(st); }, 700).unref?.(); }
+          });
+          try { if (fs.statSync(listFile).size > 10000) args.push('-serverList', listFile); } catch { /* first boot */ }
+        }
       }
       st.stopping = false;
       st.bootstrapPercent = def.type === 'tor' ? 0 : null;
