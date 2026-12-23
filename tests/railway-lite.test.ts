@@ -69,10 +69,20 @@ test('deploy link uses Default not Desc; install page zero-input', () => {
   assert.match(html, /armin/); assert.match(html, /maman/);
 });
 
-test('1.2.54 lite UI hides non-VLESS protocols', () => {
+test('1.2.55 lite UI hides non-VLESS protocols', () => {
   const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.ok(app.includes("i.lite === 'railway'"));
   assert.ok(app.includes("lite ? (['vless'] as ConfigProtocol[]) : ALL_PROTOCOLS"));
   assert.ok(app.includes("!lite && profile.missingProtocols.length > 0"));
   assert.ok(app.includes("lite ? [] : [['singbox-router'"));
+});
+
+test('1.2.55 lite copy has no AnyTLS/sing-box mentions', () => {
+  const i18n = fs.readFileSync(new URL('../src/lib/i18n.ts', import.meta.url), 'utf8');
+  const liteLines = i18n.split('\n').filter((l) => /Lite:/.test(l));
+  assert.ok(liteLines.length >= 20);
+  for (const l of liteLines) assert.doesNotMatch(l, /AnyTLS|sing-box|AmneziaWG|WireGuard/i);
+  const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  for (const k of ['copyDirectLinkLite','directAddHintLite','subTimeoutHintLite','subFormatsHintLite','appTipProStepsLite','appNekoBoxStepsLite','antiLeakNoteLite','tipClientStep1Lite','statCoreLite'])
+    assert.ok(app.includes(k), k);
 });

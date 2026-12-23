@@ -1569,7 +1569,7 @@ function ConfigFormModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { t, toast, lang } = useUi();
+  const { t, toast, lang, lite } = useUi();
   const [remark, setRemark] = useState(editing?.remark ?? '');
   const [protocol, setProtocol] = useState<ConfigProtocol | 'all'>(editing?.protocol ?? 'anytls');
   const [port, setPort] = useState(String(editing?.port ?? suggestFreePort(configs)));
@@ -1868,7 +1868,7 @@ function ConfigFormModal({
         )}
         {!editing && remark.trim() && configs.some((c) => c.remark.trim().toLowerCase() === remark.trim().toLowerCase()) && (
           <p className="text-sm font-semibold" style={{ color: 'var(--accent)' }}>
-            {t('groupSubNote')}
+            {t(lite ? 'groupSubNoteLite' : 'groupSubNote')}
           </p>
         )}
         <div className="grid sm:grid-cols-2 gap-4">
@@ -2549,7 +2549,7 @@ function QrShareModal({
         )}
         {config.groupId && (
           <p className="text-sm font-semibold w-full" style={{ color: 'var(--accent)' }}>
-            {t('groupSubNote')}
+            {t(lite ? 'groupSubNoteLite' : 'groupSubNote')}
           </p>
         )}
         <AntiLeakGuide />
@@ -2571,14 +2571,14 @@ function QrShareModal({
             {t('addToTipPro')}
           </a>
           <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
-            {t('directAddHint')}
+            {t(lite ? 'directAddHintLite' : 'directAddHint')}
           </p>
           <button type="button" className="btn w-full mt-2" onClick={() => copyText(link)}>
             <Link2 size={16} />
-            {t('copyDirectLink')}
+            {t(lite ? 'copyDirectLinkLite' : 'copyDirectLink')}
           </button>
           <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
-            {t('subTimeoutHint')}
+            {t(lite ? 'subTimeoutHintLite' : 'subTimeoutHint')}
           </p>
         </div>
 
@@ -2612,7 +2612,7 @@ function QrShareModal({
             <Link2 size={15} />
             {t('subCopyRouterLink')}
           </button>
-          <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>{t('subFormatsHint')}</p>
+          <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--muted)' }}>{t(lite ? 'subFormatsHintLite' : 'subFormatsHint')}</p>
           {subscriptionFetchWarning(window.location.origin) && (
             <p className="text-xs mt-2 leading-relaxed font-semibold" style={{ color: 'var(--connecting)' }} role="alert">
               {t('subHttpsWarning')}
@@ -4456,7 +4456,7 @@ function StatsSection({
   configs: AnyTlsConfig[];
   binaryInstalled: boolean;
 }) {
-  const { t, lang } = useUi();
+  const { t, lang, lite } = useUi();
   const totalTraffic = configs.reduce((sum, c) => sum + (c.trafficUsedBytes || 0), 0);
   const core = status ? coreBadge(status, t) : null;
   const accounting = status?.trafficAccounting;
@@ -4534,7 +4534,7 @@ function StatsSection({
         )}
       </StatCard>
 
-      <StatCard icon={<Activity size={16} />} label={`${t('statCore')} · ${t('statAccounting')}`}>
+      <StatCard icon={<Activity size={16} />} label={`${t(lite ? 'statCoreLite' : 'statCore')} · ${t('statAccounting')}`}>
         <div className="flex flex-wrap gap-2">
           {core && (
             <span className={`badge ${core.cls}`}>
@@ -7202,15 +7202,15 @@ function LiveLogsSection() {
 }
 
 function AntiLeakGuide() {
-  const { t } = useUi();
-  const steps = ['tipClientStep1', 'tipClientStep2', 'tipClientStep3', 'tipClientStep4', 'tipClientStep5', 'tipClientStep6'] as const;
+  const { t, lite } = useUi();
+  const steps = [lite ? 'tipClientStep1Lite' : 'tipClientStep1', 'tipClientStep2', 'tipClientStep3', 'tipClientStep4', 'tipClientStep5', 'tipClientStep6'] as const;
   return (
     <div className="w-full rounded-xl p-3 text-start" style={{ background: 'var(--surface2)', border: '1px solid var(--border)' }}>
       <p className="font-bold text-sm flex items-center gap-2">
         <ShieldCheck size={16} style={{ color: 'var(--accent)' }} />
         {t('antiLeakTitle')}
       </p>
-      <p className="text-xs mt-1" style={{ color: 'var(--muted)', lineHeight: 1.8 }}>{t('antiLeakNote')}</p>
+      <p className="text-xs mt-1" style={{ color: 'var(--muted)', lineHeight: 1.8 }}>{t(lite ? 'antiLeakNoteLite' : 'antiLeakNote')}</p>
       <ol className="text-xs mt-2 flex flex-col gap-1.5" style={{ lineHeight: 1.8, paddingInlineStart: '1.1rem', listStyle: 'decimal' }}>
         {steps.map((key) => (
           <li key={key}>{t(key)}</li>
@@ -9350,7 +9350,7 @@ function SubPage({ token }: { token: string }) {
 
   const apps: Array<{
     name: string;
-    stepsKey: 'appTipProSteps' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appClashSteps';
+    stepsKey: 'appTipProSteps' | 'appTipProStepsLite' | 'appSingBoxSteps' | 'appNekoBoxSteps' | 'appNekoBoxStepsLite' | 'appClashSteps';
     download: string;
     copyLabel: string;
     onCopy: () => void;
@@ -9358,9 +9358,9 @@ function SubPage({ token }: { token: string }) {
     ? [
         {
           name: 'TipPro',
-          stepsKey: 'appTipProSteps',
+          stepsKey: lite ? 'appTipProStepsLite' : 'appTipProSteps',
           download: 'https://github.com/armin7270/TipClient/releases',
-          copyLabel: t('copyDirectLink'),
+          copyLabel: t(lite ? 'copyDirectLinkLite' : 'copyDirectLink'),
           onCopy: () => void copyText(info.link),
         },
         ...(lite ? [] : [{
@@ -9372,9 +9372,9 @@ function SubPage({ token }: { token: string }) {
         }]),
         {
           name: 'NekoBox',
-          stepsKey: 'appNekoBoxSteps',
+          stepsKey: lite ? 'appNekoBoxStepsLite' : 'appNekoBoxSteps',
           download: 'https://github.com/MatsuriDayo/NekoBoxForAndroid/releases',
-          copyLabel: t('copyDirectLink'),
+          copyLabel: t(lite ? 'copyDirectLinkLite' : 'copyDirectLink'),
           onCopy: () => void copyText(info.link),
         },
         {
@@ -9594,7 +9594,7 @@ function SubPage({ token }: { token: string }) {
                     </div>
                   ))}
                 </div>
-                <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>{t('groupSubNote')}</p>
+                <p className="text-xs mt-2" style={{ color: 'var(--muted)' }}>{t(lite ? 'groupSubNoteLite' : 'groupSubNote')}</p>
                 {info.members.some((m) => m.protocol === 'tuic') && (
                   <p className="text-xs mt-2 leading-6" style={{ color: 'var(--connecting)' }}>{t('protocolTuicNote')}</p>
                 )}
@@ -9606,11 +9606,11 @@ function SubPage({ token }: { token: string }) {
               {t('addToTipPro')}
             </a>
             <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
-              {t('directAddHint')}
+              {t(lite ? 'directAddHintLite' : 'directAddHint')}
             </p>
             <button type="button" className="btn w-full" onClick={() => copyText(info.link)}>
               <Link2 size={16} />
-              {t('copyDirectLink')}
+              {t(lite ? 'copyDirectLinkLite' : 'copyDirectLink')}
             </button>
             {info.amneziawg?.conf && (
               <>
@@ -9648,11 +9648,11 @@ function SubPage({ token }: { token: string }) {
               </p>
             )}
             <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>
-              {t('subTimeoutHint')}
+              {t(lite ? 'subTimeoutHintLite' : 'subTimeoutHint')}
             </p>
 
             <h2 className="text-base font-bold self-start">{t('subFormatsTitle')}</h2>
-            <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>{t('subFormatsHint')}</p>
+            <p className="text-xs leading-relaxed self-start" style={{ color: 'var(--muted)' }}>{t(lite ? 'subFormatsHintLite' : 'subFormatsHint')}</p>
             <div className="w-full grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))' }}>
               <button type="button" className="btn" onClick={() => copyText(`${window.location.origin}/api/sub/${token}/router`)}>
                 <Link2 size={16} />{t('subCopyRouterLink')}
@@ -9702,7 +9702,7 @@ function SubPage({ token }: { token: string }) {
               className="w-full text-xs leading-relaxed rounded-xl p-3 text-start"
               style={{ background: 'var(--surface2)', border: '1px solid var(--border)', color: 'var(--muted)', lineHeight: 1.9 }}
             >
-              {t('appV2rayNote')}
+              {t(lite ? 'appV2rayNoteLite' : 'appV2rayNote')}
             </p>
             <section
               className="w-full rounded-xl p-3 text-start"
