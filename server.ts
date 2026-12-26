@@ -36,6 +36,12 @@ import {
   liteDefaultInboundTemplates,
   liteAutoUsersToCreate,
   litePsiphonOutboundSettings,
+  liteOutboundSettings,
+  litePsiphonEnabled,
+  railwayLiteWsPort,
+  isValidLiteWsPath,
+  railwayRegion,
+  xrayConfigFallbackLevels,
   applyLiteLinkAddress,
   AppData,
   StoredConfig,
@@ -321,6 +327,29 @@ const DATA_DIR = process.env.DATA_DIR
 const DATA_FILE = path.join(DATA_DIR, 'config.json');
 const LITE_RAILWAY = isRailwayLite();
 const LITE_PORT = railwayLitePort();
+const LITE_WS_PORT = railwayLiteWsPort();
+
+/** 1.2.60 lite WS secret path: generated once, stored on the Volume
+ *  (DATA_DIR) so subscription links survive restarts/redeploys. */
+let liteWsPathCache: string | null = null;
+function liteWsPath(): string {
+  if (liteWsPathCache) return liteWsPathCache;
+  const file = path.join(DATA_DIR, 'lite-ws-path.txt');
+  try {
+    const stored = fs.readFileSync(file, 'utf8').trim();
+    if (isValidLiteWsPath(stored)) { liteWsPathCache = stored; return stored; }
+  } catch { /* first boot */ }
+  const generated = '/tip-' + crypto.randomBytes(12).toString('hex');
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, generated + '\n', { mode: 0o600 });
+    try { fs.chmodSync(file, 0o600); } catch {}
+  } catch (err: any) {
+    console.warn(`[Panel] Railway lite: could not persist WS path on ${DATA_DIR} (${err.message}); links will change on restart. Attach a Volume at /data.`);
+  }
+  liteWsPathCache = generated;
+  return generated;
+}
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 
 // ---------------------------------------------------------------------------
@@ -544,12 +573,13 @@ function freshData(): AppData {
     panelPort: Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535 ? envPort : 3000,
     isStandalone: process.env.STANDALONE_PANEL === 'true',
     publicHost: '',
-    panelBasePath: '',
+    // 1.2.60 lite: secret panel path from first boot (root = decoy).
+    panelBasePath: LITE_RAILWAY ? generateSecretPath() : '',
     ssl: { ...EMPTY_SSL },
     settings: { firewallAuto: false, trafficAccounting: !LITE_RAILWAY },
     configs: [],
     tlsCenter: defaultTlsCenter(),
-    outboundSettings: LITE_RAILWAY ? litePsiphonOutboundSettings() : defaultOutboundSettings(),
+    outboundSettings: LITE_RAILWAY ? liteOutboundSettings() : defaultOutboundSettings(),
     apiTokens: [],
     amneziawg: defaultAmneziaWgSettings(),
     plans: seedSalesPlans([]),
@@ -560,6 +590,9 @@ function freshData(): AppData {
     migrations: ['1.0.2-sni-insecure', '1.2.0-tls-center', '1.2.5-outbounds', '1.2.6-api-tokens', '1.2.7-wireguard-tailscale', '1.2.12-amneziawg', '1.2.14-security-plans', '1.2.29-remove-wireguard', '1.2.30-sales-api', '1.2.35-inbounds', '1.2.36-sanaei', '1.2.47-default-inbounds'],
   };
   seedLiteAutoUsers(data);
+  if (LITE_RAILWAY) {
+    console.log(`[Panel] Railway lite: panel secret path: ${data.panelBasePath} (open the Railway domain + this path; the bare root is a decoy)`);
+  }
   return data;
 }
 
@@ -1053,10 +1086,19 @@ function normalizeData(data: AppData): boolean {
       changed = true;
     }
     if (seedLiteAutoUsers(data)) changed = true;
-    // 1.2.59: AI domains via Psiphon US, rest direct (lite only).
-    const liteOut = litePsiphonOutboundSettings();
+    // 1.2.60: anti-abuse rules always; Psiphon AI routing only when
+    // TIPUI_LITE_PSIPHON=1 (free-plan RAM). Lite only.
+    const liteOut = liteOutboundSettings();
     if (JSON.stringify(d.outboundSettings || null) !== JSON.stringify(liteOut)) {
       d.outboundSettings = liteOut; changed = true;
+    }
+    // 1.2.60: lite panel never sits on the bare domain root. A secret
+    // base path is generated once and stored in config.json (Volume);
+    // the root serves a decoy page. Printed once when generated.
+    if (!d.panelBasePath) {
+      d.panelBasePath = generateSecretPath();
+      changed = true;
+      console.log(`[Panel] Railway lite: panel secret path generated: ${d.panelBasePath} (open the Railway domain + this path; the bare root is a decoy)`);
     }
   }
   // 1.2.36 Sanaei superset: settings default off/empty; existing
@@ -3026,10 +3068,35 @@ async function reconcileCoreProfile(family: CoreFamily, _requestedProfileKey: st
       group.configHash = '';
       continue;
     }
+    // 1.2.60 lite second inbound: VLESS-WS on loopback behind the
+    // panel HTTPS domain (secret path, same user UUIDs, same
+    // outbound settings). No extra public port; REALITY via the TCP
+    // proxy stays the second option. Skipped when the internal port
+    // is held by a foreign process (never killed).
+    if (LITE_RAILWAY && family === 'xray') {
+      const wsUuids = [...new Set(usableMembers.flatMap(
+        (m) => activeInboundMembers(m).map((x) => x.password),
+      ))];
+      let wsOccupied = await isPortOccupied(LITE_WS_PORT);
+      if (wsOccupied && group.child) {
+        const occ = findPortOccupant(LITE_WS_PORT, false);
+        if (occ && occ.pid === group.pid) wsOccupied = false;
+      }
+      if (wsUuids.length && !wsOccupied) {
+        usableEntries.push({
+          key: 'lite-ws-in', protocol: 'vless-ws', port: LITE_WS_PORT,
+          listen: '127.0.0.1', uuid: wsUuids[0], uuids: wsUuids,
+          wsPath: liteWsPath(),
+          outboundSettings: outboundSettingsForConfig(appData.outboundSettings, undefined),
+        } as never);
+      } else if (wsOccupied) {
+        groupLog(group, `Railway lite WS inbound skipped: internal port ${LITE_WS_PORT} is held by another process`, 'warn');
+      }
+    }
     const built = family === 'xray'
       ? buildConsolidatedXrayServerConfig(usableEntries as never)
       : buildConsolidatedSingBoxServerConfig(usableEntries as never);
-    const json = JSON.stringify(built, null, 2);
+    let json = JSON.stringify(built, null, 2);
     const hash = crypto.createHash('sha256').update(json).digest('hex');
     const cfgPath = coreGroupFile(groupId);
     if (group.child && group.configHash === hash) {
@@ -3037,6 +3104,30 @@ async function reconcileCoreProfile(family: CoreFamily, _requestedProfileKey: st
       continue;
     }
     fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
+    // 1.2.60 cascading fallback: test the built config with the real
+    // Xray binary; on failure drop optional parts level by level
+    // (WS inbound, then Psiphon outbound, then Reality-only) instead
+    // of sleeping the whole core on one unknown piece.
+    if (family === 'xray') {
+      const levels = xrayConfigFallbackLevels(built as Record<string, unknown>);
+      if (levels.length > 1) {
+        let chosen: string | null = null;
+        for (const [i, level] of levels.entries()) {
+          const candidate = JSON.stringify(level, null, 2);
+          const tmpPath = `${cfgPath}.test`;
+          try {
+            fs.writeFileSync(tmpPath, candidate, { mode: 0o600 });
+            await execFileAsync(binaryPath, ['run', '-test', '-c', tmpPath], 15000);
+            chosen = candidate;
+            if (i > 0) groupLog(group, `Xray config fallback level ${i + 1}/${levels.length} validated; optional parts dropped`, 'warn');
+            break;
+          } catch { /* try the next level */ }
+          finally { try { fs.unlinkSync(tmpPath); } catch {} }
+        }
+        if (chosen) json = chosen;
+        else groupLog(group, 'Xray config test failed at every fallback level; spawning the full config so the real error stays visible', 'warn');
+      }
+    }
     fs.writeFileSync(cfgPath, json, { mode: 0o600 });
     try { fs.chmodSync(cfgPath, 0o600); } catch {}
     const avail = memAvailableMB();
@@ -3066,8 +3157,26 @@ async function reconcileCoreProfile(family: CoreFamily, _requestedProfileKey: st
       }
     }
     group.configHash = hash;
-    const ok = await spawnCoreGroup(group, binaryPath, cfgPath);
+    let ok = await spawnCoreGroup(group, binaryPath, cfgPath);
+    if (!ok && family === 'xray') {
+      // 1.2.60: fall back to the last config that really ran.
+      const goodPath = `${cfgPath}.good`;
+      try {
+        const good = fs.readFileSync(goodPath, 'utf8');
+        if (good && good !== json) {
+          groupLog(group, 'Xray failed with the new config; restoring the last known-good config', 'warn');
+          fs.writeFileSync(cfgPath, good, { mode: 0o600 });
+          try { fs.chmodSync(cfgPath, 0o600); } catch {}
+          ok = await spawnCoreGroup(group, binaryPath, cfgPath);
+          if (ok) group.configHash = crypto.createHash('sha256').update(good).digest('hex');
+        }
+      } catch { /* no last-good yet */ }
+    }
     if (ok) {
+      try {
+        fs.copyFileSync(cfgPath, `${cfgPath}.good`);
+        fs.chmodSync(`${cfgPath}.good`, 0o600);
+      } catch {}
       markGroupMembers(group, 'running');
       groupLog(group, `Consolidated ${family} core running (PID ${group.pid}, ${usableMembers.length} inbounds in one process)`);
     } else {
@@ -4215,6 +4324,31 @@ function startWatchdog(): void {
       console.error(`[Traffic] Sync failed: ${err.message}`),
     );
   }, 60000);
+
+  // 1.2.60 lite core guardian (30s): the single Xray process carries
+  // Reality + WS; if it died or its ports stopped listening and no
+  // restart is already pending, reconcile it back. The 45s watchdog
+  // above remains the general supervisor for every mode.
+  if (LITE_RAILWAY) {
+    setInterval(async () => {
+      try {
+        const group = coreGroups.get('xray:all:0');
+        if (!group || group.restartTimer || panelShuttingDown) return;
+        const hasActive = appData.configs.some(
+          (c) => isLiteAllowedProtocol(c.protocol) && activeInboundMembers(c).length > 0,
+        );
+        if (!hasActive) return;
+        const alive = Boolean(group.child && group.child.exitCode === null);
+        const listening = alive && await isPortOccupied(LITE_PORT);
+        if (!alive || !listening) {
+          console.log('[Watchdog] Railway lite Xray core not listening; reconciling...');
+          await reconcileCoreProfile('xray', 'all').catch(() => {});
+        }
+      } catch (err: any) {
+        console.error(`[Watchdog] lite guardian error: ${err.message}`);
+      }
+    }, 30000);
+  }
 }
 
 process.on('SIGTERM', async () => {
@@ -9917,6 +10051,7 @@ async function startServer() {
       realityPublicKey: primary.realityPublicKey,
       realityShortId: primary.realityShortId,
       wsPath: primary.wsPath,
+      liteWsTls: undefined as boolean | undefined,
       grpcServiceName: primary.grpcServiceName,
       uuid: m.tuicUuid,
       congestionControl: normalizeTuicCongestion(primary.tuicCongestion),
@@ -9948,6 +10083,29 @@ async function startServer() {
     const externalOutbounds = externalSubs.flatMap((s) => s.cachedOutbounds || []);
     const externalLinks = externalSubs.flatMap((s) => s.cachedLinks || []);
     const paramsList = emitMembers.map(toParams);
+    // 1.2.60 lite: every VLESS user also gets the WS entry on the
+    // panel HTTPS domain (same UUID, secret path). Works with no TCP
+    // proxy at all; Reality stays beside it when the proxy exists.
+    if (LITE_RAILWAY) {
+      const publicDomain = String(process.env.RAILWAY_PUBLIC_DOMAIN || '').trim();
+      const reqHost = String(req.get('host') || '').trim();
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const hostOnly = (publicDomain || reqHost).replace(/:\d+$/, '');
+      const tlsEdge = Boolean(publicDomain) || forwardedProto === 'https';
+      const wsPort = tlsEdge ? 443 : Number(/:(\d+)$/.exec(reqHost)?.[1] || 80);
+      if (hostOnly) {
+        for (const m of emitMembers) {
+          if (!isLiteAllowedProtocol(m.protocol)) continue;
+          const base = toParams(m);
+          paramsList.push({
+            ...base, protocol: 'vless-ws' as const, host: hostOnly, port: wsPort,
+            wsPath: liteWsPath(), liteWsTls: tlsEdge,
+            remark: `${m.remark} · WS`,
+            extraHosts: undefined, locationLabel: undefined,
+          });
+        }
+      }
+    }
     const params = paramsList[0] || toParams(cfg);
     const format =
       typeof req.params.format === 'string'
@@ -10318,7 +10476,13 @@ async function startServer() {
 
   // Public, minimal system info (no IP, no config data).
   const systemInfoHandler = (_req: Request, res: Response) => {
-    res.json({ isStandalone: isStandalone(), panelVersion: PANEL_VERSION, lite: LITE_RAILWAY ? 'railway' : null, litePort: LITE_RAILWAY ? LITE_PORT : null });
+    res.json({
+      isStandalone: isStandalone(), panelVersion: PANEL_VERSION,
+      lite: LITE_RAILWAY ? 'railway' : null,
+      litePort: LITE_RAILWAY ? LITE_PORT : null,
+      liteRegion: LITE_RAILWAY ? railwayRegion() : null,
+      litePsiphon: LITE_RAILWAY ? litePsiphonEnabled() : null,
+    });
   };
   app.get('/api/system-info', systemInfoHandler);
   api.get('/system-info', systemInfoHandler);
@@ -11177,6 +11341,13 @@ async function startServer() {
           sendIndex(req, res);
           return;
         }
+        // 1.2.60 lite decoy: the bare domain root looks like a parked
+        // site; the panel lives only under its secret path.
+        if (LITE_RAILWAY && req.path === '/') {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.send('<!doctype html><html><head><meta charset="utf-8"><title>Site under maintenance</title></head><body style="font-family:system-ui,sans-serif;text-align:center;padding:4rem 1rem;color:#444"><h1>Site under maintenance</h1><p>Please check back later.</p></body></html>');
+          return;
+        }
         res.status(404).send('Not found');
       });
     } else {
@@ -11201,6 +11372,15 @@ async function startServer() {
       `TipsTopNetwork TipUI v${PANEL_VERSION} running on http://${BIND_HOST}:${PORT}${basePath()}`,
     );
     console.log(`[Panel] Data directory: ${DATA_DIR}`);
+    if (LITE_RAILWAY) {
+      const region = railwayRegion();
+      console.log(`[Panel] Railway lite: region=${region || 'unknown (free plan: Railway chooses; Virginia cannot be pinned)'} psiphon=${litePsiphonEnabled() ? 'on (TIPUI_LITE_PSIPHON)' : 'off (default, free-plan RAM)'} ws=loopback:${LITE_WS_PORT} behind the panel domain`);
+      if (!process.env.RAILWAY_VOLUME_MOUNT_PATH && DATA_DIR === '/data') {
+        console.warn('[Panel] Railway lite WARNING: no Volume detected (RAILWAY_VOLUME_MOUNT_PATH unset). Data on /data may be lost on redeploy; attach a Volume mounted at /data.');
+      }
+      // Warm the secret WS path so it is persisted from first boot.
+      liteWsPath();
+    }
     try {
       await expireOverdueConfigs();
       await cleanupLegacyWireGuard();
@@ -11223,6 +11403,29 @@ async function startServer() {
     console.error(`[Panel] Failed to listen on port ${PORT}: ${err.message}`);
     process.exit(1);
   });
+  // 1.2.60 lite WS upgrade proxy: only the exact secret path is
+  // forwarded to the loopback Xray WS inbound; every other upgrade
+  // is dropped. TLS is terminated by the Railway edge.
+  if (LITE_RAILWAY) {
+    server.on('upgrade', (req, socket, head) => {
+      let pathname = '';
+      try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch {}
+      if (pathname !== liteWsPath()) { socket.destroy(); return; }
+      const upstream = net.connect(LITE_WS_PORT, '127.0.0.1', () => {
+        const headers = Object.entries(req.headers)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
+          .join('\r\n');
+        upstream.write(
+          `${req.method} ${req.url} HTTP/1.1\r\n${headers}\r\n\r\n`,
+        );
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      });
+      upstream.on('error', () => socket.destroy());
+      socket.on('error', () => upstream.destroy());
+    });
+  }
 }
 
 startServer().catch((err) => {

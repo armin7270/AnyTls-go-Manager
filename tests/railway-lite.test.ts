@@ -129,3 +129,105 @@ test('1.2.59 lite AI+Meta domains route via Psiphon US, rest direct', async () =
   assert.match(docker, /psiphon-tunnel-core/);
   assert.match(docker, /1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb/);
 });
+
+test('1.2.60 psiphon opt-in only; anti-abuse rules always on', async () => {
+  const core = await import('../server/core');
+  assert.equal(core.litePsiphonEnabled({}), false);
+  assert.equal(core.litePsiphonEnabled({ TIPUI_LITE_PSIPHON: '0' }), false);
+  assert.equal(core.litePsiphonEnabled({ TIPUI_LITE_PSIPHON: '1' }), true);
+  const off = core.liteOutboundSettings({});
+  assert.ok(!off.outbounds.some((o: any) => o.type === 'psiphon'));
+  assert.ok(off.rules.every((r: any) => r.block));
+  const on = core.liteOutboundSettings({ TIPUI_LITE_PSIPHON: '1' });
+  assert.ok(on.outbounds.some((o: any) => o.type === 'psiphon'));
+  assert.ok(on.rules[0].id.startsWith('lite-abuse-'));
+  // Anti-abuse survives normalization and reaches the Xray config.
+  const norm = core.normalizeOutboundSettings(off);
+  assert.equal(norm.rules.length, 3);
+  const parts = core.buildXrayOutboundParts(off);
+  const rules = (parts.routing as any).rules;
+  assert.ok(rules.some((r: any) => r.outboundTag === 'block' && r.protocol?.includes('bittorrent')));
+  assert.ok(rules.some((r: any) => r.outboundTag === 'block' && String(r.port).includes('25')));
+  assert.ok(rules.some((r: any) => r.outboundTag === 'block' && r.ip?.includes('10.0.0.0/8')));
+  assert.equal(core.normalizePortSpec('25, 465,6881-6889'), '25,465,6881-6889');
+  assert.equal(core.normalizePortSpec('0,99999'), null);
+  assert.equal(core.normalizePortSpec('abc'), null);
+});
+
+test('1.2.60 WS inbound helpers + TLS link + region', async () => {
+  const core = await import('../server/core');
+  assert.equal(core.railwayLiteWsPort({}), 10000);
+  assert.equal(core.railwayLiteWsPort({ TIPUI_LITE_WS_PORT: '10001' }), 10001);
+  assert.equal(core.railwayLiteWsPort({ TIPUI_LITE_WS_PORT: '8443' }), 10000);
+  assert.equal(core.isValidLiteWsPath('/tip-0123456789abcdef'), true);
+  assert.equal(core.isValidLiteWsPath('/ws'), false);
+  assert.equal(core.railwayRegion({ RAILWAY_REPLICA_REGION: 'us-east4-eqdc4a' }), 'us-east4-eqdc4a');
+  assert.equal(core.railwayRegion({ RAILWAY_REPLICA_REGION: 'x;rm' }), null);
+  assert.equal(core.railwayRegion({}), null);
+  const link = core.generateVlessWsLink({
+    host: 'tipui.up.railway.app', port: 443, protocol: 'vless-ws',
+    password: '11111111-1111-4111-8111-111111111111', remark: 'armin · WS',
+    wsPath: '/tip-0123456789abcdef', liteWsTls: true,
+  } as any);
+  assert.match(link, /security=tls/);
+  assert.match(link, /sni=tipui\.up\.railway\.app/);
+  assert.match(link, /type=ws/);
+  assert.match(link, /path=%2Ftip-0123456789abcdef/);
+  const cfg = core.buildXrayServerConfig({
+    protocol: 'vless-ws', port: 10000, listen: '127.0.0.1',
+    uuid: '11111111-1111-4111-8111-111111111111',
+    wsPath: '/tip-0123456789abcdef',
+    outboundSettings: core.liteOutboundSettings({}),
+  });
+  const inbound = (cfg.inbounds as any[])[0];
+  assert.equal(inbound.listen, '127.0.0.1');
+  assert.equal(inbound.streamSettings.wsSettings.path, '/tip-0123456789abcdef');
+});
+
+test('1.2.60 cascading fallback levels drop WS then Psiphon then non-Reality', async () => {
+  const core = await import('../server/core');
+  const reality = core.buildXrayRealityServerConfig({
+    port: 8443, uuid: '11111111-1111-4111-8111-111111111111',
+    sni: 'www.microsoft.com', privateKey: 'k', shortId: 'abcd',
+    outboundSettings: core.liteOutboundSettings({ TIPUI_LITE_PSIPHON: '1' }),
+  }) as any;
+  const ws = core.buildXrayServerConfig({
+    protocol: 'vless-ws', port: 10000, listen: '127.0.0.1',
+    uuid: '11111111-1111-4111-8111-111111111111', wsPath: '/tip-0123456789abcdef',
+    outboundSettings: core.liteOutboundSettings({ TIPUI_LITE_PSIPHON: '1' }),
+  }) as any;
+  const full = {
+    ...reality,
+    inbounds: [
+      { ...reality.inbounds[0], tag: 'in-a' },
+      { ...ws.inbounds[0], tag: 'lite-ws-in' },
+    ],
+  };
+  const levels = core.xrayConfigFallbackLevels(full) as any[];
+  assert.equal(levels.length, 4);
+  assert.equal(levels[0].inbounds.length, 2);
+  assert.ok(!levels[1].inbounds.some((i: any) => i.tag === 'lite-ws-in'));
+  assert.ok(levels[1].outbounds.some((o: any) => o.tag === 'lite-psiphon-us'));
+  assert.ok(!levels[2].outbounds.some((o: any) => o.tag === 'lite-psiphon-us'));
+  assert.ok(!levels[2].routing.rules.some((r: any) => r.outboundTag === 'lite-psiphon-us'));
+  assert.ok(levels[2].routing.rules.some((r: any) => r.outboundTag === 'block'));
+  assert.equal(levels[3].inbounds.length, 1);
+  assert.deepEqual(levels[3].outbounds.map((o: any) => o.tag), ['direct', 'block']);
+});
+
+test('1.2.60 consolidated config keeps anti-abuse block rules', async () => {
+  const core = await import('../server/core');
+  const built = core.buildConsolidatedXrayServerConfig([{
+    key: 'in-a', protocol: 'vless', port: 8443,
+    uuid: '11111111-1111-4111-8111-111111111111', sni: 'www.microsoft.com',
+    privateKey: 'k', shortId: 'abcd',
+    outboundSettings: core.liteOutboundSettings({}),
+  } as never]) as any;
+  const rules = built.routing.rules;
+  assert.ok(rules.some((r: any) => r.outboundTag === 'block' && r.protocol?.includes('bittorrent')));
+  assert.ok(rules.some((r: any) => r.outboundTag === 'block' && String(r.port || '').includes('587')));
+  assert.equal(
+    rules.filter((r: any) => Array.isArray(r.ip) && r.ip.length === 1 && r.ip[0] === 'geoip:private').length,
+    1,
+  );
+});

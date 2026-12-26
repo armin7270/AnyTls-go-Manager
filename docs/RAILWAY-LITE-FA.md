@@ -1,25 +1,53 @@
-# TipUI سبک روی Railway
+# TipUI سبک روی Railway (پلن رایگان)
 
-نسخه شخصی (آرمین + مادر)، نه فروش. با `TIPUI_LITE=railway` فقط یک
-اینباند مشترک ثابت **VLESS Reality** روی هسته **Xray** می‌ماند؛ هر کاربر
-credential جدا دارد. UDP و پروتکل‌های sing-box (AnyTLS، ShadowTLS،
-SS2022، TUIC، Hysteria2، AmneziaWG، SSH، Tor/Psiphon) و شمارش nft در
-این حالت غیرفعال‌اند. بدون این متغیر، پنل کامل بدون تغییر است.
+نسخه شخصی (آرمین + مادر)، نه فروش. با `TIPUI_LITE=railway` فقط هسته
+**Xray** می‌ماند و دو ورودی دارد:
 
-## دیپلوی
-1. پلن Hobby در Railway (Free می‌خوابد).
-2. لینک نصب خودکار (متغیرها پیش‌فرض پر می‌شوند، چیزی وارد نکن):
-   https://railway.com/new/template?template=https%3A%2F%2Fgithub.com%2Farmin7270%2FAnyTls-go-Manager&envs=TIPUI_LITE,DATA_DIR,PANEL_BIND&TIPUI_LITEDefault=railway&DATA_DIRDefault=/data&PANEL_BINDDefault=0.0.0.0
-   یا سرویس از این ریپو با `Dockerfile` ریشه.
-3. Volume با mount path ‏`/data`.
-4. هیچ متغیری وارد نکن؛ `TIPUI_LITE=railway`، `DATA_DIR=/data`، `PANEL_BIND=0.0.0.0`
-   در Dockerfile و لینک نصب پیش‌فرض‌اند. `PORT` را Railway می‌دهد؛ دستی ست نکن.
-5. Generate Domain برای پنل HTTPS.
-6. فقط یک TCP Proxy روی پورت داخلی `8443` (`TIPUI_LITE_PORT`). اشتراک
-   خودکار از `RAILWAY_TCP_PROXY_DOMAIN` و `RAILWAY_TCP_PROXY_PORT` استفاده می‌کند.
-7. نام کاربری ادمین `armin` است؛ رمز امن اولیه فقط یک بار در لاگ Railway چاپ می‌شود؛ ورود اول و تغییر فوری رمز.
-8. کاربرهای `armin` و `maman` خودکار روی اینباند مشترک ساخته می‌شوند (حذفشان برنمی‌گرداند)؛ اشتراک را در TipPro با سایت واقعی تست کن.
+1. **VLESS WS** روی همان دامنه HTTPS پنل با مسیر مخفی تصادفی
+   (ذخیره‌شده روی Volume) — بدون هیچ پورت عمومی اضافه و بدون نیاز
+   به TCP Proxy.
+2. **VLESS Reality** روی پورت داخلی `8443` از راه یک TCP Proxy
+   ریلوی — گزینه دوم.
 
-محدودیت: Railway فقط یک پورت TCP عمومی و بدون UDP ورودی است؛ شمارش
-دقیق ترافیک/آنلاین مثل سرور اصلی نیست. هم‌زیستی دامنه HTTPS و TCP Proxy
-روی یک سرویس باید در اکانت واقعی تست شود.
+هر کاربر credential جدا دارد و هر دو ورودی در اشتراکش می‌آید. UDP و
+پروتکل‌های sing-box (AnyTLS، ShadowTLS، SS2022، TUIC، Hysteria2،
+AmneziaWG، SSH) و شمارش nft در این حالت غیرفعال‌اند. قوانین
+ضدسوءاستفاده (تورنت، پورت‌های ایمیل/اسکن و آی‌پی‌های خصوصی) در
+هسته فعال است تا اکانت Railway بن نشود. بدون متغیر lite، پنل کامل
+بدون تغییر است.
+
+**Psiphon پیش‌فرض خاموش است** (رم پلن رایگان). اگر خواستی دامنه‌های
+AI از Psiphon آمریکا بروند، متغیر `TIPUI_LITE_PSIPHON=1` را ست کن و
+سرویس را ری‌استارت کن؛ مصرف رم بالاتر می‌رود.
+
+## دیپلوی روی پلن رایگان
+1. سرویس از این ریپو با `Dockerfile` ریشه بساز (یا لینک نصب خودکار:
+   https://railway.com/new/template?template=https%3A%2F%2Fgithub.com%2Farmin7270%2FAnyTls-go-Manager&envs=TIPUI_LITE,DATA_DIR,PANEL_BIND&TIPUI_LITEDefault=railway&DATA_DIRDefault=/data&PANEL_BINDDefault=0.0.0.0).
+2. یک **Volume** با mount path ‏`/data` وصل کن؛ بدون آن داده، مسیر
+   مخفی پنل و مسیر مخفی WS با هر ری‌دیپلوی می‌پرد (پنل در لاگ هشدار
+   می‌دهد).
+3. هیچ متغیری لازم نیست؛ `TIPUI_LITE=railway`، `DATA_DIR=/data` و
+   `PANEL_BIND=0.0.0.0` در Dockerfile پیش‌فرض‌اند. `PORT` را Railway
+   می‌دهد؛ دستی ست نکن.
+4. **Generate Domain** برای دامنه HTTPS پنل و ورودی WS.
+5. اختیاری ولی توصیه‌شده: فقط یک **TCP Proxy** روی پورت داخلی
+   `8443` برای Reality. اشتراک خودکار از
+   `RAILWAY_TCP_PROXY_DOMAIN` و `RAILWAY_TCP_PROXY_PORT` استفاده
+   می‌کند. بدون TCP Proxy هم WS کار می‌کند.
+6. نام کاربری ادمین `armin` است؛ رمز امن اولیه و مسیر مخفی پنل فقط
+   یک بار در لاگ Railway چاپ می‌شوند. ریشه دامنه صفحه فریب
+   «Site under maintenance» است؛ پنل فقط زیر مسیر مخفی باز می‌شود.
+   ورود اول و تغییر فوری رمز.
+7. کاربرهای `armin` و `maman` خودکار ساخته می‌شوند (حذفشان
+   برنمی‌گرداند)؛ اشتراک را در TipPro با شبکه ایران تست کن.
+
+## محدودیت‌های صادقانه پلن رایگان
+- سرویس بعد از حدود ۵ تا ۱۰ دقیقه بیکاری **می‌خوابد**؛ اتصال بیکار
+  قطع می‌شود و با درخواست بعدی بیدار می‌شود. always-on نیست.
+- **انتخاب ریجن روی رایگان دست ما نیست**؛ ویرجینیای آمریکا
+  (`us-east4-eqdc4a`) فقط روی Trial/Hobby قابل انتخاب است. ریجن
+  واقعی در پنل (بخش خروجی‌ها) و لاگ نشان داده می‌شود.
+- سقف‌ها: 0.5GB رم، 1 vCPU، یک Volume ‏0.5GB، ایمیج حداکثر 4GB و
+  ماهانه ۵ دلار اعتبار مصرف. مصرف رم و egress از همان کم می‌شود.
+- UDP ورودی روی Railway نیست؛ شمارش دقیق ترافیک/آنلاین مثل سرور
+  اصلی نیست.

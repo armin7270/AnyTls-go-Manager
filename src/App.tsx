@@ -151,6 +151,8 @@ interface ToastItem {
 
 interface UiContextValue {
   lite: boolean;
+  liteRegion: string | null;
+  litePsiphon: boolean;
   lang: Lang;
   t: TFunction;
   theme: Theme;
@@ -178,7 +180,9 @@ function initialTheme(): Theme {
 
 function UiProvider({ children }: { children: ReactNode }) {
   const [lite, setLite] = useState(false);
-  useEffect(() => { void api.getSystemInfo().then((i) => setLite(i.lite === 'railway')).catch(() => {}); }, []);
+  const [liteRegion, setLiteRegion] = useState<string | null>(null);
+  const [litePsiphon, setLitePsiphon] = useState(false);
+  useEffect(() => { void api.getSystemInfo().then((i) => { setLite(i.lite === 'railway'); setLiteRegion(i.liteRegion || null); setLitePsiphon(i.litePsiphon === true); }).catch(() => {}); }, []);
   const [lang, setLangState] = useState<Lang>(initialLang);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -216,6 +220,8 @@ function UiProvider({ children }: { children: ReactNode }) {
 
   const value: UiContextValue = {
     lite,
+    liteRegion,
+    litePsiphon,
     lang,
     t,
     theme,
@@ -8368,7 +8374,7 @@ function Dashboard({
   onReload: () => Promise<void>;
   onLogout: () => void;
 }) {
-  const { t, lang, toast, copyText, lite } = useUi();
+  const { t, lang, toast, copyText, lite, liteRegion, litePsiphon } = useUi();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | AnyTlsConfig['status']>('all');
   const [sort, setSort] = useState<SortKey>('newest');
@@ -8677,7 +8683,7 @@ function Dashboard({
         ) : navSection === 'tls' && !lite ? (
           <TlsCenterSection onOpenSettings={() => setModal({ kind: 'settings' })} />
         ) : navSection === 'outbounds' ? (
-          lite ? <section className="card p-4"><h2 className="section-title">{t('navLocations')}</h2><p className="stitch-empty">Direct · VLESS Reality</p><p className="stitch-empty" dir="ltr">Psiphon US · AI</p></section> : <OutboundsSection />
+          lite ? <section className="card p-4"><h2 className="section-title">{t('navLocations')}</h2><p className="stitch-empty">Direct · VLESS Reality + WS</p>{litePsiphon && <p className="stitch-empty" dir="ltr">Psiphon US · AI</p>}<p className="stitch-empty" dir="ltr">Railway region: {liteRegion || 'unknown (free plan)'}</p></section> : <OutboundsSection />
         ) : navSection === 'amneziawg' && !lite ? (
           <AmneziaWgSection onChanged={onReload} />
         ) : navSection === 'routing' && !lite ? (

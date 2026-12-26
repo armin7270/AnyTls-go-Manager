@@ -51,7 +51,7 @@ function report(lang: 'fa' | 'en') {
   }, lang);
 }
 
-test('version is 1.2.40', () => assert.equal(PANEL_VERSION, '1.2.59'));
+test('version is 1.2.40', () => assert.equal(PANEL_VERSION, '1.2.60'));
 
 test('diagnostic-for-Ana report carries required sections fa+en', () => {
   const fa = report('fa');

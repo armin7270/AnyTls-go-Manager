@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import { PANEL_VERSION } from '../server/core.ts';
 import { generateUuid } from '../src/lib/formatters.ts';
 
-test('version 1.2.49', () => assert.equal(PANEL_VERSION, '1.2.59'));
+test('version 1.2.49', () => assert.equal(PANEL_VERSION, '1.2.60'));
 
 test('generateUuid returns a valid v4 uuid without crypto.randomUUID', () => {
   const seen = new Set<string>();

@@ -824,6 +824,8 @@ export interface SystemInfo {
   panelVersion: string;
   lite?: string | null;
   litePort?: number | null;
+  liteRegion?: string | null;
+  litePsiphon?: boolean | null;
 }
 
 export interface SubInfo {

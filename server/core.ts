@@ -12,7 +12,7 @@ import {
 } from './sanaei';
 export * from './sanaei';
 
-export const PANEL_VERSION = '1.2.59';
+export const PANEL_VERSION = '1.2.60';
 
 /** Official Hysteria2 core pinned by install.sh (HyNetworks/hysteria). */
 export const HYSTERIA_VERSION = 'v2.14.1';
@@ -2954,6 +2954,25 @@ export interface RoutingRule {
   balancerId?: string;
   /** 1.2.59: drop matching traffic (lite QUIC block for AI domains). */
   block?: boolean;
+  /** 1.2.60: destination port spec, Xray form ("25,465,587" / "6881-6889").
+   *  Used by the Railway lite anti-abuse rules; empty = any port. */
+  ports?: string;
+}
+
+/** Validates an Xray port spec; returns normalized form or null. */
+export function normalizePortSpec(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const parts = value.split(',').map((x) => x.trim()).filter(Boolean);
+  if (!parts.length || parts.length > 32) return null;
+  const out: string[] = [];
+  for (const part of parts) {
+    const m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part);
+    if (!m) return null;
+    const a = Number(m[1]); const b = m[2] ? Number(m[2]) : a;
+    if (a < 1 || b > 65535 || a > b) return null;
+    out.push(a === b ? String(a) : `${a}-${b}`);
+  }
+  return [...new Set(out)].join(',');
 }
 
 export interface OutboundSettings {
@@ -3372,7 +3391,8 @@ function sanitizeRoutingRule(raw: unknown, knownIds: Set<string>): RoutingRule |
     ? ROUTING_PROTOCOLS.filter((p) => (raw.protocols as unknown[]).includes(p))
     : [];
   const network = raw.network === 'tcp' || raw.network === 'udp' ? raw.network : 'any';
-  if (!domains.length && !ips.length && !protocols.length && network === 'any') return null;
+  const ports = normalizePortSpec(raw.ports) || undefined;
+  if (!domains.length && !ips.length && !protocols.length && network === 'any' && !ports) return null;
   const outboundId = typeof raw.outboundId === 'string' && knownIds.has(raw.outboundId)
     ? raw.outboundId
     : DIRECT_OUTBOUND_ID;
@@ -3384,6 +3404,7 @@ function sanitizeRoutingRule(raw: unknown, knownIds: Set<string>): RoutingRule |
     name: name && !hasControlChars(name) ? name : 'Rule',
     enabled: raw.enabled !== false,
     outboundId, domains, ips, protocols, network,
+    ...(ports ? { ports } : {}),
     ...(balancerId ? { balancerId } : {}),
     ...(raw.block === true ? { block: true } : {}),
   };
@@ -3667,12 +3688,18 @@ export function validateOutboundSettingsInput(
     if (raw.network !== undefined && raw.network !== 'any' && network === 'any') {
       return fail(`Routing rule "${name}": network must be any, tcp or udp`, 'rules');
     }
-    if (!domains.value.length && !ips.value.length && !protocols.length && network === 'any') {
-      return fail(`Routing rule "${name}": add at least one domain, IP/CIDR, protocol or a tcp/udp network`, 'rules');
+    const ports = raw.ports === undefined || raw.ports === '' ? undefined : normalizePortSpec(raw.ports);
+    if (raw.ports !== undefined && raw.ports !== '' && !ports) {
+      return fail(`Routing rule "${name}": ports must look like 25,465,587 or 6881-6889`, 'rules');
+    }
+    if (!domains.value.length && !ips.value.length && !protocols.length && network === 'any' && !ports) {
+      return fail(`Routing rule "${name}": add at least one domain, IP/CIDR, protocol, port or a tcp/udp network`, 'rules');
     }
     rules.push({
       id, name, enabled: raw.enabled !== false, outboundId: target.id,
       domains: domains.value, ips: ips.value, protocols, network,
+      ...(ports ? { ports } : {}),
+      ...(raw.block === true ? { block: true } : {}),
       ...(typeof raw.balancerId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.balancerId)
         ? { balancerId: raw.balancerId } : {}),
     });
@@ -4453,6 +4480,155 @@ export function litePsiphonOutboundSettings(): OutboundSettings {
   };
 }
 
+
+/** 1.2.60: Psiphon in lite is opt-in (TIPUI_LITE_PSIPHON=1). On the
+ *  Railway free plan (0.5GB RAM) its sidecar is the heaviest optional
+ *  process; default off keeps lite lean, AI domains then egress
+ *  direct from the Railway IP like everything else. */
+export function litePsiphonEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return ['1', 'true', 'on', 'yes'].includes(
+    String(env.TIPUI_LITE_PSIPHON || '').trim().toLowerCase(),
+  );
+}
+
+/** Anti-abuse routing for the Railway account (1.2.60): torrent,
+ *  mail/scan ports and private/reserved destinations are blocked in
+ *  the core, with explicit CIDRs (no geoip file dependency for these
+ *  rules). Keeps a personal lite panel from getting the Railway
+ *  account banned for abuse it never intended. */
+export function liteAntiAbuseRules(): RoutingRule[] {
+  const base = {
+    enabled: true, outboundId: DIRECT_OUTBOUND_ID, domains: [] as string[],
+    ips: [] as string[], protocols: [] as RoutingProtocol[],
+    network: 'any' as const, block: true,
+  };
+  return [
+    { ...base, id: 'lite-abuse-bittorrent', name: 'Block BitTorrent', protocols: ['bittorrent'] },
+    {
+      ...base, id: 'lite-abuse-ports', name: 'Block mail/scan ports',
+      ports: '25,465,587,2525,22,23,3389,3306,5432,6379,27017,11211,9200,2375,2376,6881-6889,6969',
+    },
+    {
+      ...base, id: 'lite-abuse-private', name: 'Block private/reserved IPs',
+      ips: [
+        '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+        '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24',
+        '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15',
+        '198.51.100.0/24', '203.0.113.0/24', '240.0.0.0/4',
+        '255.255.255.255/32', '::1/128', 'fc00::/7', 'fe80::/10',
+      ],
+    },
+  ];
+}
+
+/** The outbound settings lite actually runs (1.2.60): anti-abuse
+ *  first, then Psiphon AI routing only when explicitly enabled. */
+export function liteOutboundSettings(
+  env: Record<string, string | undefined> = process.env,
+): OutboundSettings {
+  if (litePsiphonEnabled(env)) {
+    const s = litePsiphonOutboundSettings();
+    return { ...s, rules: [...liteAntiAbuseRules(), ...s.rules] };
+  }
+  return {
+    outbounds: [{ id: DIRECT_OUTBOUND_ID, name: 'Direct', type: 'direct', enabled: true }],
+    defaultOutboundId: DIRECT_OUTBOUND_ID,
+    rules: liteAntiAbuseRules(),
+  };
+}
+
+/** Internal loopback port of the lite WS inbound (never public). */
+export const RAILWAY_LITE_WS_DEFAULT_PORT = 10000;
+export function railwayLiteWsPort(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const p = Number(env.TIPUI_LITE_WS_PORT);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 && p !== railwayLitePort(env)
+    ? p : RAILWAY_LITE_WS_DEFAULT_PORT;
+}
+/** Secret WS path shape (stored on the Volume, stable across restarts). */
+export function isValidLiteWsPath(v: unknown): v is string {
+  return typeof v === 'string' && /^\/[A-Za-z0-9._~-]{8,64}$/.test(v);
+}
+/** Actual Railway region of this replica, when Railway reports it.
+ *  On the free plan the region is Railway's choice (Virginia cannot
+ *  be pinned); showing the real one beats guessing. */
+export function railwayRegion(
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const r = String(env.RAILWAY_REPLICA_REGION || '').trim();
+  return /^[A-Za-z0-9._-]{2,64}$/.test(r) ? r : null;
+}
+
+/** Cascading Xray config fallbacks (1.2.60): full config first, then
+ *  without the optional lite WS inbound, then without the Psiphon
+ *  SOCKS outbound (its rules retargeted to direct), then Reality-only
+ *  inbounds. The panel tests each level with the real binary
+ *  (`xray run -test`) and runs the first that validates, so one
+ *  unknown transport/outbound can never sleep the whole core. */
+export function xrayConfigFallbackLevels(
+  config: Record<string, unknown>,
+): Array<Record<string, unknown>> {
+  const clone = () => JSON.parse(JSON.stringify(config)) as Record<string, any>;
+  const levels: Array<Record<string, unknown>> = [clone()];
+  const inboundsOf = (c: any) => (Array.isArray(c.inbounds) ? c.inbounds : []);
+  // Level 2: drop the lite WS inbound.
+  if (inboundsOf(config).some((i: any) => i.tag === 'lite-ws-in')) {
+    const c = clone();
+    c.inbounds = inboundsOf(c).filter((i: any) => i.tag !== 'lite-ws-in');
+    if (c.routing?.rules) {
+      c.routing.rules = c.routing.rules.filter(
+        (r: any) => !(Array.isArray(r.inboundTag) && r.inboundTag.includes('lite-ws-in')),
+      );
+    }
+    levels.push(c);
+  }
+  // Level 3: also drop Psiphon SOCKS outbounds; their rules go direct
+  // (block rules keep blocking).
+  const hasPsiphon = Array.isArray((config as any).outbounds)
+    && (config as any).outbounds.some((o: any) => o.tag === LITE_PSIPHON_US_ID);
+  if (hasPsiphon) {
+    const c = clone();
+    c.inbounds = inboundsOf(c).filter((i: any) => i.tag !== 'lite-ws-in');
+    c.outbounds = c.outbounds.filter((o: any) => o.tag !== LITE_PSIPHON_US_ID);
+    if (c.routing?.rules) {
+      c.routing.rules = c.routing.rules
+        .filter((r: any) => !(Array.isArray(r.inboundTag) && r.inboundTag.includes('lite-ws-in')))
+        .map((r: any) => (r.outboundTag === LITE_PSIPHON_US_ID
+          ? { ...r, outboundTag: 'direct' } : r));
+    }
+    levels.push(c);
+  }
+  // Level 4: Reality inbounds only, plain direct/block outbounds.
+  const reality = inboundsOf(config).filter(
+    (i: any) => i.streamSettings?.security === 'reality',
+  );
+  if (reality.length && reality.length < inboundsOf(config).length) {
+    const c = clone();
+    c.inbounds = reality;
+    c.outbounds = [
+      { tag: 'direct', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } },
+      { tag: 'block', protocol: 'blackhole' },
+    ];
+    c.routing = {
+      domainStrategy: 'IPIfNonMatch',
+      rules: [{ type: 'field', ip: ['geoip:private'], outboundTag: 'block' }],
+    };
+    delete c.observatory;
+    levels.push(c);
+  }
+  // Dedupe identical levels.
+  const seen = new Set<string>();
+  return levels.filter((l) => {
+    const k = JSON.stringify(l);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 export function defaultInboundTemplates(
   makeId: () => string,
   now: string = new Date().toISOString(),
@@ -4710,7 +4886,7 @@ function effectiveOutbounds(
       protocols: r.protocols.filter((p) => support.protocolRouting.includes(p)),
     }))
     .filter(
-      (r) => r.domains.length > 0 || r.ips.length > 0 || r.protocols.length > 0 || r.network !== 'any',
+      (r) => r.domains.length > 0 || r.ips.length > 0 || r.protocols.length > 0 || r.network !== 'any' || Boolean(r.ports),
     );
   // Only emit outbounds that can actually be selected (default, rule
   // targets, direct): an unused WARP endpoint would otherwise start
@@ -4819,12 +4995,20 @@ export function buildSingBoxOutboundParts(
     const tag = rule.balancerId ? balancerTag(rule.balancerId) : outboundTag(rule.outboundId);
     const dest = rule.block ? { action: 'reject' } : { outbound: tag };
     const network = rule.network !== 'any' ? { network: rule.network } : {};
+    const portCond = rule.ports
+      ? {
+          port: rule.ports.split(',').filter((x) => !x.includes('-')).map(Number),
+          port_range: rule.ports.split(',').filter((x) => x.includes('-')),
+        }
+      : {};
+    if (portCond.port && !portCond.port.length) delete (portCond as any).port;
+    if (portCond.port_range && !portCond.port_range.length) delete (portCond as any).port_range;
     // OR semantics: one core rule per condition group.
-    if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, ...dest });
-    if (rule.ips.length) routeRules.push({ ip_cidr: rule.ips, ...network, ...dest });
-    if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, ...dest });
-    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
-      routeRules.push({ network: rule.network, ...dest });
+    if (rule.domains.length) routeRules.push({ domain_suffix: rule.domains, ...network, ...portCond, ...dest });
+    if (rule.ips.length) routeRules.push({ ip_cidr: rule.ips, ...network, ...portCond, ...dest });
+    if (rule.protocols.length) routeRules.push({ protocol: rule.protocols, ...network, ...portCond, ...dest });
+    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && (rule.network !== 'any' || rule.ports)) {
+      routeRules.push({ ...network, ...portCond, ...dest });
     }
   }
   // Tailnet addresses (100.64.0.0/10) are "private" to the reject rule
@@ -4918,13 +5102,14 @@ export function buildXrayOutboundParts(settings?: OutboundSettings | null): {
         ? { balancerTag: balancerTag(rule.balancerId) }
         : { outboundTag: outboundTag(rule.outboundId) };
     const network = rule.network !== 'any' ? { network: rule.network } : {};
+    const port = rule.ports ? { port: rule.ports } : {};
     if (rule.domains.length) {
-      rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, ...target });
+      rules.push({ type: 'field', domain: rule.domains.map((d) => `domain:${d}`), ...network, ...port, ...target });
     }
-    if (rule.ips.length) rules.push({ type: 'field', ip: rule.ips, ...network, ...target });
-    if (rule.protocols.length) rules.push({ type: 'field', protocol: rule.protocols, ...network, ...target });
-    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && rule.network !== 'any') {
-      rules.push({ type: 'field', network: rule.network, ...target });
+    if (rule.ips.length) rules.push({ type: 'field', ip: rule.ips, ...network, ...port, ...target });
+    if (rule.protocols.length) rules.push({ type: 'field', protocol: rule.protocols, ...network, ...port, ...target });
+    if (!rule.domains.length && !rule.ips.length && !rule.protocols.length && (rule.network !== 'any' || rule.ports)) {
+      rules.push({ type: 'field', ...network, ...port, ...target });
     }
   }
   rules.push({ type: 'field', ip: ['geoip:private'], outboundTag: 'block' });
@@ -6667,6 +6852,9 @@ export interface LinkParams {
   realityPublicKey?: string;
   realityShortId?: string;
   wsPath?: string;
+  /** 1.2.60 Railway lite: WS rides the panel HTTPS domain (TLS at the
+   *  Railway edge, plain WS to the loopback Xray inbound). */
+  liteWsTls?: boolean;
   grpcServiceName?: string;
   /** TUIC client UUID (password field carries the TUIC password). */
   uuid?: string;
@@ -6960,7 +7148,8 @@ export function effectiveGrpcServiceName(params: Pick<LinkParams, 'grpcServiceNa
 export function generateVlessWsLink(params: LinkParams): string {
   const query = new URLSearchParams();
   query.set('encryption', 'none');
-  query.set('security', 'none');
+  query.set('security', params.liteWsTls ? 'tls' : 'none');
+  if (params.liteWsTls) query.set('sni', params.host);
   query.set('type', 'ws');
   query.set('path', effectiveWsPath(params));
   query.set('host', params.host);
@@ -7009,6 +7198,8 @@ export function buildXrayServerConfig(opts: {
   users?: Array<{ name: string; password: string }>;
   dokodemoAddress?: string; dokodemoPort?: number; dokodemoNetwork?: string;
   certFile?: string; keyFile?: string; serverName?: string;
+  /** Bind address override (Railway lite WS inbound stays loopback). */
+  listen?: string;
 }): Record<string, unknown> {
   const uuids = [...new Set(opts.uuids?.length ? opts.uuids : [opts.uuid])];
   const transport = normalizeTransport(opts.transport);
@@ -7096,7 +7287,7 @@ export function buildXrayServerConfig(opts: {
             },
           }
         : {
-            tag: 'vless-ws-in', listen: '0.0.0.0', port: opts.port, protocol: 'vless',
+            tag: 'vless-ws-in', listen: opts.listen || '0.0.0.0', port: opts.port, protocol: 'vless',
             settings: { clients: uuids.map((id) => ({ id })), decryption: 'none' },
             streamSettings: {
               network: 'ws', security: 'none',
@@ -7417,7 +7608,12 @@ export function buildConsolidatedXrayServerConfig(
     for (const rule of built.routing?.rules || []) {
       // The private-IP block is re-added once, after global rules and
       // before per-inbound defaults, matching per-instance order.
-      if (rule.outboundTag === 'block') continue;
+      // Other block rules (lite anti-abuse / AI QUIC block) must
+      // survive consolidation; dropping them silently unblocked
+      // exactly the traffic they exist to stop.
+      if (rule.outboundTag === 'block'
+        && Array.isArray(rule.ip) && rule.ip.length === 1 && rule.ip[0] === 'geoip:private'
+        && !rule.domain && !rule.protocol && !rule.port && !rule.network) continue;
       // 1.2.28 location UDP fallback: inbound-scoped, never global.
       if (rule.network === 'udp' && rule.outboundTag === 'direct' && !rule.domain && !rule.ip && !rule.protocol) {
         udpDirectFallback = true;
@@ -7753,6 +7949,9 @@ export function singBoxOutbounds(
         server: params.host,
         server_port: params.port,
         uuid: params.password,
+        ...(isWs && params.liteWsTls
+          ? { tls: { enabled: true, server_name: params.host, utls: { enabled: true, fingerprint: 'chrome' } } }
+          : {}),
         transport: isWs
           ? { type: 'ws', path: effectiveWsPath(params), headers: { Host: params.host } }
           : { type: 'grpc', service_name: effectiveGrpcServiceName(params), idle_timeout: '15s', ping_timeout: '15s' },
@@ -8318,7 +8517,8 @@ export function generateClashMulti(
         `    port: ${item.port}`,
         `    uuid: ${yamlString(item.password)}`,
         `    network: ${isWs ? 'ws' : 'grpc'}`,
-        '    tls: false',
+        `    tls: ${isWs && item.liteWsTls ? 'true' : 'false'}`,
+        ...(isWs && item.liteWsTls ? [`    servername: ${yamlString(item.host)}`] : []),
         '    udp: true',
         ...(isWs
           ? ['    ws-opts:', `      path: ${yamlString(effectiveWsPath(item))}`,

@@ -1,4 +1,5 @@
-# TipUI lite for Railway: panel (prebuilt dist) + Xray + Psiphon US (AI routing).
+# TipUI lite for Railway free plan: panel (prebuilt dist) + Xray.
+# Psiphon binary is included but OFF by default (TIPUI_LITE_PSIPHON=1 to enable).
 # UDP and other cores are intentionally absent; no npm build.
 FROM node:22-bookworm-slim AS xray
 ARG TARGETARCH=amd64
@@ -11,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     esac \
  && curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/${ASSET}" \
  && echo "${SHA}  /tmp/xray.zip" | sha256sum -c - \
- && unzip -q /tmp/xray.zip -d /opt/xray && chmod +x /opt/xray/xray
+ && unzip -q /tmp/xray.zip -d /opt/xray && chmod +x /opt/xray/xray \
+ && rm -f /opt/xray/geosite.dat
 
 FROM node:22-bookworm-slim AS psiphon
 ARG TARGETARCH=amd64
@@ -26,6 +28,8 @@ FROM node:22-bookworm-slim
 ENV NODE_ENV=production \
     TIPUI_LITE=railway \
     TIPUI_LITE_PORT=8443 \
+    TIPUI_LITE_PSIPHON=0 \
+    NODE_OPTIONS=--max-old-space-size=256 \
     DATA_DIR=/data \
     PANEL_BIND=0.0.0.0 \
     XRAY_BINARY=/opt/xray/xray \
