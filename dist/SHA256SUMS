@@ -3,7 +3,7 @@
 d02e2312fd11842ead4e6de49733501d34f6980dbebf5807798eafe7dc3d648e  ./assets/archivo-black-latin-400-normal-HW9MwEcM.woff
 98a2e04f869b97c8f2627b69699fd3a71839e2cfea3e9b79c75b48daac2d07af  ./assets/archivo-black-latin-ext-400-normal--j5WRK12.woff
 a69dfe4ff8ea7fd225bc3c1fe703866e9ec308024bbac1b27cd76cc63f5e3e54  ./assets/archivo-black-latin-ext-400-normal-DQAASfvW.woff2
-19db0b7e9898ed6b59510a41ac9279c6a696853843ff02068272a48d1f482dbf  ./assets/index-BDNbpKFH.js
+a794955fefcb081ab3bc7efe386e5dba6bd02819c7b59f189023fa9001ed01f6  ./assets/index-C0K6T01X.js
 d016619b1f42af6a81850cb44d616d54283425866aeb28777394965105f81d18  ./assets/index-PGWKRVjW.css
 b209cdb728fbf0a8a5c6fa59ee4754f9264459f4e3c781a6174e30cde720ada0  ./assets/reddit-mono-latin-400-normal-CiupRC3A.woff
 6ed1bea22a4569b775615e7ac48eeeef7c4cfe46ac85a25032c908e7c7d6d03e  ./assets/reddit-mono-latin-400-normal-CsiA6gCn.woff2
@@ -56,8 +56,8 @@ c3ba22b0d9a9b52482b8517dee5a1efd4a20f5662ee46af3794d45f39106eac5  ./assets/vazir
 7ed4c37a9e03438581a3a126b93d35e5e14f4cbaabbf0ff1a527be372b2a1507  ./icon-192.png
 3681b45b4eaba610a22739ca819f086fe377d6eeced39faec0d09ce6cb3ab00b  ./icon-512.png
 7a75760ed84941875e40dd1767da1fabcd3a1ccb84134387aa764ef3f52e08af  ./icon.svg
-32827cbc23a0ff6550f44539c604ad920b0c23aedb40f4b1accfdde43ec5088a  ./index.html
+03c8ee059b08fe98bc655c93e605bb176d4b44c9e34268a5691d9877eb61f30f  ./index.html
 913598520090155f5641a423d24e88fb580fd493a7d3f76126140ce806a00bc7  ./manifest.webmanifest
 9fcf12b3b9665f6eb2859b036d7271e655135bd4942ae0f2560f2ffa7ba6f56c  ./maskable-512.png
-3157fc75402959d34c36603b2d38e89d106653a0e9830f85ad599dd5a4c0ffd7  ./server.cjs
-18245943a15d3c9f00afd0a02296ed7ef4881fc83dc4e0d3b3c30583dca53377  ./sw.js
+ecd5302ef92ac238e18bcc38a35be75ee0a812d9e106f6308a3511ecbb2b0a97  ./server.cjs
+b5f16eb4ff1ff0aa0e5c76df82ffaccad662de8d2c8ee6831d2dfe40ca0a7cf7  ./sw.js
